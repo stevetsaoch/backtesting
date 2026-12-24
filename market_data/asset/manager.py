@@ -1,108 +1,94 @@
+from __future__ import annotations
+
 import datetime
-import pandas as pd
-from typing import Union
-from pathlib import Path
-from pydantic import BaseModel
+from collections.abc import Sequence
+from uuid import UUID
 
-from alpaca.common import RawData
-from alpaca.trading.models import Asset
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import GetAssetsRequest
 from alpaca.trading.enums import AssetClass, AssetStatus
+from alpaca.trading.requests import GetAssetsRequest
+from loguru import logger
 
-from market_data.schemas import AssetFields
+from market_data.asset.repository import AssetRepository
+from market_data.schemas import AssetFields, AssetSyncResult
 
 
-class AssetManager(BaseModel):
-    def __init__(self, file_path: Path, client: TradingClient):
-        self._client: TradingClient = client
-        self._file_path = file_path
-        self._file_path.parent.mkdir(parents=True, exist_ok=True)
-        self._key = "id"
-        self._tracked = [
-            "symbol",
-            "name",
-            "exchange",
-            "asset_class",
-            "status",
-        ]
-        self._ts_cols = ["created_at", "edited_at"]
+def _enum_str(value: str | AssetClass | AssetStatus | None) -> str | None:
+    if value is None:
+        return None
+    return str(getattr(value, "value", value))
 
-    def get_symbols(self, exchanges: list[str], status: AssetStatus):
-        file = pd.read_parquet(self._file_path)
-        mask = (file["exchange"].isin(exchanges)) & (file["status"] == status)
-        results = file[mask]
-        return list(results["symbol"])
 
-    def initialize(self, asset_class: AssetClass):
-        if self._file_path.exists():
-            print("file exists, start updating")
-            for status in AssetStatus:
-                self.update(asset_class=asset_class, status=status)
+class AssetManager:
+    """Fetches assets from Alpaca and persists them into Postgres via AssetRepository."""
 
-        assets = []
-        for status in AssetStatus:
-            _assets = self._download_asset(asset_class=asset_class, status=status)
-            assets += _assets
+    def __init__(
+        self,
+        client: TradingClient,
+        repository: AssetRepository,
+    ) -> None:
+        self._client = client
+        self._repository = repository
 
-        record = [
-            AssetFields.model_validate(r.model_dump()).model_dump() for r in assets
-        ]
-        pd.DataFrame(record).to_parquet(
-            path=self._file_path,
-            engine="pyarrow",
-            compression="snappy",
-            index=False,
-        )
+    def sync(
+        self,
+        asset_class: AssetClass = AssetClass.US_EQUITY,
+        statuses: Sequence[AssetStatus] = (
+            AssetStatus.ACTIVE,
+            AssetStatus.INACTIVE,
+        ),
+    ) -> AssetSyncResult:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        deduped: dict[UUID, AssetFields] = {}
 
-    def _utc_now(self) -> datetime.datetime:
-        return datetime.datetime.now()
-
-    def _normalize_ts(self, df: pd.DataFrame) -> pd.DataFrame:
-        """All-NaT columns come back tz-naive; force UTC so tz-aware assignment works."""
-        df = df.copy()
-        for c in self._ts_cols:
-            df[c] = pd.to_datetime(df[c]).dt.as_unit("us")
-        return df
-
-    def update(self, asset_class: AssetClass, status: AssetStatus):
-        cur_records = pd.read_parquet(self._file_path)
-        d_records = self._download_asset(asset_class=asset_class, status=status)
-        now = pd.Timestamp(self._utc_now())
-        cur = self._normalize_ts(cur_records).set_index(self._key)
-        new = (
-            pd.DataFrame(
-                [
-                    dr.model_dump(include={self._key, *self._tracked}, mode="json")
-                    for dr in d_records
-                ]
+        for status in statuses:
+            raw_assets = self._client.get_all_assets(
+                GetAssetsRequest(asset_class=asset_class, status=status)
             )
-            .drop_duplicates(self._key, keep="last")
-            .set_index(self._key)
-        )
+            if isinstance(raw_assets, dict):
+                continue
+            for item in raw_assets:
+                data = (
+                    item
+                    if isinstance(item, dict)
+                    else item.model_dump(mode="python")
+                )
+                raw_id = data["id"]
+                asset_id = raw_id if isinstance(raw_id, UUID) else UUID(str(raw_id))
+                raw_class = data.get("asset_class") or data.get("class") or asset_class
+                record = AssetFields(
+                    id=asset_id,
+                    symbol=str(data["symbol"]),
+                    name=data.get("name"),
+                    exchange=str(getattr(data["exchange"], "value", data["exchange"])),
+                    asset_class=AssetClass(getattr(raw_class, "value", raw_class)),
+                    status=AssetStatus(
+                        getattr(data["status"], "value", data["status"])
+                    ),
+                    created_at=now,
+                    edited_at=None,
+                )
+                deduped[record.id] = record
 
-        common = new.index.intersection(cur.index)
-        a, b = cur.loc[common, self._tracked], new.loc[common, self._tracked]
-        diff = (a != b) & ~(a.isna() & b.isna())
-        changed = diff.index[diff.any(axis=1)]
-        cur.loc[changed, self._tracked] = b.loc[changed]
-        cur.loc[changed, "edited_at"] = now
-
-        added = new.loc[new.index.difference(cur.index)].assign(
-            created_at=now, edited_at=pd.NaT
+        result = self._repository.upsert_many(list(deduped.values()))
+        logger.info(
+            "Asset sync complete ({}): fetched={}, inserted={}, updated={}, unchanged={}",
+            asset_class.value,
+            result.total_fetched,
+            result.inserted,
+            result.updated,
+            result.unchanged,
         )
-        out = pd.concat([cur, added]).reset_index()
-        for c in self._ts_cols:
-            out[c] = pd.to_datetime(out[c]).dt.as_unit("us")
-        out.to_parquet(self._file_path)
+        return result
 
-    def _download_asset(
-        self, asset_class: AssetClass, status: AssetStatus
-    ) -> Union[list[Asset], RawData]:
-        assets = self._client.get_all_assets(
-            GetAssetsRequest(
-                asset_class=asset_class,
-                status=status,
-            )
+    def get_symbols(
+        self,
+        exchanges: Sequence[str] | None = None,
+        status: AssetStatus | str | None = None,
+        asset_class: AssetClass | str | None = None,
+    ) -> list[str]:
+        return self._repository.get_symbols(
+            exchanges=exchanges,
+            status=_enum_str(status),
+            asset_class=_enum_str(asset_class),
         )
-        return assets

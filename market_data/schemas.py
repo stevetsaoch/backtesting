@@ -17,12 +17,24 @@ class AssetFields(BaseModel):
 
     id: UUID
     symbol: str
-    name: str
+    name: str | None = None
     exchange: str
     asset_class: AssetClass
     status: AssetStatus
-    created_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+    created_at: datetime.datetime = Field(
+        default_factory=lambda: datetime.datetime.now(datetime.timezone.utc)
+    )
     edited_at: datetime.datetime | None = None
+
+
+class AssetSyncResult(BaseModel):
+    total_fetched: int
+    inserted: int
+    updated: int
+    unchanged: int
+    synced_at: datetime.datetime = Field(
+        default_factory=lambda: datetime.datetime.now(datetime.timezone.utc)
+    )
 
 
 class IndexFields(BaseModel):
