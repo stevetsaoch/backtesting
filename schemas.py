@@ -320,6 +320,14 @@ class PostgresConfig(BaseModel):
     database: str
     pool_min: int
     pool_max: int
+    pgdata_dir: Path
+    container_name: str = "backtesting-postgres"
+    image: str = "postgres:17-alpine"
+
+    @field_validator("pgdata_dir", mode="before")
+    @classmethod
+    def _coerce_pgdata_dir(cls, v: Any) -> Path:
+        return Path(v)
 
 
 class ProjectConfig(BaseModel):

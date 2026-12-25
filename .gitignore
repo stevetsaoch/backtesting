@@ -34,3 +34,7 @@ preset/presets/*.py
 # function test
 test.py
 
+# Generated runtime files
+docker-compose.yml
+
+

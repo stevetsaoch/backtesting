@@ -37,6 +37,17 @@ class AssetSyncResult(BaseModel):
     )
 
 
+class SystemStartupResult(BaseModel):
+    data_dir: str
+    data_dir_mount_point: str
+    pgdata_dir: str
+    pgdata_initialized_now: bool
+    compose_file: str
+    database_started: bool
+    schema_initialized: bool
+    asset_sync: AssetSyncResult | None = None
+
+
 class IndexFields(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     year: str
