@@ -89,11 +89,12 @@ class AssetSyncTest(unittest.TestCase):
 
         with self.db.connection() as conn:
             row1 = conn.execute(
-                "SELECT status, edited_at FROM market_data.assets WHERE id = %s",
+                "SELECT status, created_at, edited_at FROM market_data.assets WHERE id = %s",
                 (a1.id,),
             ).fetchone()
         assert row1 is not None
         self.assertEqual(row1["status"], "active")
+        self.assertIsNone(row1["created_at"].tzinfo)
         self.assertIsNone(row1["edited_at"])
 
         # 2. Re-sync with identical data: 0 inserted, 0 updated, 2 unchanged
@@ -125,6 +126,7 @@ class AssetSyncTest(unittest.TestCase):
         assert row1_after is not None and row2_after is not None
         self.assertEqual(row1_after["status"], "inactive")
         self.assertIsNotNone(row1_after["edited_at"])
+        self.assertIsNone(row1_after["edited_at"].tzinfo)
         self.assertIsNone(row2_after["edited_at"])
 
         # 4. get_symbols respects exchange and status filter

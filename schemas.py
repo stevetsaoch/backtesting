@@ -46,11 +46,15 @@ class DataAuditConfig(BaseModel):
     timeframe: str = "1Min"
     feed: str = "sip"
     adjustment: str = "raw"
+    asof: str | None = "-"
     start_date: datetime.date = datetime.date(2016, 1, 1)
     audit_every_n: int = 4
     requests_per_minute: int = 190
     rate_limit_burst: int = 10
     rate_limit_safety_buffer: int = 5
+    discovery_batch_size: int = 100
+    max_workers: int = 4
+    freshness_hours: float = 12.0
     sip_delay_minutes: int = 20
 
 

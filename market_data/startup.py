@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from alpaca.data.historical.corporate_actions import CorporateActionsClient
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import AssetClass
 from loguru import logger
@@ -13,7 +15,11 @@ from loguru import logger
 from config import ALPACA_CONFIG, POSTGRES_CONFIG, PROJECT_CONFIG
 from market_data.asset.manager import AssetManager
 from market_data.asset.repository import AssetRepository
-from market_data.data.auditor import run_data_audit
+from market_data.calendar.manager import MarketCalendarManager
+from market_data.calendar.repository import MarketCalendarRepository
+from market_data.corporate_actions.manager import CorporateActionsManager
+from market_data.corporate_actions.repository import CorporateActionsRepository
+from market_data.data.auditor import launch_audit_background, run_data_audit
 from market_data.db import (
     DEFAULT_COMPOSE_PATH,
     DatabasePool,
@@ -21,7 +27,13 @@ from market_data.db import (
     write_docker_compose,
 )
 from market_data.db.compose import DEFAULT_INIT_SQL_REL
-from market_data.schemas import AssetSyncResult, DataAuditSummary, SystemStartupResult
+from market_data.schemas import (
+    AssetSyncResult,
+    CorporateActionsSyncResult,
+    DataAuditSummary,
+    MarketCalendarSyncResult,
+    SystemStartupResult,
+)
 from schemas import PostgresConfig, ProjectConfig
 
 
@@ -200,6 +212,66 @@ def startup_sync_assets(
             pool.close()
 
 
+def startup_sync_calendar(
+    db: DatabasePool | None = None,
+) -> MarketCalendarSyncResult:
+    """Initialize Postgres schema and sync Alpaca US market calendar."""
+    owns_pool = db is None
+    pool = db if db is not None else DatabasePool(POSTGRES_CONFIG)
+    if owns_pool:
+        pool.open()
+    try:
+        init_schema(pool)
+        client = TradingClient(
+            api_key=ALPACA_CONFIG.api_key,
+            secret_key=ALPACA_CONFIG.secret_key,
+            raw_data=True,
+        )
+        manager = MarketCalendarManager(
+            client=client,
+            repository=MarketCalendarRepository(pool),
+        )
+        return manager.sync()
+    finally:
+        if owns_pool:
+            pool.close()
+
+
+def startup_sync_corporate_actions(
+    db: DatabasePool | None = None,
+) -> CorporateActionsSyncResult:
+    """Initialize Postgres schema and sync Alpaca corporate actions incrementally."""
+    owns_pool = db is None
+    pool = db if db is not None else DatabasePool(POSTGRES_CONFIG)
+    if owns_pool:
+        pool.open()
+    try:
+        init_schema(pool)
+        client = CorporateActionsClient(
+            api_key=ALPACA_CONFIG.api_key,
+            secret_key=ALPACA_CONFIG.secret_key,
+            raw_data=True,
+        )
+        manager = CorporateActionsManager(
+            client=client,
+            repository=CorporateActionsRepository(pool),
+        )
+        return manager.sync()
+    finally:
+        if owns_pool:
+            pool.close()
+
+
+def launch_background_data_audit(
+    log_path: Path = Path("logs/audit_data.log"),
+    *,
+    full_audit: bool = False,
+) -> int:
+    """Spawn the data auditing/updating process detached so startup returns immediately."""
+    extra = ["--full-audit"] if full_audit else []
+    return launch_audit_background(extra_args=extra, log_path=log_path)
+
+
 def system_startup(
     *,
     project_config: ProjectConfig = PROJECT_CONFIG,
@@ -207,14 +279,23 @@ def system_startup(
     compose_path: Path = DEFAULT_COMPOSE_PATH,
     init_sql_path: str = DEFAULT_INIT_SQL_REL,
     sync_assets: bool = True,
+    sync_calendar: bool = True,
+    sync_corporate_actions: bool = True,
     audit_data: bool = False,
+    audit_data_bg: bool = False,
+    full_audit_bg: bool = False,
     asset_class: AssetClass = AssetClass.US_EQUITY,
     is_mount_fn: Callable[[Path], bool] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     db_factory: Callable[[PostgresConfig], Any] = DatabasePool,
     schema_init_fn: Callable[[Any], None] = init_schema,
     sync_fn: Callable[..., AssetSyncResult] = startup_sync_assets,
+    calendar_sync_fn: Callable[..., MarketCalendarSyncResult] = startup_sync_calendar,
+    corporate_actions_sync_fn: Callable[
+        ..., CorporateActionsSyncResult
+    ] = startup_sync_corporate_actions,
     audit_fn: Callable[..., DataAuditSummary] = run_data_audit,
+    audit_bg_fn: Callable[..., int] = launch_background_data_audit,
 ) -> SystemStartupResult:
     """Run all 5 system startup checks and initialization steps in order:
 
@@ -257,10 +338,30 @@ def system_startup(
         else:
             logger.info("[5/5] Skipping Alpaca asset sync (--skip-asset-sync)")
 
+        calendar_result: MarketCalendarSyncResult | None = None
+        if sync_calendar:
+            logger.info("Syncing US market calendar into market_data.market_calendar")
+            calendar_result = calendar_sync_fn(db=pool)
+        else:
+            logger.info("Skipping market calendar sync (--skip-calendar-sync)")
+
+        ca_result: CorporateActionsSyncResult | None = None
+        if sync_corporate_actions:
+            logger.info("Syncing corporate actions into market_data.corporate_actions")
+            ca_result = corporate_actions_sync_fn(db=pool)
+        else:
+            logger.info("Skipping corporate actions sync (--skip-corporate-actions-sync)")
+
         audit_result: DataAuditSummary | None = None
         if audit_data:
             logger.info("[6/6] Running market data audit & update process")
             audit_result = audit_fn(db=pool)
+        elif full_audit_bg:
+            logger.info("[6/6] Launching background FULL market data audit (every symbol-month)")
+            audit_bg_fn(full_audit=True)
+        elif audit_data_bg:
+            logger.info("[6/6] Launching background market data audit & update process")
+            audit_bg_fn(full_audit=False)
     finally:
         pool.close()
 
@@ -273,6 +374,8 @@ def system_startup(
         database_started=True,
         schema_initialized=True,
         asset_sync=asset_result,
+        calendar_sync=calendar_result,
+        corporate_actions_sync=ca_result,
         data_audit=audit_result,
     )
 
@@ -292,9 +395,29 @@ def main(argv: list[str] | None = None) -> int:
         help="Skip downloading and upserting Alpaca assets (step 5).",
     )
     parser.add_argument(
+        "--skip-calendar-sync",
+        action="store_true",
+        help="Skip syncing Alpaca US market calendar.",
+    )
+    parser.add_argument(
+        "--skip-corporate-actions-sync",
+        action="store_true",
+        help="Skip syncing Alpaca corporate actions.",
+    )
+    parser.add_argument(
         "--audit-data",
         action="store_true",
-        help="Run the market data auditing and updating process after asset sync.",
+        help="Run the market data auditing and updating process synchronously after asset sync.",
+    )
+    parser.add_argument(
+        "--audit-data-bg",
+        action="store_true",
+        help="Launch the incremental market data audit in a detached background process (logs/audit_data.log).",
+    )
+    parser.add_argument(
+        "--full-audit-bg",
+        action="store_true",
+        help="Launch a FULL market data audit (every symbol-month) in a detached background process (logs/audit_data.log).",
     )
     args = parser.parse_args(argv)
 
@@ -305,7 +428,11 @@ def main(argv: list[str] | None = None) -> int:
 
     result = system_startup(
         sync_assets=not args.skip_asset_sync,
+        sync_calendar=not args.skip_calendar_sync,
+        sync_corporate_actions=not args.skip_corporate_actions_sync,
         audit_data=args.audit_data,
+        audit_data_bg=args.audit_data_bg,
+        full_audit_bg=args.full_audit_bg,
     )
     print(result.model_dump_json(indent=2))
     return 0

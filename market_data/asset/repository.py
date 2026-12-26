@@ -9,10 +9,11 @@ from market_data.db.pool import DatabasePool
 from market_data.schemas import AssetFields, AssetSyncResult
 
 
-def _ensure_utc(dt: datetime.datetime) -> datetime.datetime:
+def _to_naive_local(dt: datetime.datetime) -> datetime.datetime:
+    """Strip timezone info, converting tz-aware datetimes to current local time."""
     if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-        return dt.replace(tzinfo=datetime.timezone.utc)
-    return dt.astimezone(datetime.timezone.utc)
+        return dt
+    return dt.astimezone().replace(tzinfo=None)
 
 
 def _enum_val(val: object) -> str:
@@ -26,7 +27,7 @@ class AssetRepository:
         self._db = db
 
     def upsert_many(self, assets: Sequence[AssetFields]) -> AssetSyncResult:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now()
         if not assets:
             return AssetSyncResult(
                 total_fetched=0,
@@ -61,8 +62,8 @@ class AssetRepository:
                                 _enum_val(a.exchange),
                                 _enum_val(a.asset_class),
                                 _enum_val(a.status),
-                                _ensure_utc(a.created_at),
-                                _ensure_utc(a.edited_at) if a.edited_at else None,
+                                _to_naive_local(a.created_at),
+                                _to_naive_local(a.edited_at) if a.edited_at else None,
                             )
                         )
 
@@ -138,6 +139,49 @@ class AssetRepository:
         with self._db.connection() as conn:
             rows = conn.execute(query, params).fetchall()
         return [str(r["symbol"]) for r in rows]
+
+    def get_symbol_statuses(
+        self,
+        exchanges: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        asset_class: str | None = None,
+    ) -> dict[str, str]:
+        """Return {symbol: status} where 'active' wins if a symbol has both active & inactive rows."""
+        clauses: list[psql.Composable] = []
+        params: list[object] = []
+
+        if exchanges:
+            clauses.append(psql.SQL("exchange = ANY(%s)"))
+            params.append(list(exchanges))
+        if statuses:
+            clauses.append(psql.SQL("status = ANY(%s)"))
+            params.append(list(statuses))
+        if asset_class is not None:
+            clauses.append(psql.SQL("asset_class = %s"))
+            params.append(asset_class)
+
+        where = (
+            psql.SQL("WHERE ") + psql.SQL(" AND ").join(clauses)
+            if clauses
+            else psql.SQL("")
+        )
+        query = psql.SQL(
+            """
+            SELECT symbol,
+                   BOOL_OR(status = 'active') AS has_active
+            FROM market_data.assets
+            {}
+            GROUP BY symbol
+            ORDER BY symbol
+            """
+        ).format(where)
+
+        with self._db.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return {
+            str(r["symbol"]): ("active" if r["has_active"] else "inactive")
+            for r in rows
+        }
 
     def count_by_status(self) -> dict[str, int]:
         with self._db.connection() as conn:

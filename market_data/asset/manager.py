@@ -38,7 +38,7 @@ class AssetManager:
             AssetStatus.INACTIVE,
         ),
     ) -> AssetSyncResult:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now()
         deduped: dict[UUID, AssetFields] = {}
 
         for status in statuses:

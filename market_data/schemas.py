@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import enum
 import datetime
+from typing import Any
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,9 +24,7 @@ class AssetFields(BaseModel):
     exchange: str
     asset_class: AssetClass
     status: AssetStatus
-    created_at: datetime.datetime = Field(
-        default_factory=lambda: datetime.datetime.now(datetime.timezone.utc)
-    )
+    created_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
     edited_at: datetime.datetime | None = None
 
 
@@ -34,9 +33,7 @@ class AssetSyncResult(BaseModel):
     inserted: int
     updated: int
     unchanged: int
-    synced_at: datetime.datetime = Field(
-        default_factory=lambda: datetime.datetime.now(datetime.timezone.utc)
-    )
+    synced_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
 
 
 class SystemStartupResult(BaseModel):
@@ -48,7 +45,59 @@ class SystemStartupResult(BaseModel):
     database_started: bool
     schema_initialized: bool
     asset_sync: AssetSyncResult | None = None
+    calendar_sync: MarketCalendarSyncResult | None = None
+    corporate_actions_sync: CorporateActionsSyncResult | None = None
     data_audit: DataAuditSummary | None = None
+
+
+class MarketCalendarFields(BaseModel):
+    date: datetime.date
+    open: datetime.datetime
+    close: datetime.datetime
+    open_utc: datetime.datetime
+    close_utc: datetime.datetime
+    session_open: datetime.datetime | None = None
+    session_close: datetime.datetime | None = None
+    session_open_utc: datetime.datetime | None = None
+    session_close_utc: datetime.datetime | None = None
+    settlement_date: datetime.date | None = None
+    created_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+    edited_at: datetime.datetime | None = None
+
+
+class MarketCalendarSyncResult(BaseModel):
+    start_date: datetime.date
+    end_date: datetime.date
+    total_fetched: int
+    inserted: int
+    updated: int
+    unchanged: int
+    synced_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+
+
+class CorporateActionFields(BaseModel):
+    id: UUID
+    symbol: str
+    corporate_action_type: str
+    cusip: str | None = None
+    process_date: datetime.date | None = None
+    ex_date: datetime.date | None = None
+    effective_date: datetime.date | None = None
+    record_date: datetime.date | None = None
+    payable_date: datetime.date | None = None
+    payload: dict[str, Any]
+    created_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+    edited_at: datetime.datetime | None = None
+
+
+class CorporateActionsSyncResult(BaseModel):
+    start_date: datetime.date
+    end_date: datetime.date
+    total_fetched: int
+    inserted: int
+    updated: int
+    unchanged: int
+    synced_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
 
 
 class BarIndexRecord(BaseModel):
@@ -60,9 +109,18 @@ class BarIndexRecord(BaseModel):
     ended_at: datetime.datetime
     file_path: str
     is_checked: bool = False
-    checked_date: datetime.datetime | None = None
+    checked_at: datetime.datetime | None = None
     is_audited: bool = False
-    audited_date: datetime.datetime | None = None
+    audited_at: datetime.datetime | None = None
+
+
+class SymbolAuditState(BaseModel):
+    symbol: str
+    timeframe: str
+    last_checked_at: datetime.datetime | None = None
+    last_audited_at: datetime.datetime | None = None
+    has_no_data: bool = False
+    is_inactive_complete: bool = False
 
 
 class SymbolAuditResult(BaseModel):
@@ -74,6 +132,8 @@ class SymbolAuditResult(BaseModel):
     downloaded: int = 0
     replaced_on_mismatch: int = 0
     skipped_no_data: bool = False
+    skipped_fresh: bool = False
+    skipped_inactive_complete: bool = False
     error: str | None = None
 
 
@@ -82,6 +142,8 @@ class DataAuditSummary(BaseModel):
     symbols_total: int = 0
     symbols_processed: int = 0
     symbols_skipped_no_data: int = 0
+    symbols_skipped_fresh: int = 0
+    symbols_skipped_inactive_complete: int = 0
     symbols_failed: int = 0
     files_checked: int = 0
     files_audited: int = 0

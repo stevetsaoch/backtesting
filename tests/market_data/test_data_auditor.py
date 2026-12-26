@@ -14,9 +14,10 @@ from market_data.data.auditor import (
     BarDataAuditor,
     bars_match_first_and_last,
     canonical_filename,
+    parse_asof,
     parse_timeframe,
 )
-from market_data.schemas import BarIndexRecord
+from market_data.schemas import BarIndexRecord, SymbolAuditState
 from schemas import DataAuditConfig
 
 
@@ -89,15 +90,17 @@ class _FakeHistoricalClient:
         self._bars = bars_by_sym_month
         self._fail_symbols = fail_symbols or set()
         self.calls: list[tuple[str, str, int, int]] = []
+        self.month_calls: list[list[str]] = []
+        self.seen_asof: set[str | None] = set()
 
     def get_stock_bars(self, request: Any) -> _FakeBarSet:
-        sym = str(request.symbol_or_symbols)
-        if sym in self._fail_symbols:
-            raise RuntimeError(f"Simulated Alpaca error for {sym}")
+        self.seen_asof.add(getattr(request, "asof", None))
+        raw_syms = request.symbol_or_symbols
+        syms = [raw_syms] if isinstance(raw_syms, str) else list(raw_syms)
         tf_str = str(request.timeframe)
-        sym_months = self._bars.get(sym, {})
 
         if request.timeframe.unit == TimeFrameUnit.Month:
+            self.month_calls.append(syms)
             rows = []
             req_start = (
                 pd.Timestamp(request.start).tz_localize(None)
@@ -109,45 +112,92 @@ class _FakeHistoricalClient:
                 if request.end is not None
                 else None
             )
-            for (y, m) in sorted(sym_months.keys()):
-                ts_naive = pd.Timestamp(year=y, month=m, day=1)
-                if req_start is not None and ts_naive < req_start:
-                    continue
-                if req_end is not None and ts_naive >= req_end:
-                    continue
-                ts = pd.Timestamp(year=y, month=m, day=1, tz="UTC")
-                rows.append(
-                    {
-                        "symbol": sym,
-                        "timestamp": ts,
-                        "open": 100.0,
-                        "high": 105.0,
-                        "low": 95.0,
-                        "close": 102.0,
-                        "volume": 10000.0,
-                        "trade_count": 100.0,
-                        "vwap": 101.0,
-                    }
-                )
+            for sym in syms:
+                if sym in self._fail_symbols and len(syms) == 1:
+                    raise RuntimeError(f"Simulated Alpaca error for {sym}")
+                sym_months = self._bars.get(sym, {})
+                for (y, m) in sorted(sym_months.keys()):
+                    ts_naive = pd.Timestamp(year=y, month=m, day=1)
+                    if req_start is not None and ts_naive < req_start:
+                        continue
+                    if req_end is not None and ts_naive >= req_end:
+                        continue
+                    ts = pd.Timestamp(year=y, month=m, day=1, tz="UTC")
+                    rows.append(
+                        {
+                            "symbol": sym,
+                            "timestamp": ts,
+                            "open": 100.0,
+                            "high": 105.0,
+                            "low": 95.0,
+                            "close": 102.0,
+                            "volume": 10000.0,
+                            "trade_count": 100.0,
+                            "vwap": 101.0,
+                        }
+                    )
             if not rows:
                 return _FakeBarSet(pd.DataFrame())
             return _FakeBarSet(pd.DataFrame(rows).set_index(["symbol", "timestamp"]))
+
+        sym = syms[0]
+        if sym in self._fail_symbols:
+            raise RuntimeError(f"Simulated Alpaca error for {sym}")
 
         if request.timeframe.unit == TimeFrameUnit.Day:
             return _FakeBarSet(pd.DataFrame())
 
         ym = (request.start.year, request.start.month)
         self.calls.append((sym, tf_str, ym[0], ym[1]))
-        df = sym_months.get(ym, pd.DataFrame())
+        df = self._bars.get(sym, {}).get(ym, pd.DataFrame())
         return _FakeBarSet(df)
 
 
 class _InMemoryAssetRepo:
-    def __init__(self, symbols: list[str]) -> None:
-        self._symbols = symbols
+    def __init__(self, symbols: list[str] | dict[str, str]) -> None:
+        if isinstance(symbols, dict):
+            self._statuses = dict(symbols)
+        else:
+            self._statuses = {s: "active" for s in symbols}
 
     def get_symbols(self, **kwargs: Any) -> list[str]:
-        return list(self._symbols)
+        return list(self._statuses.keys())
+
+    def get_symbol_statuses(self, **kwargs: Any) -> dict[str, str]:
+        return dict(self._statuses)
+
+
+class _InMemorySymbolStateRepo:
+    def __init__(self) -> None:
+        self.states: dict[tuple[str, str], SymbolAuditState] = {}
+
+    def get_all(self, timeframe: str) -> dict[str, SymbolAuditState]:
+        return {
+            s: st
+            for (s, tf), st in self.states.items()
+            if tf == timeframe
+        }
+
+    def upsert(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        last_checked_at: datetime.datetime | None = None,
+        last_audited_at: datetime.datetime | None = None,
+        has_no_data: bool = False,
+        is_inactive_complete: bool = False,
+    ) -> None:
+        key = (symbol, timeframe)
+        prev = self.states.get(key)
+        self.states[key] = SymbolAuditState(
+            symbol=symbol,
+            timeframe=timeframe,
+            last_checked_at=last_checked_at or (prev.last_checked_at if prev else None),
+            last_audited_at=last_audited_at or (prev.last_audited_at if prev else None),
+            has_no_data=has_no_data,
+            is_inactive_complete=is_inactive_complete,
+        )
 
 
 class _InMemoryBarIndexRepo:
@@ -184,9 +234,9 @@ class _InMemoryBarIndexRepo:
             ended_at=ended_at,
             file_path=file_path,
             is_checked=True,
-            checked_date=checked_at,
+            checked_at=checked_at,
             is_audited=prev.is_audited if prev else False,
-            audited_date=prev.audited_date if prev else None,
+            audited_at=prev.audited_at if prev else None,
         )
 
     def upsert_audited(
@@ -212,9 +262,9 @@ class _InMemoryBarIndexRepo:
             ended_at=ended_at,
             file_path=file_path,
             is_checked=True,
-            checked_date=checked_at,
+            checked_at=checked_at,
             is_audited=True,
-            audited_date=audited_at,
+            audited_at=audited_at,
         )
 
 
@@ -234,6 +284,16 @@ class HelperFunctionTest(unittest.TestCase):
             canonical_filename(2026, 12),
             "2026-12-01_00:00:00|2027-01-01_00:00:00.parquet",
         )
+
+    def test_parse_asof(self) -> None:
+        self.assertEqual(parse_asof("-"), "-")
+        self.assertEqual(parse_asof("2026-01-01"), "2026-01-01")
+        self.assertIsNone(parse_asof("none"))
+        self.assertIsNone(parse_asof("NONE"))
+        self.assertIsNone(parse_asof(""))
+        self.assertIsNone(parse_asof(None))
+        with self.assertRaises(ValueError):
+            parse_asof("not-a-date")
 
     def test_bars_match_first_and_last(self) -> None:
         df1 = _make_month_bars("AAA", 2026, 1, open_price=10.0, close_price=12.0)
@@ -320,20 +380,30 @@ class BarDataAuditorTest(unittest.TestCase):
 
             res = auditor.audit_symbol("AAA")
             self.assertEqual(res.downloaded, 3)
+            self.assertEqual(client.seen_asof, {"-"})
+
+            # Explicit asof override ("2026-01-01" and None)
+            client.seen_asof.clear()
+            auditor.audit_symbol("AAA", asof="2026-01-01")
+            self.assertEqual(client.seen_asof, {"2026-01-01"})
+
+            client.seen_asof.clear()
+            auditor.audit_symbol("AAA", asof=None)
+            self.assertEqual(client.seen_asof, {None})
             for m in (10, 11, 12):
                 p = root / "AAA" / "1Min" / canonical_filename(2026, m)
                 self.assertTrue(p.is_file())
                 rec = bar_repo.records[("AAA", "1Min", 2026, m)]
                 self.assertTrue(rec.is_checked)
                 self.assertTrue(rec.is_audited)
-                self.assertIsNotNone(rec.checked_date)
-                self.assertIsNotNone(rec.audited_date)
+                self.assertIsNotNone(rec.checked_at)
+                self.assertIsNotNone(rec.audited_at)
                 # Verify all bar_index timestamps are timezone-naive UTC
                 self.assertIsNone(rec.started_at.tzinfo)
                 self.assertIsNone(rec.ended_at.tzinfo)
-                assert rec.checked_date is not None and rec.audited_date is not None
-                self.assertIsNone(rec.checked_date.tzinfo)
-                self.assertIsNone(rec.audited_date.tzinfo)
+                assert rec.checked_at is not None and rec.audited_at is not None
+                self.assertIsNone(rec.checked_at.tzinfo)
+                self.assertIsNone(rec.audited_at.tzinfo)
 
     def test_progressive_4_count_audit_across_two_runs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -452,18 +522,160 @@ class BarDataAuditorTest(unittest.TestCase):
     def test_run_isolates_per_symbol_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bars = {"GOOD": {(2026, 12): _make_month_bars("GOOD", 2026, 12)}}
+            bars = {
+                "BAD": {(2026, 12): _make_month_bars("BAD", 2026, 12)},
+                "GOOD": {(2026, 12): _make_month_bars("GOOD", 2026, 12)},
+            }
             client = _FakeHistoricalClient(bars, fail_symbols={"BAD"})
             bar_repo = _InMemoryBarIndexRepo()
             now = datetime.datetime(2026, 12, 25, 20, 0, tzinfo=datetime.timezone.utc)
             auditor = self._make_auditor(root, client, bar_repo, ["BAD", "GOOD"], now)
 
-            summary = auditor.run()
+            summary = auditor.run(max_workers=2)
             self.assertEqual(summary.symbols_total, 2)
             self.assertEqual(summary.symbols_failed, 1)
             self.assertEqual(summary.failed_symbols, ["BAD"])
             self.assertEqual(summary.symbols_processed, 1)
             self.assertEqual(summary.files_downloaded, 1)
+
+    def test_batched_discovery_freshness_and_inactive_complete_short_circuit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bars = {
+                "ACT": {(2026, 12): _make_month_bars("ACT", 2026, 12)},
+                "DEAD": {(2025, 6): _make_month_bars("DEAD", 2025, 6)},
+            }
+            client = _FakeHistoricalClient(bars)
+            bar_repo = _InMemoryBarIndexRepo()
+            state_repo = _InMemorySymbolStateRepo()
+            clock = [datetime.datetime(2026, 12, 25, 20, 0, tzinfo=datetime.timezone.utc)]
+
+            cfg = DataAuditConfig(
+                requests_per_minute=60000,
+                rate_limit_burst=100,
+                discovery_batch_size=100,
+                max_workers=2,
+                freshness_hours=12.0,
+            )
+            auditor = BarDataAuditor(
+                client=client,  # type: ignore[arg-type]
+                root_directory=root,
+                asset_repository=_InMemoryAssetRepo({"ACT": "active", "DEAD": "inactive"}),  # type: ignore[arg-type]
+                bar_index_repository=bar_repo,  # type: ignore[arg-type]
+                symbol_state_repository=state_repo,  # type: ignore[arg-type]
+                audit_config=cfg,
+                now_fn=lambda: clock[0],
+                sleep_fn=lambda _s: None,
+                max_retries=1,
+            )
+
+            # Run 1: both discovered in 1 single batched Month call
+            s1 = auditor.run()
+            self.assertEqual(len(client.month_calls), 1)
+            self.assertEqual(sorted(client.month_calls[0]), ["ACT", "DEAD"])
+            self.assertEqual(s1.symbols_processed, 2)
+            self.assertTrue(state_repo.states[("DEAD", "1Min")].is_inactive_complete)
+            self.assertFalse(state_repo.states[("ACT", "1Min")].is_inactive_complete)
+
+            # Run 2 (1 hour later): 0 API calls! DEAD is inactive_complete, ACT is fresh
+            client.month_calls.clear()
+            client.calls.clear()
+            clock[0] = clock[0] + datetime.timedelta(hours=1)
+            s2 = auditor.run()
+            self.assertEqual(len(client.month_calls), 0)
+            self.assertEqual(len(client.calls), 0)
+            self.assertEqual(s2.symbols_skipped_inactive_complete, 1)
+            self.assertEqual(s2.symbols_skipped_fresh, 1)
+
+            # Run 3 (24 hours later): DEAD still skipped (inactive_complete), only ACT checked
+            clock[0] = clock[0] + datetime.timedelta(hours=24)
+            s3 = auditor.run()
+            self.assertEqual(s3.symbols_skipped_inactive_complete, 1)
+            self.assertEqual(s3.symbols_processed, 1)
+            self.assertEqual(client.month_calls, [["ACT"]])
+
+            # Run 4 (force=True): both re-checked
+            client.month_calls.clear()
+            s4 = auditor.run(force=True)
+            self.assertEqual(s4.symbols_processed, 2)
+            self.assertEqual(len(client.month_calls), 1)
+
+    def test_full_audit_checks_every_month_even_when_already_audited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sym_dir = root / "AAA" / "1Min"
+            sym_dir.mkdir(parents=True)
+
+            bars: dict[tuple[int, int], pd.DataFrame] = {}
+            for m in range(1, 6):
+                df = _make_month_bars("AAA", 2026, m, open_price=100.0 + m)
+                bars[(2026, m)] = df
+                # Save local file, but corrupt month 3 to verify full_audit catches & replaces it
+                local_df = (
+                    _make_month_bars("AAA", 2026, m, open_price=999.0)
+                    if m == 3
+                    else df
+                )
+                local_df.reset_index().assign(
+                    timestamp=lambda d: pd.to_datetime(d["timestamp"]).dt.tz_localize(None)
+                ).to_parquet(sym_dir / canonical_filename(2026, m), index=False)
+
+            client = _FakeHistoricalClient({"AAA": bars})
+            bar_repo = _InMemoryBarIndexRepo()
+            state_repo = _InMemorySymbolStateRepo()
+            now = datetime.datetime(2026, 6, 15, 20, 0, tzinfo=datetime.timezone.utc)
+
+            # Pre-mark every month as already audited & symbol as fresh
+            for m in range(1, 6):
+                bar_repo.upsert_audited(
+                    symbol="AAA",
+                    timeframe="1Min",
+                    year=2026,
+                    month=m,
+                    started_at=datetime.datetime(2026, m, 1),
+                    ended_at=datetime.datetime(2026, m + 1, 1),
+                    file_path=str(sym_dir / canonical_filename(2026, m)),
+                    checked_at=now.replace(tzinfo=None),
+                    audited_at=now.replace(tzinfo=None),
+                )
+            state_repo.upsert(
+                symbol="AAA",
+                timeframe="1Min",
+                last_checked_at=now.replace(tzinfo=None),
+                is_inactive_complete=True,
+            )
+
+            cfg = DataAuditConfig(
+                requests_per_minute=60000,
+                rate_limit_burst=100,
+                max_workers=1,
+                freshness_hours=12.0,
+            )
+            auditor = BarDataAuditor(
+                client=client,  # type: ignore[arg-type]
+                root_directory=root,
+                asset_repository=_InMemoryAssetRepo({"AAA": "inactive"}),  # type: ignore[arg-type]
+                bar_index_repository=bar_repo,  # type: ignore[arg-type]
+                symbol_state_repository=state_repo,  # type: ignore[arg-type]
+                audit_config=cfg,
+                now_fn=lambda: now,
+                sleep_fn=lambda _s: None,
+                max_retries=1,
+            )
+
+            summary = auditor.run(full_audit=True)
+            self.assertEqual(summary.symbols_processed, 1)
+            self.assertEqual(summary.files_skipped_already_audited, 0)
+            self.assertEqual(summary.files_checked, 0)
+            # Months 1..4 audited, month 5 (last existing != current) re-downloaded
+            self.assertEqual(summary.files_audited, 4)
+            self.assertEqual(summary.files_downloaded, 1)
+            self.assertEqual(summary.files_replaced_on_mismatch, 1)
+            self.assertEqual([c[3] for c in client.calls], [1, 2, 3, 4, 5])
+
+            # Corrupted month 3 was auto-repaired
+            m3_df = pd.read_parquet(sym_dir / canonical_filename(2026, 3))
+            self.assertAlmostEqual(float(m3_df.iloc[0]["open"]), 103.0)
 
 
 class AlpacaRateLimiterTest(unittest.TestCase):
@@ -491,27 +703,36 @@ class AlpacaRateLimiterTest(unittest.TestCase):
         self.assertAlmostEqual(slept, 0.5, places=6)
         self.assertEqual(len(sleeps), 1)
 
-    def test_response_hook_sleeps_until_reset_when_remaining_low(self) -> None:
+    def test_response_hook_sets_short_shared_pause_when_remaining_low(self) -> None:
         sleeps: list[float] = []
+        clock = [1000.0]
+
+        def fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            clock[0] += dt
+
         limiter = AlpacaRateLimiter(
             requests_per_minute=190,
             safety_buffer=5,
-            wall_time_fn=lambda: 1000.0,
-            sleep_fn=lambda dt: sleeps.append(dt),
+            monotonic_fn=lambda: clock[0],
+            wall_time_fn=lambda: clock[0],
+            sleep_fn=fake_sleep,
         )
 
         class _Resp:
             def __init__(self, headers: dict[str, str]) -> None:
                 self.headers = headers
 
-        # Plenty remaining -> no sleep
-        limiter.on_response(_Resp({"X-RateLimit-Remaining": "50", "X-RateLimit-Reset": "1010"}))
+        # Plenty remaining -> no pause set
+        limiter.on_response(_Resp({"X-RateLimit-Remaining": "50", "X-RateLimit-Reset": "1060"}))
+        self.assertEqual(limiter.acquire(), 0.0)
         self.assertEqual(sleeps, [])
 
-        # At safety buffer -> sleeps until reset + 0.15s
-        limiter.on_response(_Resp({"X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "1010"}))
-        self.assertEqual(len(sleeps), 1)
-        self.assertAlmostEqual(sleeps[0], 10.15, places=2)
+        # At safety buffer with 60s full-bucket reset -> pauses ~4.74s (cushion), NOT 60s!
+        limiter.on_response(_Resp({"X-RateLimit-Remaining": "5", "X-RateLimit-Reset": "1060"}))
+        slept = limiter.acquire()
+        self.assertGreater(slept, 2.0)
+        self.assertLess(slept, 10.0)
 
 
 if __name__ == "__main__":

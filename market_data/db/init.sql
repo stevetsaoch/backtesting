@@ -7,8 +7,8 @@ CREATE TABLE IF NOT EXISTS market_data.assets (
     exchange    TEXT NOT NULL,
     asset_class TEXT NOT NULL,
     status      TEXT NOT NULL,
-    created_at  TIMESTAMPTZ NOT NULL,
-    edited_at   TIMESTAMPTZ
+    created_at  TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    edited_at   TIMESTAMP WITHOUT TIME ZONE
 );
 
 CREATE INDEX IF NOT EXISTS idx_assets_symbol
@@ -26,36 +26,83 @@ CREATE TABLE IF NOT EXISTS market_data.bar_index (
     ended_at     TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     file_path    TEXT NOT NULL,
     is_checked   BOOLEAN NOT NULL DEFAULT FALSE,
-    checked_date TIMESTAMP WITHOUT TIME ZONE,
+    checked_at   TIMESTAMP WITHOUT TIME ZONE,
     is_audited   BOOLEAN NOT NULL DEFAULT FALSE,
-    audited_date TIMESTAMP WITHOUT TIME ZONE,
+    audited_at   TIMESTAMP WITHOUT TIME ZONE,
     UNIQUE (symbol, timeframe, year, month)
 );
 
-ALTER TABLE market_data.bar_index
-    ADD COLUMN IF NOT EXISTS is_checked   BOOLEAN NOT NULL DEFAULT FALSE,
-    ADD COLUMN IF NOT EXISTS checked_date TIMESTAMP WITHOUT TIME ZONE,
-    ADD COLUMN IF NOT EXISTS is_audited   BOOLEAN NOT NULL DEFAULT FALSE,
-    ADD COLUMN IF NOT EXISTS audited_date TIMESTAMP WITHOUT TIME ZONE;
+-- Preserve existing checked_date / audited_date data before ADD COLUMN IF NOT EXISTS
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'bar_index'
+          AND column_name = 'checked_date'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'bar_index'
+          AND column_name = 'checked_at'
+    ) THEN
+        ALTER TABLE market_data.bar_index RENAME COLUMN checked_date TO checked_at;
+    END IF;
 
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'bar_index'
+          AND column_name = 'audited_date'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'bar_index'
+          AND column_name = 'audited_at'
+    ) THEN
+        ALTER TABLE market_data.bar_index RENAME COLUMN audited_date TO audited_at;
+    END IF;
+END $$;
+
+ALTER TABLE market_data.bar_index
+    ADD COLUMN IF NOT EXISTS is_checked BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS checked_at TIMESTAMP WITHOUT TIME ZONE,
+    ADD COLUMN IF NOT EXISTS is_audited BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS audited_at TIMESTAMP WITHOUT TIME ZONE;
+
+-- Idempotently convert any existing TIMESTAMPTZ columns to naive UTC TIMESTAMP
 DO $$
 DECLARE
-    col TEXT;
+    rec RECORD;
 BEGIN
-    FOREACH col IN ARRAY ARRAY['started_at', 'ended_at', 'checked_date', 'audited_date']
+    FOR rec IN
+        SELECT *
+        FROM (VALUES
+            ('assets',    'created_at'),
+            ('assets',    'edited_at'),
+            ('bar_index', 'started_at'),
+            ('bar_index', 'ended_at'),
+            ('bar_index', 'checked_at'),
+            ('bar_index', 'audited_at')
+        ) AS t(tbl, col)
     LOOP
         IF EXISTS (
             SELECT 1
             FROM information_schema.columns
             WHERE table_schema = 'market_data'
-              AND table_name = 'bar_index'
-              AND column_name = col
+              AND table_name = rec.tbl
+              AND column_name = rec.col
               AND data_type = 'timestamp with time zone'
         ) THEN
             EXECUTE format(
-                'ALTER TABLE market_data.bar_index ALTER COLUMN %I TYPE TIMESTAMP WITHOUT TIME ZONE USING %I AT TIME ZONE ''UTC''',
-                col,
-                col
+                'ALTER TABLE market_data.%I ALTER COLUMN %I TYPE TIMESTAMP WITHOUT TIME ZONE USING %I AT TIME ZONE ''UTC''',
+                rec.tbl,
+                rec.col,
+                rec.col
             );
         END IF;
     END LOOP;
@@ -65,3 +112,106 @@ CREATE INDEX IF NOT EXISTS idx_bar_index_symbol
     ON market_data.bar_index (symbol);
 CREATE INDEX IF NOT EXISTS idx_bar_index_ym
     ON market_data.bar_index (year, month);
+
+CREATE TABLE IF NOT EXISTS market_data.symbol_audit_state (
+    symbol               TEXT NOT NULL,
+    timeframe            TEXT NOT NULL,
+    last_checked_at      TIMESTAMP WITHOUT TIME ZONE,
+    last_audited_at      TIMESTAMP WITHOUT TIME ZONE,
+    has_no_data          BOOLEAN NOT NULL DEFAULT FALSE,
+    is_inactive_complete BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (symbol, timeframe)
+);
+
+CREATE TABLE IF NOT EXISTS market_data.market_calendar (
+    date              DATE PRIMARY KEY,
+    open              TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    close             TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    open_utc          TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    close_utc         TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    session_open      TIMESTAMP WITHOUT TIME ZONE,
+    session_close     TIMESTAMP WITHOUT TIME ZONE,
+    session_open_utc  TIMESTAMP WITHOUT TIME ZONE,
+    session_close_utc TIMESTAMP WITHOUT TIME ZONE,
+    settlement_date   DATE,
+    created_at        TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    edited_at         TIMESTAMP WITHOUT TIME ZONE
+);
+
+CREATE TABLE IF NOT EXISTS market_data.corporate_actions (
+    id                    UUID NOT NULL,
+    symbol                TEXT NOT NULL,
+    corporate_action_type TEXT NOT NULL,
+    cusip                 TEXT,
+    process_date          DATE,
+    ex_date               DATE,
+    effective_date        DATE,
+    record_date           DATE,
+    payable_date          DATE,
+    payload               JSONB NOT NULL,
+    created_at            TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    edited_at             TIMESTAMP WITHOUT TIME ZONE,
+    PRIMARY KEY (id, symbol)
+);
+
+-- Migrate existing single-column PK (id) -> composite PK (id, symbol) and expand multi-symbol rows
+DO $$
+DECLARE
+    pk_name TEXT;
+    pk_cols INT;
+BEGIN
+    SELECT c.conname, array_length(c.conkey, 1)
+    INTO pk_name, pk_cols
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'market_data'
+      AND t.relname = 'corporate_actions'
+      AND c.contype = 'p';
+
+    IF pk_name IS NOT NULL AND pk_cols = 1 THEN
+        UPDATE market_data.corporate_actions
+        SET symbol = COALESCE(NULLIF(TRIM(symbol), ''), NULLIF(TRIM(cusip), ''), '')
+        WHERE symbol IS NULL;
+
+        EXECUTE format('ALTER TABLE market_data.corporate_actions DROP CONSTRAINT %I', pk_name);
+        ALTER TABLE market_data.corporate_actions ALTER COLUMN symbol SET NOT NULL;
+        ALTER TABLE market_data.corporate_actions ADD PRIMARY KEY (id, symbol);
+
+        INSERT INTO market_data.corporate_actions (
+            id, symbol, corporate_action_type, cusip,
+            process_date, ex_date, effective_date, record_date, payable_date,
+            payload, created_at, edited_at
+        )
+        SELECT DISTINCT
+            ca.id,
+            TRIM(kv.val) AS sym,
+            ca.corporate_action_type,
+            ca.cusip,
+            ca.process_date,
+            ca.ex_date,
+            ca.effective_date,
+            ca.record_date,
+            ca.payable_date,
+            ca.payload,
+            ca.created_at,
+            ca.edited_at
+        FROM market_data.corporate_actions ca
+        CROSS JOIN LATERAL jsonb_each_text(ca.payload) AS kv(k, val)
+        WHERE (kv.k = 'symbol' OR kv.k LIKE '%\_symbol' ESCAPE '\')
+          AND kv.val IS NOT NULL
+          AND TRIM(kv.val) <> ''
+          AND TRIM(kv.val) <> ca.symbol
+        ON CONFLICT (id, symbol) DO NOTHING;
+    END IF;
+END $$;
+
+DROP INDEX IF EXISTS market_data.idx_corporate_actions_symbols;
+ALTER TABLE market_data.corporate_actions DROP COLUMN IF EXISTS symbols;
+
+CREATE INDEX IF NOT EXISTS idx_corporate_actions_symbol
+    ON market_data.corporate_actions (symbol);
+CREATE INDEX IF NOT EXISTS idx_corporate_actions_type_process_date
+    ON market_data.corporate_actions (corporate_action_type, process_date);
+CREATE INDEX IF NOT EXISTS idx_corporate_actions_ex_date
+    ON market_data.corporate_actions (ex_date);
