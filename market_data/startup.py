@@ -13,6 +13,7 @@ from loguru import logger
 from config import ALPACA_CONFIG, POSTGRES_CONFIG, PROJECT_CONFIG
 from market_data.asset.manager import AssetManager
 from market_data.asset.repository import AssetRepository
+from market_data.data.auditor import run_data_audit
 from market_data.db import (
     DEFAULT_COMPOSE_PATH,
     DatabasePool,
@@ -20,7 +21,7 @@ from market_data.db import (
     write_docker_compose,
 )
 from market_data.db.compose import DEFAULT_INIT_SQL_REL
-from market_data.schemas import AssetSyncResult, SystemStartupResult
+from market_data.schemas import AssetSyncResult, DataAuditSummary, SystemStartupResult
 from schemas import PostgresConfig, ProjectConfig
 
 
@@ -206,12 +207,14 @@ def system_startup(
     compose_path: Path = DEFAULT_COMPOSE_PATH,
     init_sql_path: str = DEFAULT_INIT_SQL_REL,
     sync_assets: bool = True,
+    audit_data: bool = False,
     asset_class: AssetClass = AssetClass.US_EQUITY,
     is_mount_fn: Callable[[Path], bool] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     db_factory: Callable[[PostgresConfig], Any] = DatabasePool,
     schema_init_fn: Callable[[Any], None] = init_schema,
     sync_fn: Callable[..., AssetSyncResult] = startup_sync_assets,
+    audit_fn: Callable[..., DataAuditSummary] = run_data_audit,
 ) -> SystemStartupResult:
     """Run all 5 system startup checks and initialization steps in order:
 
@@ -253,6 +256,11 @@ def system_startup(
             asset_result = sync_fn(db=pool, asset_class=asset_class)
         else:
             logger.info("[5/5] Skipping Alpaca asset sync (--skip-asset-sync)")
+
+        audit_result: DataAuditSummary | None = None
+        if audit_data:
+            logger.info("[6/6] Running market data audit & update process")
+            audit_result = audit_fn(db=pool)
     finally:
         pool.close()
 
@@ -265,6 +273,7 @@ def system_startup(
         database_started=True,
         schema_initialized=True,
         asset_sync=asset_result,
+        data_audit=audit_result,
     )
 
 
@@ -282,6 +291,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip downloading and upserting Alpaca assets (step 5).",
     )
+    parser.add_argument(
+        "--audit-data",
+        action="store_true",
+        help="Run the market data auditing and updating process after asset sync.",
+    )
     args = parser.parse_args(argv)
 
     if args.compose_only:
@@ -289,7 +303,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Generated {written}")
         return 0
 
-    result = system_startup(sync_assets=not args.skip_asset_sync)
+    result = system_startup(
+        sync_assets=not args.skip_asset_sync,
+        audit_data=args.audit_data,
+    )
     print(result.model_dump_json(indent=2))
     return 0
 

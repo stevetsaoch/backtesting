@@ -8,6 +8,7 @@ from schemas import (
     VenueEnvConfig,
     AlpacaConfig,
     MarketDataConfig,
+    DataAuditConfig,
 )
 
 ENV_PATH = "./env/config.toml"
@@ -35,3 +36,4 @@ NAUTILUS_CONFIG = NautilusConfig(**config["nautilus"])
 VENUE_ENV_CONFIG = VenueEnvConfig(**config["venue"])
 ALPACA_CONFIG = AlpacaConfig(**config["alpaca"])
 MARKET_DATA_CONFIG = MarketDataConfig(**config["market-data"])
+DATA_AUDIT_CONFIG = DataAuditConfig(**config.get("market-data", {}).get("audit", {}))

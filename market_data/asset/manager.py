@@ -85,10 +85,17 @@ class AssetManager:
         self,
         exchanges: Sequence[str] | None = None,
         status: AssetStatus | str | None = None,
+        statuses: Sequence[AssetStatus | str] | None = None,
         asset_class: AssetClass | str | None = None,
     ) -> list[str]:
+        norm_statuses = (
+            [s for item in statuses if (s := _enum_str(item)) is not None]
+            if statuses is not None
+            else None
+        )
         return self._repository.get_symbols(
             exchanges=exchanges,
             status=_enum_str(status),
+            statuses=norm_statuses,
             asset_class=_enum_str(asset_class),
         )

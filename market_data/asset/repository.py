@@ -107,6 +107,7 @@ class AssetRepository:
         self,
         exchanges: Sequence[str] | None = None,
         status: str | None = None,
+        statuses: Sequence[str] | None = None,
         asset_class: str | None = None,
     ) -> list[str]:
         clauses: list[psql.Composable] = []
@@ -115,7 +116,10 @@ class AssetRepository:
         if exchanges:
             clauses.append(psql.SQL("exchange = ANY(%s)"))
             params.append(list(exchanges))
-        if status is not None:
+        if statuses:
+            clauses.append(psql.SQL("status = ANY(%s)"))
+            params.append(list(statuses))
+        elif status is not None:
             clauses.append(psql.SQL("status = %s"))
             params.append(status)
         if asset_class is not None:
@@ -128,7 +132,7 @@ class AssetRepository:
             else psql.SQL("")
         )
         query = psql.SQL(
-            "SELECT symbol FROM market_data.assets {} ORDER BY symbol"
+            "SELECT DISTINCT symbol FROM market_data.assets {} ORDER BY symbol"
         ).format(where)
 
         with self._db.connection() as conn:

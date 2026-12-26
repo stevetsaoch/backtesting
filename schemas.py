@@ -40,6 +40,20 @@ class MarketDataConfig(BaseModel):
         return Path(v)
 
 
+class DataAuditConfig(BaseModel):
+    exchanges: list[str] = ["AMEX", "NASDAQ", "NYSE"]
+    statuses: list[str] | None = ["active", "inactive"]
+    timeframe: str = "1Min"
+    feed: str = "sip"
+    adjustment: str = "raw"
+    start_date: datetime.date = datetime.date(2016, 1, 1)
+    audit_every_n: int = 4
+    requests_per_minute: int = 190
+    rate_limit_burst: int = 10
+    rate_limit_safety_buffer: int = 5
+    sip_delay_minutes: int = 20
+
+
 class USStockDefault(BaseModel):
     symbol: str
     exchange: str = "SMART"

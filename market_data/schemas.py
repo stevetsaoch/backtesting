@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import enum
 import datetime
 from uuid import UUID
@@ -46,6 +48,47 @@ class SystemStartupResult(BaseModel):
     database_started: bool
     schema_initialized: bool
     asset_sync: AssetSyncResult | None = None
+    data_audit: DataAuditSummary | None = None
+
+
+class BarIndexRecord(BaseModel):
+    symbol: str
+    timeframe: str
+    year: int
+    month: int
+    started_at: datetime.datetime
+    ended_at: datetime.datetime
+    file_path: str
+    is_checked: bool = False
+    checked_date: datetime.datetime | None = None
+    is_audited: bool = False
+    audited_date: datetime.datetime | None = None
+
+
+class SymbolAuditResult(BaseModel):
+    symbol: str
+    timeframe: str
+    checked: int = 0
+    audited: int = 0
+    skipped_already_audited: int = 0
+    downloaded: int = 0
+    replaced_on_mismatch: int = 0
+    skipped_no_data: bool = False
+    error: str | None = None
+
+
+class DataAuditSummary(BaseModel):
+    timeframe: str
+    symbols_total: int = 0
+    symbols_processed: int = 0
+    symbols_skipped_no_data: int = 0
+    symbols_failed: int = 0
+    files_checked: int = 0
+    files_audited: int = 0
+    files_skipped_already_audited: int = 0
+    files_downloaded: int = 0
+    files_replaced_on_mismatch: int = 0
+    failed_symbols: list[str] = Field(default_factory=list)
 
 
 class IndexFields(BaseModel):
