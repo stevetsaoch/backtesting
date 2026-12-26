@@ -215,3 +215,35 @@ CREATE INDEX IF NOT EXISTS idx_corporate_actions_type_process_date
     ON market_data.corporate_actions (corporate_action_type, process_date);
 CREATE INDEX IF NOT EXISTS idx_corporate_actions_ex_date
     ON market_data.corporate_actions (ex_date);
+
+CREATE TABLE IF NOT EXISTS market_data.nautilus_bar_index (
+    symbol               TEXT NOT NULL,
+    timeframe            TEXT NOT NULL,
+    venue                TEXT NOT NULL,
+    bar_type             TEXT NOT NULL,
+    year                 SMALLINT NOT NULL,
+    month                SMALLINT NOT NULL,
+    status               TEXT NOT NULL,
+    source_file_path     TEXT NOT NULL,
+    source_audited_at    TIMESTAMP WITHOUT TIME ZONE,
+    catalog_file_path    TEXT,
+    raw_bar_count        INTEGER,
+    raw_first_bar_at     TIMESTAMP WITHOUT TIME ZONE,
+    raw_last_bar_at      TIMESTAMP WITHOUT TIME ZONE,
+    catalog_bar_count    INTEGER,
+    catalog_first_bar_at TIMESTAMP WITHOUT TIME ZONE,
+    catalog_last_bar_at  TIMESTAMP WITHOUT TIME ZONE,
+    mismatch_reason      TEXT,
+    error_message        TEXT,
+    audited_at           TIMESTAMP WITHOUT TIME ZONE,
+    transformed_at       TIMESTAMP WITHOUT TIME ZONE,
+    updated_at           TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    PRIMARY KEY (symbol, bar_type, year, month)
+);
+
+CREATE INDEX IF NOT EXISTS idx_nautilus_bar_index_symbol_tf
+    ON market_data.nautilus_bar_index (symbol, timeframe);
+CREATE INDEX IF NOT EXISTS idx_nautilus_bar_index_ym
+    ON market_data.nautilus_bar_index (year, month);
+CREATE INDEX IF NOT EXISTS idx_nautilus_bar_index_status
+    ON market_data.nautilus_bar_index (status);

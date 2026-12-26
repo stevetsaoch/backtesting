@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 import datetime
+
+from psycopg import sql as psql
 
 from market_data.db.pool import DatabasePool
 from market_data.schemas import BarIndexRecord, SymbolAuditState
@@ -62,6 +65,80 @@ class BarIndexRepository:
             )
             result[(rec.year, rec.month)] = rec
         return result
+
+    def get_audited(
+        self,
+        *,
+        timeframe: str | None = None,
+        symbols: Sequence[str] | None = None,
+        exchanges: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[BarIndexRecord]:
+        """Return audited bar_index rows matching optional filters, ordered by symbol/year/month."""
+        clauses: list[psql.Composable] = [psql.SQL("b.is_audited = TRUE")]
+        params: list[object] = []
+        join_assets = bool(exchanges or statuses)
+
+        if timeframe is not None:
+            clauses.append(psql.SQL("b.timeframe = %s"))
+            params.append(timeframe)
+        if symbols:
+            clauses.append(psql.SQL("b.symbol = ANY(%s)"))
+            params.append(list(symbols))
+        if exchanges:
+            clauses.append(psql.SQL("a.exchange = ANY(%s)"))
+            params.append(list(exchanges))
+        if statuses:
+            clauses.append(psql.SQL("a.status = ANY(%s)"))
+            params.append(list(statuses))
+
+        from_clause = (
+            psql.SQL(
+                """
+                FROM market_data.bar_index b
+                JOIN (
+                    SELECT DISTINCT symbol, exchange, status
+                    FROM market_data.assets
+                ) a ON a.symbol = b.symbol
+                """
+            )
+            if join_assets
+            else psql.SQL("FROM market_data.bar_index b")
+        )
+        where_clause = psql.SQL("WHERE ") + psql.SQL(" AND ").join(clauses)
+        distinct_prefix = psql.SQL("DISTINCT ") if join_assets else psql.SQL("")
+
+        query = psql.SQL(
+            """
+            SELECT {}
+                b.symbol, b.timeframe, b.year, b.month,
+                b.started_at, b.ended_at, b.file_path,
+                b.is_checked, b.checked_at, b.is_audited, b.audited_at
+            {}
+            {}
+            ORDER BY b.symbol, b.year, b.month
+            """
+        ).format(distinct_prefix, from_clause, where_clause)
+
+        with self._db.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+
+        return [
+            BarIndexRecord(
+                symbol=str(r["symbol"]),
+                timeframe=str(r["timeframe"]),
+                year=int(r["year"]),
+                month=int(r["month"]),
+                started_at=_to_naive_utc(r["started_at"]),
+                ended_at=_to_naive_utc(r["ended_at"]),
+                file_path=str(r["file_path"]),
+                is_checked=bool(r["is_checked"]),
+                checked_at=_to_naive_local(r["checked_at"]) if r["checked_at"] else None,
+                is_audited=bool(r["is_audited"]),
+                audited_at=_to_naive_local(r["audited_at"]) if r["audited_at"] else None,
+            )
+            for r in rows
+        ]
 
     def upsert_checked(
         self,

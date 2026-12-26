@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import enum
 import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -151,6 +151,73 @@ class DataAuditSummary(BaseModel):
     files_downloaded: int = 0
     files_replaced_on_mismatch: int = 0
     failed_symbols: list[str] = Field(default_factory=list)
+
+
+NautilusTransformStatus = Literal[
+    "transformed",
+    "audited_match",
+    "replaced",
+    "failed",
+    "skipped_empty",
+    "missing_raw",
+]
+
+
+class NautilusBarIndexRecord(BaseModel):
+    symbol: str
+    timeframe: str
+    venue: str
+    bar_type: str
+    year: int
+    month: int
+    status: NautilusTransformStatus
+    source_file_path: str
+    source_audited_at: datetime.datetime | None = None
+    catalog_file_path: str | None = None
+    raw_bar_count: int | None = None
+    raw_first_bar_at: datetime.datetime | None = None
+    raw_last_bar_at: datetime.datetime | None = None
+    catalog_bar_count: int | None = None
+    catalog_first_bar_at: datetime.datetime | None = None
+    catalog_last_bar_at: datetime.datetime | None = None
+    mismatch_reason: str | None = None
+    error_message: str | None = None
+    audited_at: datetime.datetime | None = None
+    transformed_at: datetime.datetime | None = None
+    updated_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+
+
+class SymbolTransformResult(BaseModel):
+    symbol: str
+    timeframe: str
+    bar_type: str
+    transformed: int = 0
+    audited_match: int = 0
+    replaced: int = 0
+    skipped_up_to_date: int = 0
+    skipped_empty: int = 0
+    missing_raw: int = 0
+    failed: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+class CatalogTransformSummary(BaseModel):
+    catalog_path: str
+    venue: str
+    timeframe: str
+    dry_run: bool = False
+    symbols_total: int = 0
+    symbols_processed: int = 0
+    symbols_with_errors: int = 0
+    months_total: int = 0
+    months_transformed: int = 0
+    months_audited_match: int = 0
+    months_replaced: int = 0
+    months_skipped_up_to_date: int = 0
+    months_skipped_empty: int = 0
+    months_missing_raw: int = 0
+    months_failed: int = 0
+    failed_items: list[str] = Field(default_factory=list)
 
 
 class IndexFields(BaseModel):
