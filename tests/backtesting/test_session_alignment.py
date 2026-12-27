@@ -202,6 +202,51 @@ class TestSessionAlignment(unittest.TestCase):
         clock.set_time(datetime.datetime(2025, 11, 28, 18, 0, tzinfo=datetime.timezone.utc))
         self.assertTrue(ev._check_forced_close_time_trigger())
 
+    def test_actor_post_on_bar_converts_utc_to_et_for_snapshot_time(self) -> None:
+        from actor.intraday import ConsolidationAndBreakoutIndicatorManageActor
+
+        recorded_times: list[datetime.time] = []
+        fake_wl = SimpleNamespace(update=lambda t: recorded_times.append(t))
+        actor = ConsolidationAndBreakoutIndicatorManageActor.__new__(
+            ConsolidationAndBreakoutIndicatorManageActor
+        )
+        actor._watchlist_manager = fake_wl  # type: ignore[assignment]
+
+        # None session datetime is safely ignored
+        actor._current_session_datetime = None
+        actor._post_on_bar(None)
+        self.assertEqual(recorded_times, [])
+
+        # EST (UTC-5): 2025-01-15 14:30 UTC -> 09:30 ET, 15:30 UTC -> 10:30 ET
+        actor._current_session_datetime = datetime.datetime(
+            2025, 1, 15, 14, 30, tzinfo=datetime.timezone.utc
+        )
+        actor._post_on_bar(None)
+        actor._current_session_datetime = datetime.datetime(
+            2025, 1, 15, 15, 30, tzinfo=datetime.timezone.utc
+        )
+        actor._post_on_bar(None)
+
+        # EDT (UTC-4): 2025-07-15 14:29 UTC -> 10:29 ET, 14:30 UTC -> 10:30 ET
+        actor._current_session_datetime = datetime.datetime(
+            2025, 7, 15, 14, 29, tzinfo=datetime.timezone.utc
+        )
+        actor._post_on_bar(None)
+        actor._current_session_datetime = datetime.datetime(
+            2025, 7, 15, 14, 30, tzinfo=datetime.timezone.utc
+        )
+        actor._post_on_bar(None)
+
+        self.assertEqual(
+            recorded_times,
+            [
+                datetime.time(9, 30),
+                datetime.time(10, 30),
+                datetime.time(10, 29),
+                datetime.time(10, 30),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
