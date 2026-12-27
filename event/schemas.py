@@ -46,15 +46,15 @@ class EventPayload(BaseModel):
 
 
 class Event(BaseModel):
+    model_config = ConfigDict(use_enum_values=True, frozen=True)
+
     event_type: EventType
     created_at: datetime.datetime
     payload: EventPayload
 
-    model_config = {"use_enum_values": True}
-
     @field_serializer("payload")
-    def serialize_payload(self, payload, _info):
-        out = {}
+    def serialize_payload(self, payload: EventPayload, _info: object) -> dict[str, object]:
+        out: dict[str, object] = {}
         for k, v in payload.model_dump().items():
             if isinstance(k, enum.Enum):
                 out[k.value] = v
