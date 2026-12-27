@@ -3,7 +3,9 @@ from __future__ import annotations
 import datetime
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 from nautilus_trader.model.enums import BarAggregation
@@ -31,15 +33,17 @@ from market_data.transformer.transformer import (
 )
 from mission.builder import MissionConfigBuilder
 from mission.manager import MissionManager
-from preset.repository import PresetRepository
+from mission.store import InMemoryMissionStore
 from preset.schemas import PresetOutbound
 from schemas import (
     BacktestingPresetOutbound,
     BarPresetOutbound,
     CatalogPresetOutbound,
     ManagerPresetOutbound,
+    SweepConfig,
     VenuePresetOutbound,
     WarmupDataDatetimeDeltaPresetOutbound,
+    build_bar_type_str,
 )
 from trading_rule.schemas import TradingRulePresetOutbound
 from trading_signal.schemas import FactorPresetOutbound, SignalMetaPresetOutbound
@@ -59,18 +63,28 @@ class _FakeCalendarRepo:
             for d in dates
         ]
 
-    def get_range(self, start_date: datetime.date, end_date: datetime.date):
+    def get_range(
+        self, start_date: datetime.date, end_date: datetime.date
+    ) -> list[MarketCalendarFields]:
         return [r for r in self._rows if start_date <= r.date <= end_date]
 
 
-def _make_preset(catalog_path: Path) -> PresetOutbound:
+def make_test_preset(
+    catalog_path: Path, *, with_sweep: bool = False
+) -> PresetOutbound:
     fields = [
         IndicatorFieldPresetOutbound(
             name="intraday_high",
             field_name="intraday_high",
             field_type="float",
             bar_spec_requirement=f"1-{BarAggregation.MINUTE}",
-            sweep=None,
+            operator="lte" if with_sweep else None,
+            threshold=0.01 if with_sweep else None,
+            sweep=(
+                SweepConfig(field_name="threshold", values=[0.01, 0.02])
+                if with_sweep
+                else None
+            ),
         )
     ]
     return PresetOutbound(
@@ -180,9 +194,8 @@ def _make_preset(catalog_path: Path) -> PresetOutbound:
 
 
 class TestMissionRefactor(unittest.TestCase):
-    def test_mission_manager_and_builder_with_providers(self) -> None:
+    def test_mission_manager_store_and_builder_with_providers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "record dir"
             cat_path = Path(tmp) / "catalog"
             bar_type, bar_step = build_bar_type("AAPL", "SIM", "1Min")
             instrument = build_equity_instrument("AAPL", "SIM")
@@ -208,9 +221,7 @@ class TestMissionRefactor(unittest.TestCase):
                 bar_step=bar_step,
             )
 
-            preset = _make_preset(cat_path)
-            PresetRepository(root_dir=root, preset_pairs={"p1": preset}).save_presets()
-
+            store = InMemoryMissionStore()
             cal_service = TradingCalendarService(
                 _FakeCalendarRepo(
                     [
@@ -225,8 +236,8 @@ class TestMissionRefactor(unittest.TestCase):
                 calendar_service=cal_service,
             )
             mm = MissionManager(
+                store=store,
                 builder=builder,
-                record_root_dir=root,
                 preset_name="p1",
                 window_size=1,
                 window_unit="day",
@@ -237,28 +248,29 @@ class TestMissionRefactor(unittest.TestCase):
                 universe_provider=StaticUniverseProvider(["AAPL"]),
                 calendar_service=cal_service,
             )
-            mm.build_missions()
 
-            mission_dir = root / "p1"
-            df = pd.read_parquet(mission_dir / mm.MISSIONS_PARQUET)
-            is_row = df[df["oos"] == False].iloc[0]  # noqa: E712
+            preset = make_test_preset(cat_path)
+            run_id = mm.prepare_run(preset)
+
+            # Both IS and OOS rows are persisted cleanly without stripping OOS rows
+            all_missions = store.list_missions(run_id)
+            self.assertEqual(len(all_missions), 2)
+            self.assertEqual([m.kind for m in all_missions], ["is", "oos"])
+            self.assertIsNotNone(all_missions[0].config)
+            self.assertIsNone(all_missions[1].config)
             self.assertEqual(
-                pd.Timestamp(is_row["data_start_datetime"]).to_pydatetime(),
+                all_missions[0].data_start_datetime,
                 datetime.datetime(2025, 1, 6, 14, 30),
             )
             self.assertEqual(
-                pd.Timestamp(is_row["data_end_datetime"]).to_pydatetime(),
+                all_missions[0].data_end_datetime,
                 datetime.datetime(2025, 1, 6, 21, 0),
             )
 
-            # Materialize only IS mission row (avoid OOS row which has null preset fields)
-            is_only_df = df[df["oos"] == False]  # noqa: E712
-            is_only_df.to_parquet(mission_dir / mm.MISSIONS_PARQUET, index=False)
-
-            configs = list(mm.get_mission_configs(mission_dir))
+            # iter_pending_mission_configs yields only IS mission and builds cleanly
+            configs = list(mm.iter_pending_mission_configs(run_id))
             self.assertEqual(len(configs), 1)
             cfg = configs[0]
-            # Trading-day warmup skips weekend (2025-01-06 -> 2025-01-03)
             self.assertEqual(
                 cfg.catalog.warmup_data_start_datetime.date(),
                 datetime.date(2025, 1, 3),
@@ -266,10 +278,88 @@ class TestMissionRefactor(unittest.TestCase):
             self.assertEqual(len(cfg.catalog.instruments or []), 1)
             self.assertEqual(len(cfg.catalog.bars or []), 2)
 
-            # Verify status update works with space in path
-            mm.update_mission_status(mission_dir, cfg.mission)
-            updated = pd.read_parquet(mission_dir / mm.MISSIONS_PARQUET)
-            self.assertTrue(bool(updated.iloc[0]["is_finished"]))
+            # Fee estimation preserves share-based fee between min and max:
+            # order_value_maximum = 40_000, target_profit_minimum = 10 -> 4000 shares * 0.005 = 20.0
+            # max_fee = 0.01 * 40_000 = 400.0; one_way = 20.0; round_trip = 40.0
+            self.assertEqual(
+                cfg.trading_rule.risk_rule.cost_estimated_per_trade,
+                Decimal("40.0"),
+            )
+
+            # Resume returns same active run_id
+            resumed_id = mm.prepare_run(preset)
+            self.assertEqual(resumed_id, run_id)
+
+            # Mark completed -> no pending missions left & run finalizes to completed
+            mm.mark_running(run_id, cfg.mission)
+            mm.mark_completed(run_id, cfg.mission)
+            self.assertEqual(list(mm.iter_pending_mission_configs(run_id)), [])
+            self.assertTrue(mm.finalize_run_if_done(run_id))
+            run_record = store.get_run(run_id)
+            self.assertIsNotNone(run_record)
+            assert run_record is not None
+            self.assertEqual(run_record.status, "completed")
+
+            # After completion, prepare_run creates a fresh run
+            second_run_id = mm.prepare_run(preset)
+            self.assertNotEqual(second_run_id, run_id)
+
+            # new_run=True forces a fresh run even while second_run_id is active
+            third_run_id = mm.prepare_run(preset, new_run=True)
+            self.assertNotEqual(third_run_id, second_run_id)
+
+            # Explicit run_id resumes target run; unknown run_id raises ValueError
+            self.assertEqual(mm.prepare_run(preset, run_id=second_run_id), second_run_id)
+            with self.assertRaises(ValueError):
+                mm.prepare_run(preset, run_id=uuid4())
+            with self.assertRaises(ValueError):
+                mm.prepare_run(preset, run_id=second_run_id, new_run=True)
+
+    def test_build_bar_type_str_supports_trade_bid_ask_and_internal(self) -> None:
+        self.assertEqual(
+            build_bar_type_str(
+                symbol="aapl",
+                venue="sim",
+                external_bar_size=1,
+                external_bar_unit="minute",
+                l1_type="trade",
+                external=True,
+            ),
+            "AAPL.SIM-1-MINUTE-LAST-EXTERNAL",
+        )
+        self.assertEqual(
+            build_bar_type_str(
+                symbol="AAPL",
+                venue="SIM",
+                external_bar_size=1,
+                external_bar_unit="minute",
+                l1_type="bid",
+                external=True,
+            ),
+            "AAPL.SIM-1-MINUTE-BID-EXTERNAL",
+        )
+        self.assertEqual(
+            build_bar_type_str(
+                symbol="AAPL",
+                venue="SIM",
+                external_bar_size=1,
+                external_bar_unit="minute",
+                l1_type="ask",
+                external=False,
+                internal_bar_size=5,
+                internal_bar_unit="minute",
+            ),
+            "AAPL.SIM-5-MINUTE-ASK-INTERNAL@1-MINUTE-EXTERNAL",
+        )
+        with self.assertRaises(ValueError):
+            build_bar_type_str(
+                symbol="AAPL",
+                venue="SIM",
+                external_bar_size=1,
+                external_bar_unit="minute",
+                l1_type="trade",
+                external=False,
+            )
 
 
 if __name__ == "__main__":

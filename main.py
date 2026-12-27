@@ -12,6 +12,10 @@ import argparse
 import datetime
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_PRESETS_DIR = PROJECT_ROOT / "preset" / "presets"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,7 +25,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset",
         default="consolidation_and_breakout_v1",
-        help="Preset name registered under ./preset/presets.",
+        help="Preset name registered under preset/presets.",
+    )
+    parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Optional existing run UUID to resume.",
+    )
+    parser.add_argument(
+        "--new-run",
+        action="store_true",
+        help="Create a fresh run instead of resuming the latest active run for --preset.",
     )
     parser.add_argument(
         "--start-date",
@@ -107,26 +121,26 @@ def run_backtest(args: argparse.Namespace) -> None:
     from market_data.transformer.repository import NautilusBarIndexRepository
     from mission.builder import MissionConfigBuilder
     from mission.manager import MissionManager
+    from mission.store import PostgresMissionStore
     from preset.registry import PresetRegistry
-    from preset.repository import PresetRepository
     from runner import BacktestingRunner
 
     record_dir = Path(args.record_dir or NAUTILUS_CONFIG.record_path)
     catalog_path = Path(args.catalog_path or NAUTILUS_CONFIG.catalog_path)
     window_unit: Literal["day", "month"] = args.window_unit
     start_date = datetime.date.fromisoformat(args.start_date)
+    parsed_run_id = UUID(args.run_id) if args.run_id else None
 
-    preset_registry = PresetRegistry(presets_path=Path("./preset/presets"))
+    preset_registry = PresetRegistry(presets_path=DEFAULT_PRESETS_DIR)
     preset_registry.load_all()
-
-    preset_repository = PresetRepository(
-        root_dir=record_dir, preset_pairs=preset_registry.all()
-    )
-    preset_repository.save_presets()
+    selected_preset = preset_registry.get(args.preset)
 
     pool = DatabasePool(POSTGRES_CONFIG)
     pool.open()
     try:
+        mission_store = PostgresMissionStore(pool)
+        mission_store.init_schema()
+
         calendar_service = TradingCalendarService(MarketCalendarRepository(pool))
         nautilus_index_repo = NautilusBarIndexRepository(pool)
 
@@ -160,8 +174,8 @@ def run_backtest(args: argparse.Namespace) -> None:
             calendar_service=calendar_service,
         )
         mission_manager = MissionManager(
+            store=mission_store,
             builder=builder,
-            record_root_dir=record_dir,
             preset_name=args.preset,
             window_size=args.window_size,
             window_unit=window_unit,
@@ -172,18 +186,22 @@ def run_backtest(args: argparse.Namespace) -> None:
             universe_provider=universe_provider,
             calendar_service=calendar_service,
         )
-        mission_manager.build_missions()
+        run_id = mission_manager.prepare_run(
+            selected_preset,
+            run_id=parsed_run_id,
+            new_run=args.new_run,
+        )
+        run_output_dir = record_dir / args.preset / str(run_id)
 
         runner = BacktestingRunner(
-            preset_registry=preset_registry,
-            preset_repository=preset_repository,
+            run_id=run_id,
+            output_dir=run_output_dir,
             mission_manager=mission_manager,
             trader_id=args.trader_id,
             log_level=args.log_level,
             time_bars_timestamp_on_close=True,
             time_bars_build_with_no_updates=True,
             time_bars_skip_first_non_full_bar=True,
-            mission_file_path=record_dir / args.preset,
             actor_name=args.actor_name,
             strategy_name=args.strategy_name,
             calendar_service=calendar_service,

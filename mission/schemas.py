@@ -1,32 +1,63 @@
-import math
-import datetime
-from pydantic import field_validator
+from __future__ import annotations
 
+import datetime
+import math
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+
+from candidate.schemas import RankingConfig, RankingPresetInbound
 from indicator.schemas import (
     IndicatorFieldConfig,
     IndicatorFieldPresetInbound,
     IndicatorMeta,
     IndicatorMetaPresetInbound,
 )
+from preset.schemas import PresetInbound
+from schemas import (
+    BacktestingConfig,
+    BacktestingPresetInbound,
+    CatalogConfig,
+    CatalogPresetInbound,
+    ManagerConfig,
+    ManagerPresetInbound,
+    VenueConfig,
+    VenuePresetInbound,
+)
+from trading_rule.schemas import TradingRule, TradingRulePresetInbound
 from trading_signal.schemas import (
     FactorConfig,
     FactorPresetInbound,
     SignalMeta,
     SignalMetaPresetInbound,
 )
-from candidate.schemas import RankingPresetInbound, RankingConfig
-from trading_rule.schemas import TradingRule, TradingRulePresetInbound
-from schemas import (
-    ManagerConfig,
-    ManagerPresetInbound,
-    VenueConfig,
-    VenuePresetInbound,
-    CatalogConfig,
-    CatalogPresetInbound,
-    BacktestingConfig,
-    BacktestingPresetInbound,
-)
-from pydantic import BaseModel
+
+RunStatus = Literal["active", "completed", "failed"]
+MissionKind = Literal["is", "oos"]
+MissionStatus = Literal["pending", "running", "completed", "failed"]
+
+
+class RunParams(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    window_size: int
+    window_unit: Literal["day", "month"]
+    is_window_size: int
+    oos_window_size: int
+    cycle: int
+    start_date: datetime.date
+
+
+class RunRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    run_id: UUID
+    preset_name: str
+    params: RunParams
+    status: RunStatus = "active"
+    created_at: datetime.datetime
+    updated_at: datetime.datetime
 
 
 class MissionInbound(BaseModel):
@@ -54,10 +85,63 @@ class MissionInbound(BaseModel):
 
     @field_validator("*", mode="before")
     @classmethod
-    def nan_to_none(cls, v):
+    def nan_to_none(cls, v: Any) -> Any:
         if isinstance(v, float) and math.isnan(v):
             return None
         return v
+
+
+class MissionRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    run_id: UUID
+    mission_id: str
+    name: str
+    cycle: str
+    kind: MissionKind
+    preset_index: int | None = None
+    data_start_datetime: datetime.datetime
+    data_end_datetime: datetime.datetime
+    config: PresetInbound | None = None
+    status: MissionStatus = "pending"
+    error_message: str | None = None
+    started_at: datetime.datetime | None = None
+    finished_at: datetime.datetime | None = None
+
+    @model_validator(mode="after")
+    def _validate_kind_fields(self) -> MissionRecord:
+        if self.kind == "is":
+            if self.config is None:
+                raise ValueError("IS mission record requires a non-null config.")
+            if self.preset_index is None:
+                raise ValueError("IS mission record requires a non-null preset_index.")
+        return self
+
+    def to_mission_inbound(self) -> MissionInbound:
+        if self.config is None or self.preset_index is None:
+            raise ValueError(
+                f"Mission '{self.mission_id}' (kind={self.kind}) has no executable PresetInbound config."
+            )
+        return MissionInbound(
+            name=self.name,
+            mission=self.mission_id,
+            cycle=self.cycle,
+            oos=self.kind == "oos",
+            preset_index=str(self.preset_index),
+            data_start_datetime=self.data_start_datetime,
+            data_end_datetime=self.data_end_datetime,
+            is_finished=self.status == "completed",
+            indicator_field_presets=self.config.indicator_field_presets,
+            indicator_meta_presets=self.config.indicator_meta_presets,
+            trading_signal_factor_presets=self.config.trading_signal_factor_presets,
+            trading_signal_meta_presets=self.config.trading_signal_meta_presets,
+            trading_rule_preset=self.config.trading_rule_preset,
+            candidate_ranking_preset=self.config.candidate_ranking_preset,
+            manager_preset=self.config.manager_preset,
+            venue_preset=self.config.venue_preset,
+            catalog_preset=self.config.catalog_preset,
+            backtesting_preset=self.config.backtesting_preset,
+        )
 
 
 class MissionOutbound(BaseModel):

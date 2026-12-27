@@ -1,209 +1,143 @@
+from __future__ import annotations
+
 import datetime
 from decimal import Decimal
 
-from nautilus_trader.model import Venue, Currency, Money, InstrumentId, BarType
 from nautilus_trader.backtest.models import FillModel, LatencyModel
-from nautilus_trader.model.enums import OmsType, AccountType
+from nautilus_trader.model import BarType, Currency, InstrumentId, Money, Venue
+from nautilus_trader.model.enums import AccountType, OmsType
 
-from market_data.provider.calendar import TradingCalendarService
-from market_data.provider.catalog_loader import CatalogBarLoader
-
+from candidate.schemas import (
+    FactorRankingPresetInbound,
+    PercentileRankingConfig,
+    RankingConfig,
+    RankingPresetInbound,
+    ZScoreRankingConfig,
+)
 from indicator.schemas import (
     IndicatorFieldConfig,
     IndicatorFieldPresetInbound,
     IndicatorMeta,
     IndicatorMetaPresetInbound,
 )
-from trading_signal.schemas import FactorPresetInbound, FactorConfig
-from trading_signal.schemas import (
-    FactorRankingConfigs,
-    AggregationMethod,
+from market_data.provider.calendar import TradingCalendarService
+from market_data.provider.catalog_loader import CatalogBarLoader
+from mission.schemas import MissionInbound, MissionOutbound
+from schemas import (
+    BacktestingConfig,
+    BacktestingPresetInbound,
+    BarPresetInbound,
+    CatalogConfig,
+    CatalogPresetInbound,
+    ManagerConfig,
+    ManagerPresetInbound,
+    Operator,
+    VenueConfig,
+    VenuePresetInbound,
+    build_bar_type_str,
 )
-from candidate.schemas import (
-    FactorRankingPresetInbound,
-    PercentileRankingConfig,
-    ZScoreRankingConfig,
-    RankingPresetInbound,
-    RankingConfig,
-)
-from trading_signal.schemas import SignalMetaPresetInbound, SignalMeta
 from trading_rule.schemas import (
-    TradingRulePresetInbound,
-    TradingRule,
-    PortfolioInfo,
     FeeModelInfo,
     OrderRule,
+    PortfolioInfo,
     PositionRule,
     RiskRule,
     SessionRule,
+    TradingRule,
+    TradingRulePresetInbound,
 )
-
-from schemas import (
-    Operator,
-    ManagerConfig,
-    ManagerPresetInbound,
-    VenuePresetInbound,
-    VenueConfig,
-    BarPresetInbound,
-    CatalogPresetInbound,
-    CatalogConfig,
-    BacktestingPresetInbound,
-    BacktestingConfig,
+from trading_signal.schemas import (
+    AggregationMethod,
+    FactorConfig,
+    FactorPresetInbound,
+    FactorRankingConfigs,
+    SignalMeta,
+    SignalMetaPresetInbound,
 )
-from mission.schemas import MissionInbound, MissionOutbound
 from util import load_class_from_path
 
 
 class MissionConfigBuilder:
+    """Stateless builder transforming ``MissionInbound`` into ``MissionOutbound``."""
+
     def __init__(
         self,
         *,
         catalog_loader: CatalogBarLoader | None = None,
         calendar_service: TradingCalendarService | None = None,
-    ):
+    ) -> None:
         self._catalog_loader = catalog_loader
         self._calendar_service = calendar_service
-        self._indicator_fields: list[IndicatorFieldConfig] = []
-        self._indicator_metas: list[IndicatorMeta] = []
-        self._trading_signal_factors: list[FactorConfig] = []
-        self._trading_signal_metas: list[SignalMeta] = []
-        self._trading_rule: TradingRule
-        self._managers: ManagerConfig
-        self._venue: VenueConfig
-        self._catalog: CatalogConfig
-        self._backtesting_config: BacktestingConfig
 
-    def mission_build(self, mission_inbound: MissionInbound) -> MissionOutbound:
-        for indicator_field_preset in mission_inbound.indicator_field_presets:
-            self._indicator_fields.append(
-                self._build_indicator_fields(indicator_field_preset)
-            )
-        for indicator_meta_preset in mission_inbound.indicator_meta_presets:
-            self._indicator_metas.append(
-                self._build_indicator_meta(indicator_meta_preset)
-            )
-
-        for trading_signal_factor in mission_inbound.trading_signal_factor_presets:
-            self._trading_signal_factors.append(
-                self._build_trading_signal_factor(trading_signal_factor)
-            )
-        for trading_signal_meta in mission_inbound.trading_signal_meta_presets:
-            self._trading_signal_metas.append(
-                self._build_trading_signal_meta(trading_signal_meta)
-            )
-        self._trading_rule = self._build_trading_rule(
-            mission_inbound.trading_rule_preset
-        )
-        self._candidate_ranking_config = self._build_candidate_ranking_config(
+    def build(
+        self,
+        mission_inbound: MissionInbound,
+        *,
+        symbol_size: int | None = None,
+    ) -> MissionOutbound:
+        indicator_fields = [
+            self._build_indicator_fields(preset)
+            for preset in mission_inbound.indicator_field_presets
+        ]
+        indicator_metas = [
+            self._build_indicator_meta(preset, indicator_fields)
+            for preset in mission_inbound.indicator_meta_presets
+        ]
+        trading_signal_factors = [
+            self._build_trading_signal_factor(preset)
+            for preset in mission_inbound.trading_signal_factor_presets
+        ]
+        trading_signal_metas = [
+            self._build_trading_signal_meta(preset, trading_signal_factors)
+            for preset in mission_inbound.trading_signal_meta_presets
+        ]
+        trading_rule = self._build_trading_rule(mission_inbound.trading_rule_preset)
+        candidate_ranking_config = self._build_candidate_ranking_config(
             mission_inbound.candidate_ranking_preset
         )
-        self._managers = self._build_manager_config(mission_inbound.manager_preset)
-        self._venue = self._build_venue_config(mission_inbound.venue_preset)
-        self._catalog = self._build_catalog_config(
+        managers = self._build_manager_config(mission_inbound.manager_preset)
+        venue = self._build_venue_config(mission_inbound.venue_preset)
+        catalog = self._build_catalog_config(
             mission_inbound.catalog_preset,
+            venue_str=str(venue.venue),
             data_start_datetime=mission_inbound.data_start_datetime,
             data_end_datetime=mission_inbound.data_end_datetime,
+            symbol_size=symbol_size,
         )
-        self._backtesting_config = self._build_backtesting_config(
+        backtesting_config = self._build_backtesting_config(
             mission_inbound.backtesting_preset
         )
-        mission_outbound = MissionOutbound(
+        return MissionOutbound(
+            name=mission_inbound.name,
             mission=mission_inbound.mission,
             preset_index=mission_inbound.preset_index,
             oos=mission_inbound.oos,
-            name=mission_inbound.name,
             cycle=mission_inbound.cycle,
             is_finished=mission_inbound.is_finished,
-            indicator_fields=self._indicator_fields,
-            indicator_metas=self._indicator_metas,
-            trading_signal_factors=self._trading_signal_factors,
-            trading_signal_metas=self._trading_signal_metas,
-            trading_rule=self._trading_rule,
-            candidate_ranking_config=self._candidate_ranking_config,
-            managers=self._managers,
-            venue=self._venue,
-            catalog=self._catalog,
-            backtesting_config=self._backtesting_config,
+            indicator_fields=indicator_fields,
+            indicator_metas=indicator_metas,
+            trading_signal_factors=trading_signal_factors,
+            trading_signal_metas=trading_signal_metas,
+            trading_rule=trading_rule,
+            candidate_ranking_config=candidate_ranking_config,
+            managers=managers,
+            venue=venue,
+            catalog=catalog,
+            backtesting_config=backtesting_config,
         ).model_copy(deep=True)
 
-        self._reset()
-        return mission_outbound
+    def mission_build(self, mission_inbound: MissionInbound) -> MissionOutbound:
+        return self.build(mission_inbound)
 
     def debug_build(
         self, mission_inbound: MissionInbound, symbol_size: int
     ) -> MissionOutbound:
-        for indicator_field_preset in mission_inbound.indicator_field_presets:
-            self._indicator_fields.append(
-                self._build_indicator_fields(indicator_field_preset)
-            )
-        for indicator_meta_preset in mission_inbound.indicator_meta_presets:
-            self._indicator_metas.append(
-                self._build_indicator_meta(indicator_meta_preset)
-            )
-
-        for trading_signal_factor in mission_inbound.trading_signal_factor_presets:
-            self._trading_signal_factors.append(
-                self._build_trading_signal_factor(trading_signal_factor)
-            )
-        for trading_signal_meta in mission_inbound.trading_signal_meta_presets:
-            self._trading_signal_metas.append(
-                self._build_trading_signal_meta(trading_signal_meta)
-            )
-        self._trading_rule = self._build_trading_rule(
-            mission_inbound.trading_rule_preset
-        )
-        self._candidate_ranking_config = self._build_candidate_ranking_config(
-            mission_inbound.candidate_ranking_preset
-        )
-        self._managers = self._build_manager_config(mission_inbound.manager_preset)
-        self._venue = self._build_venue_config(mission_inbound.venue_preset)
-        self._catalog = self._debug_build_catalog_config(
-            data_start_datetime=mission_inbound.data_start_datetime,
-            data_end_datetime=mission_inbound.data_end_datetime,
-            symbol_size=symbol_size,
-            preset=mission_inbound.catalog_preset,
-        )
-        self._backtesting_config = self._build_backtesting_config(
-            mission_inbound.backtesting_preset
-        )
-        mission_outbound = MissionOutbound(
-            name=mission_inbound.name,
-            mission=mission_inbound.mission,
-            preset_index=mission_inbound.preset_index,
-            oos=mission_inbound.oos,
-            cycle=mission_inbound.cycle,
-            is_finished=mission_inbound.is_finished,
-            indicator_fields=self._indicator_fields,
-            indicator_metas=self._indicator_metas,
-            trading_signal_factors=self._trading_signal_factors,
-            trading_signal_metas=self._trading_signal_metas,
-            trading_rule=self._trading_rule,
-            candidate_ranking_config=self._candidate_ranking_config,
-            managers=self._managers,
-            venue=self._venue,
-            catalog=self._catalog,
-            backtesting_config=self._backtesting_config,
-        ).model_copy(deep=True)
-
-        self._reset()
-        return mission_outbound
+        return self.build(mission_inbound, symbol_size=symbol_size)
 
     def _build_indicator_fields(
         self, preset: IndicatorFieldPresetInbound
     ) -> IndicatorFieldConfig:
-        """
-        name: str
-        field_name: str
-        field_type: str
-        depends_on: tuple[str,...]
-        bar_spec_requirement: str
-        params: dict | None = field(default=None)
-        operator: Operator | None = field(default=None)
-        threshold: float | None = field(default=None)
-        bar_buffer_size: int | None = field(default=None)
-
-        """
-        indf = IndicatorFieldConfig(
+        return IndicatorFieldConfig(
             name=preset.name,
             field_name=preset.field_name,
             field_type=preset.field_type,
@@ -219,46 +153,30 @@ class MissionConfigBuilder:
             bar_buffer_size=preset.bar_buffer_size,
         )
 
-        return indf
-
     def _build_indicator_meta(
-        self, preset: IndicatorMetaPresetInbound
+        self,
+        preset: IndicatorMetaPresetInbound,
+        indicator_fields: list[IndicatorFieldConfig],
     ) -> IndicatorMeta:
-        """
-        name: str
-        indicator_name: str
-        field_configs: list[IndicatorFieldConfig]
-
-        """
-        indm = IndicatorMeta(
+        return IndicatorMeta(
             name=preset.name,
             indicator_name=preset.indicator_name,
             field_configs=[
-                f for f in self._indicator_fields if f.name in preset.field_configs
+                f for f in indicator_fields if f.name in preset.field_configs
             ],
         )
-        return indm
 
     def _build_trading_signal_factor(self, preset: FactorPresetInbound) -> FactorConfig:
-        """
-        name: str
-        operator: Operator
-        threshold: float
-        bar_spec_requirement: str
-        # for ranking,
-        ascending: bool
-        ranking_config: RankingConfigs
-        bar_buffer_size: int
-
-        """
-        ranking_preset = FactorRankingPresetInbound(**preset.ranking_config)
+        ranking_preset = FactorRankingPresetInbound.model_validate(
+            preset.ranking_config
+        )
         ranking_config = FactorRankingConfigs(
             percentile=PercentileRankingConfig(
                 **ranking_preset.percentile.model_dump()
             ),
             zscore=ZScoreRankingConfig(**ranking_preset.zscore.model_dump()),
         )
-        factor = FactorConfig(
+        return FactorConfig(
             name=preset.name,
             operator=Operator(preset.operator),
             threshold=preset.threshold,
@@ -267,22 +185,16 @@ class MissionConfigBuilder:
             ranking_config=ranking_config,
             bar_buffer_size=preset.bar_buffer_size,
         )
-        return factor
 
-    def _build_trading_signal_meta(self, preset: SignalMetaPresetInbound) -> SignalMeta:
-        """
-        name: str
-        factor_configs: list[FactorConfig]
-        internal_aggregation_method: AggregationMethod
-        is_entry_signal: bool
-        is_exit_signal: bool
-        """
-        sigm = SignalMeta(
+    def _build_trading_signal_meta(
+        self,
+        preset: SignalMetaPresetInbound,
+        trading_signal_factors: list[FactorConfig],
+    ) -> SignalMeta:
+        return SignalMeta(
             name=preset.name,
             factor_configs=[
-                fc
-                for fc in self._trading_signal_factors
-                if fc.name in preset.factor_configs
+                fc for fc in trading_signal_factors if fc.name in preset.factor_configs
             ],
             internal_aggregation_method=AggregationMethod(
                 preset.internal_aggregation_method
@@ -290,18 +202,16 @@ class MissionConfigBuilder:
             is_entry_signal=preset.is_entry_signal,
             is_exit_signal=preset.is_exit_signal,
         )
-        return sigm
 
     def _build_candidate_ranking_config(
         self, preset: RankingPresetInbound
     ) -> RankingConfig:
-        rc = RankingConfig(
+        return RankingConfig(
             ranking_method=preset.ranking_method,
             signal_aggregation_method=AggregationMethod(
                 preset.signal_aggregation_method
             ),
         )
-        return rc
 
     def _build_trading_rule(self, preset: TradingRulePresetInbound) -> TradingRule:
         sei = SessionRule(
@@ -315,20 +225,23 @@ class MissionConfigBuilder:
             minimum_fee_per_order=Decimal(preset.minimum_fee_per_order),
             maximum_fee_ratio_per_order=Decimal(preset.maximum_fee_ratio_per_order),
         )
-        posir = PositionRule(
-            open_position_maximum=Decimal(preset.open_position_maximum)
-        )
+        open_position_maximum = Decimal(preset.open_position_maximum)
+        if open_position_maximum <= Decimal("0"):
+            raise ValueError(
+                f"open_position_maximum must be > 0, got {open_position_maximum}"
+            )
+        posir = PositionRule(open_position_maximum=open_position_maximum)
         pfi = PortfolioInfo(
             venue=Venue(preset.venue),
             currency=Currency.from_str(preset.currency),
             balance=Decimal(preset.balance),
         )
-        # risk and order
+
         tradable_balance_ratio = Decimal(preset.tradable_balance_ratio)
         tradable_balance = pfi.balance * tradable_balance_ratio
         intraday_risk_ratio = Decimal(preset.intraday_risk_ratio)
         intraday_loss_maximum = pfi.balance * intraday_risk_ratio
-        # order
+
         order_value_maximum = tradable_balance / posir.open_position_maximum
         order_size_multiplier_trigger_minimum = intraday_loss_maximum * Decimal(
             preset.order_size_multiplier_trigger_loss_ratio
@@ -343,14 +256,22 @@ class MissionConfigBuilder:
             order_value_maximum=order_value_maximum,
             order_size_multiplier_trigger_minimum=order_size_multiplier_trigger_minimum,
         )
+
         target_profit_minimum = Decimal(preset.target_profit_minimum)
-        cost_estimated_per_trade = (
-            fee.minimum_fee_per_order
-            if (order_value_maximum / target_profit_minimum) * fee.fee_per_share
-            < fee.maximum_fee_ratio_per_order * order_value_maximum
-            else fee.maximum_fee_ratio_per_order * order_value_maximum
-        ) * Decimal(str(2.0))
+        if target_profit_minimum <= Decimal("0"):
+            raise ValueError(
+                f"target_profit_minimum must be > 0, got {target_profit_minimum}"
+            )
         cost_ratio_maximum = Decimal(preset.cost_ratio_maximum)
+        if cost_ratio_maximum <= Decimal("0"):
+            raise ValueError(
+                f"cost_ratio_maximum must be > 0, got {cost_ratio_maximum}"
+            )
+
+        est_share_fee = (order_value_maximum / target_profit_minimum) * fee.fee_per_share
+        max_fee = fee.maximum_fee_ratio_per_order * order_value_maximum
+        one_way_fee = min(max(fee.minimum_fee_per_order, est_share_fee), max_fee)
+        cost_estimated_per_trade = one_way_fee * Decimal("2")
         cost_efficiency_value_minimum = cost_estimated_per_trade / cost_ratio_maximum
         risk_value_ratio_minimum = Decimal(preset.risk_value_ratio_minimum)
         risk_value_minimum = pfi.balance * risk_value_ratio_minimum
@@ -378,7 +299,7 @@ class MissionConfigBuilder:
         )
 
     def _build_manager_config(self, preset: ManagerPresetInbound) -> ManagerConfig:
-        return ManagerConfig(**preset.model_dump())
+        return ManagerConfig.model_validate(preset.model_dump())
 
     def _build_venue_config(self, preset: VenuePresetInbound) -> VenueConfig:
         fee_model_cls = load_class_from_path(preset.fee_model_path)
@@ -433,6 +354,8 @@ class MissionConfigBuilder:
     def _build_catalog_config(
         self,
         preset: CatalogPresetInbound,
+        *,
+        venue_str: str,
         data_start_datetime: datetime.datetime,
         data_end_datetime: datetime.datetime,
         symbol_size: int | None = None,
@@ -445,7 +368,6 @@ class MissionConfigBuilder:
         symbols = (
             preset.symbols[:symbol_size] if symbol_size is not None else preset.symbols
         )
-        venue_str = str(self._venue.venue)
         instrument_ids = [f"{symbol}.{venue_str}" for symbol in symbols]
         bar_types = {
             InstrumentId.from_str(f"{symbol}.{venue_str}"): [
@@ -478,43 +400,22 @@ class MissionConfigBuilder:
             bars=load_result.bars,
         )
 
-    def _debug_build_catalog_config(
-        self,
-        preset: CatalogPresetInbound,
-        symbol_size: int,
-        data_start_datetime: datetime.datetime,
-        data_end_datetime: datetime.datetime,
-    ) -> CatalogConfig:
-        return self._build_catalog_config(
-            preset=preset,
-            data_start_datetime=data_start_datetime,
-            data_end_datetime=data_end_datetime,
-            symbol_size=symbol_size,
-        )
+    def _build_backtesting_config(
+        self, preset: BacktestingPresetInbound
+    ) -> BacktestingConfig:
+        return BacktestingConfig.model_validate(preset.model_dump())
 
-    def _build_backtesting_config(self, preset: BacktestingPresetInbound):
-        return BacktestingConfig(**preset.model_dump())
-
-    def _reset(self):
-        self._indicator_fields: list[IndicatorFieldConfig] = []
-        self._indicator_metas: list[IndicatorMeta] = []
-        self._trading_signal_factors: list[FactorConfig] = []
-        self._trading_signal_metas: list[SignalMeta] = []
-        self._trading_rule: TradingRule
-        self._managers: ManagerConfig
-        self._venue: VenueConfig
-        self._catalog: CatalogConfig
-        self._backtesting_config: BacktestingConfig
-
+    @staticmethod
     def _to_bar_type_string(
-        self, bar_preset: BarPresetInbound, symbol: str, venue: str
-    ):
-        if bar_preset.l1_type == "trade":
-            lt = "LAST"
-
-        if bar_preset.external:
-            bt = f"{symbol}.{venue}-{str(bar_preset.external_bar_size)}-{bar_preset.external_bar_unit.upper()}-{lt}-EXTERNAL"
-        elif not bar_preset.external:
-            bt = f"{symbol}.{venue}-{str(bar_preset.internal_bar_size)}-{bar_preset.internal_bar_unit.upper()}-{lt}-INTERNAL@{str(bar_preset.external_bar_size)}-{bar_preset.external_bar_unit.upper()}-EXTERNAL"
-
-        return bt
+        bar_preset: BarPresetInbound, symbol: str, venue: str
+    ) -> str:
+        return build_bar_type_str(
+            symbol=symbol,
+            venue=venue,
+            external_bar_size=bar_preset.external_bar_size,
+            external_bar_unit=bar_preset.external_bar_unit,
+            l1_type=bar_preset.l1_type,
+            external=bar_preset.external,
+            internal_bar_size=bar_preset.internal_bar_size,
+            internal_bar_unit=bar_preset.internal_bar_unit,
+        )

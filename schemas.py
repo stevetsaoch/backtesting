@@ -7,7 +7,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from ib_async import Contract, Stock
 from typing import Literal, ClassVar, Any, Union
-from pydantic import BaseModel, ConfigDict, model_validator, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from nautilus_trader.model.instruments import Equity, Instrument
 from nautilus_trader.model.identifiers import InstrumentId, Symbol
@@ -41,8 +41,10 @@ class MarketDataConfig(BaseModel):
 
 
 class DataAuditConfig(BaseModel):
-    exchanges: list[str] = ["AMEX", "NASDAQ", "NYSE"]
-    statuses: list[str] | None = ["active", "inactive"]
+    exchanges: list[str] = Field(default_factory=lambda: ["AMEX", "NASDAQ", "NYSE"])
+    statuses: list[str] | None = Field(
+        default_factory=lambda: ["active", "inactive"]
+    )
     timeframe: str = "1Min"
     feed: str = "sip"
     adjustment: str = "raw"
@@ -427,6 +429,45 @@ class NautilusInstrumentId(BaseModel):
         return f"{self.symbol}.{self.venue}"
 
 
+_L1_TYPE_MAP: dict[str, str] = {
+    "trade": "LAST",
+    "bid": "BID",
+    "ask": "ASK",
+}
+
+
+def build_bar_type_str(
+    *,
+    symbol: str,
+    venue: str,
+    external_bar_size: int,
+    external_bar_unit: str,
+    l1_type: str,
+    external: bool,
+    internal_bar_size: int | None = None,
+    internal_bar_unit: str | None = None,
+) -> str:
+    price_type = _L1_TYPE_MAP.get(l1_type)
+    if price_type is None:
+        raise ValueError(
+            f"Unsupported l1_type {l1_type!r}; expected one of {sorted(_L1_TYPE_MAP)}."
+        )
+    sym = symbol.upper()
+    ven = venue.upper()
+    ext_unit = external_bar_unit.upper()
+    if external:
+        return f"{sym}.{ven}-{external_bar_size}-{ext_unit}-{price_type}-EXTERNAL"
+    if internal_bar_size is None or internal_bar_unit is None:
+        raise ValueError(
+            "Internal bar types require both internal_bar_size and internal_bar_unit."
+        )
+    int_unit = internal_bar_unit.upper()
+    return (
+        f"{sym}.{ven}-{internal_bar_size}-{int_unit}-{price_type}-INTERNAL"
+        f"@{external_bar_size}-{ext_unit}-EXTERNAL"
+    )
+
+
 class NautilusBarType(BaseModel):
     instrument: NautilusInstrumentId
     external_bar_unit: Literal["year", "month", "day", "minute"]
@@ -436,18 +477,17 @@ class NautilusBarType(BaseModel):
     internal_bar_size: int | None = None
     internal_bar_unit: Literal["year", "month", "day", "minute"] | None = None
 
-    def to_bar_type(self):
-        symbol = self.instrument.symbol.upper()
-        venue = self.instrument.venue.upper()
-        if self.l1_type == "trade":
-            lt = "LAST"
-
-        if self.external:
-            bt = f"{symbol}.{venue}-{str(self.external_bar_size)}-{self.external_bar_unit.upper()}-{lt}-EXTERNAL"
-        if not self.external:
-            bt = f"{symbol}.{venue}-{str(self.internal_bar_size)}-{self.internal_bar_unit.upper()}-{lt}-INTERNAL@{str(self.external_bar_size)}-{self.external_bar_unit.upper()}-EXTERNAL"
-
-        return bt
+    def to_bar_type(self) -> str:
+        return build_bar_type_str(
+            symbol=self.instrument.symbol,
+            venue=self.instrument.venue,
+            external_bar_size=self.external_bar_size,
+            external_bar_unit=self.external_bar_unit,
+            l1_type=self.l1_type,
+            external=self.external,
+            internal_bar_size=self.internal_bar_size,
+            internal_bar_unit=self.internal_bar_unit,
+        )
 
 
 class DataConfig(BaseModel):

@@ -1,43 +1,43 @@
+from __future__ import annotations
+
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Literal
-from collections import defaultdict
-from pydantic import BaseModel, ConfigDict
+from uuid import UUID
 
-from nautilus_trader.model import ClientOrderId
+from loguru import logger
+from nautilus_trader.analysis import create_tearsheet
 from nautilus_trader.backtest.engine import BacktestEngine
 from nautilus_trader.config import (
     BacktestEngineConfig,
     DataEngineConfig,
     LoggingConfig,
 )
-from nautilus_trader.model import Bar, Money
-from nautilus_trader.analysis import create_tearsheet
+from nautilus_trader.model import Bar, ClientOrderId, Money
+from nautilus_trader.model.instruments import Instrument
+from pydantic import BaseModel, ConfigDict, Field
 
-from trading_rule.schemas import TradingRule
+from actor.base import BaseCustomActor, BaseCustomActorConfig
+from actor.registry import ACTOR_CONFIG_REGISTRY, ACTOR_REGISTRY
+from event.manager import EventManager
 from market_data.provider.calendar import TradingCalendarService
-from watchlist.interfaces import WatchlistManagerProvider
-from preset.registry import PresetRegistry
-from preset.repository import PresetRepository
 from mission.manager import MissionManager
 from mission.schemas import MissionOutbound
-from actor.base import BaseCustomActor, BaseCustomActorConfig
-from actor.registry import ACTOR_REGISTRY, ACTOR_CONFIG_REGISTRY
-from strategy.base import BaseCustomStrategy, BaseCustomStrategyConfig
-from strategy.registry import STRATEGY_REGISTRY, STRATEGY_CONFIG_REGISTRY
-from schemas import VenueConfig
-from event.manager import EventManager
 from order.order import OrderTicket
+from schemas import VenueConfig
+from strategy.base import BaseCustomStrategy, BaseCustomStrategyConfig
+from strategy.registry import STRATEGY_CONFIG_REGISTRY, STRATEGY_REGISTRY
 from trading_rule.schemas import TradingRule
-from market_data.provider.calendar import TradingCalendarService
+from watchlist.interfaces import WatchlistManagerProvider
 
 
 class SharedInfo(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     trading_rule: TradingRule
-    order_ticket_book: dict[ClientOrderId, OrderTicket] = defaultdict()
+    order_ticket_book: dict[ClientOrderId, OrderTicket] = Field(default_factory=dict)
     config: MissionOutbound
-    report: dict | None = None
+    report: dict[str, object] | None = None
 
 
 class BacktestingRunner:
@@ -45,8 +45,9 @@ class BacktestingRunner:
 
     def __init__(
         self,
-        preset_registry: PresetRegistry,
-        preset_repository: PresetRepository,
+        *,
+        run_id: UUID,
+        output_dir: Path,
         mission_manager: MissionManager,
         # engine
         trader_id: str,
@@ -54,68 +55,68 @@ class BacktestingRunner:
         time_bars_timestamp_on_close: bool,
         time_bars_build_with_no_updates: bool,
         time_bars_skip_first_non_full_bar: bool,
-        # mission
-        mission_file_path: Path,
         # actor
         actor_name: str,
         # strategy
         strategy_name: str,
         # calendar
         calendar_service: TradingCalendarService | None = None,
-    ):
-        self._preset_registry = preset_registry
-        self._preset_repository = preset_repository
+    ) -> None:
+        self._run_id = run_id
+        self._output_dir = output_dir
         self._mission_manager = mission_manager
         self._calendar_service = calendar_service
 
         # engine
         self._trader_id = trader_id
-        self._log_level = log_level
+        self._log_level: Literal["INFO", "DEBUG"] = log_level
         self._time_bars_timestamp_on_close = time_bars_timestamp_on_close
         self._time_bars_build_with_no_updates = time_bars_build_with_no_updates
         self._time_bars_skip_first_non_full_bar = time_bars_skip_first_non_full_bar
 
-        # mission
-        self._mission_file_path: Path = mission_file_path
-
-        # actor
+        # actor & strategy
         self._actor_name = actor_name
-        self._actor: BaseCustomActor
-
-        # strategy
         self._strategy_name = strategy_name
-        self._strategy: BaseCustomStrategy
+        self._actor: BaseCustomActor | None = None
+        self._strategy: BaseCustomStrategy | None = None
 
-        # share info
-        self._mission_name_shared_info_pair: dict[str, SharedInfo] = defaultdict()
-        self._current_mission: str
+        # shared state across cycles
+        self._mission_name_shared_info_pair: dict[str, SharedInfo] = {}
+        self._current_mission: str | None = None
 
-    def cycle_run(self):
-        """Run IS missions by cycle; same cycle shares trading_rule and order_ticket_book."""
+    def cycle_run(self) -> None:
+        """Run all pending IS missions for ``self._run_id``."""
         self._run_missions(
-            self._mission_manager.get_mission_configs(self._mission_file_path),
+            self._mission_manager.iter_pending_mission_configs(self._run_id),
             max_rounds=None,
         )
 
-    def debug_cycle_run(self, symbol_size: int, rounds: int):
-        """Run up to ``rounds`` IS missions using a capped symbol_size per mission."""
+    def debug_cycle_run(self, symbol_size: int, rounds: int) -> None:
+        """Run up to ``rounds`` pending IS missions using a capped ``symbol_size``."""
         self._run_missions(
-            self._mission_manager.get_debug_mission_configs(
-                self._mission_file_path, symbol_size=symbol_size
+            self._mission_manager.iter_pending_mission_configs(
+                self._run_id, symbol_size=symbol_size
             ),
             max_rounds=rounds,
         )
 
-    def _run_missions(self, mission_configs, *, max_rounds: int | None):
-        current_round = 1
+    def _run_missions(
+        self,
+        mission_configs: Iterable[MissionOutbound],
+        *,
+        max_rounds: int | None,
+    ) -> None:
+        if max_rounds is not None and max_rounds <= 0:
+            return
 
+        executed_rounds = 0
         for mission_config in mission_configs:
             if mission_config.oos:
                 continue
 
-            engine = self._build_engine()
-            if self._mission_name_shared_info_pair.get(mission_config.name) is None:
-                order_ticket_book = defaultdict()
+            existing_info = self._mission_name_shared_info_pair.get(mission_config.name)
+            if existing_info is None:
+                order_ticket_book: dict[ClientOrderId, OrderTicket] = {}
                 trading_rule = mission_config.trading_rule
                 venue = mission_config.venue
                 self._mission_name_shared_info_pair[mission_config.name] = SharedInfo(
@@ -124,67 +125,73 @@ class BacktestingRunner:
                     config=mission_config,
                 )
                 self._current_mission = mission_config.mission
-            elif (
-                self._mission_name_shared_info_pair.get(mission_config.name) is not None
-                and self._current_mission != mission_config.mission
-            ):
-                mission_info = self._mission_name_shared_info_pair.get(
-                    mission_config.name
-                )
-                order_ticket_book = mission_info.order_ticket_book
-                trading_rule = mission_info.trading_rule
+            else:
+                order_ticket_book = existing_info.order_ticket_book
+                trading_rule = existing_info.trading_rule
                 venue = mission_config.venue
-                venue.starting_balances = [
-                    Money(
-                        trading_rule.portfolio_info.balance,
-                        trading_rule.portfolio_info.currency,
-                    )
-                ]
+                if self._current_mission != mission_config.mission:
+                    venue.starting_balances = [
+                        Money(
+                            trading_rule.portfolio_info.balance,
+                            trading_rule.portfolio_info.currency,
+                        )
+                    ]
+                    self._current_mission = mission_config.mission
 
-                self._current_mission = mission_config.mission
+            engine = self._build_engine()
+            try:
+                event_manager = EventManager(
+                    root_path=self._output_dir,
+                    backtesting_name=mission_config.mission,
+                )
+                self._actor = self._init_actor(
+                    event_manager=event_manager,
+                    mission_config=mission_config,
+                )
+                self._strategy = self._init_strategy(
+                    event_manager=event_manager,
+                    mission_config=mission_config,
+                    watchlist_manager_provider=self._actor,
+                    trading_rule=trading_rule,
+                    order_ticket_book=order_ticket_book,
+                )
+                self._add_venue(engine=engine, venue_config=venue)
+                self._add_instrument(
+                    engine=engine, instruments=mission_config.catalog.instruments or []
+                )
+                self._add_data(engine=engine, bars=mission_config.catalog.bars or [])
+                engine.add_actor(self._actor)
+                engine.add_strategy(self._strategy)
 
-            event_manager = EventManager(
-                root_path=self._mission_file_path,
-                backtesting_name=mission_config.mission,
-            )
-            self._actor = self._init_actor(
-                event_manager=event_manager,
-                mission_config=mission_config,
-            )
-            self._strategy = self._init_strategy(
-                event_manager=event_manager,
-                mission_config=mission_config,
-                watchlist_manager_provider=self._actor,
-                trading_rule=trading_rule,
-                order_ticket_book=order_ticket_book,
-            )
-            # engine
-            self._add_venue(engine=engine, venue_config=venue)
-            self._add_instrument(
-                engine=engine, instruments=mission_config.catalog.instruments
-            )
-            self._add_data(engine=engine, bars=mission_config.catalog.bars)
-            engine.add_actor(self._actor)
-            engine.add_strategy(self._strategy)
-            engine.run()
+                self._mission_manager.mark_running(self._run_id, mission_config.mission)
+                engine.run()
+                self._save_report(
+                    engine=engine,
+                    output_dir=self._output_dir,
+                    mission=mission_config.mission,
+                )
+                self._mission_manager.mark_completed(
+                    self._run_id, mission_config.mission
+                )
+            except Exception as exc:
+                self._mission_manager.mark_failed(
+                    self._run_id, mission_config.mission, str(exc)
+                )
+                logger.exception(
+                    "Mission {} failed in run {}", mission_config.mission, self._run_id
+                )
+                raise
+            finally:
+                engine.dispose()
 
-            # update mission status
-            self._mission_manager.update_mission_status(
-                self._mission_file_path, mission_config.mission
-            )
-            # save report
-            self._save_report(
-                engine=engine,
-                mission_path=self._mission_file_path,
-                mission=mission_config.mission,
-            )
-
-            current_round += 1
-            if max_rounds is not None and current_round > max_rounds:
+            executed_rounds += 1
+            if max_rounds is not None and executed_rounds >= max_rounds:
                 break
 
-    def _build_engine(self):
-        engine = BacktestEngine(
+        self._mission_manager.finalize_run_if_done(self._run_id)
+
+    def _build_engine(self) -> BacktestEngine:
+        return BacktestEngine(
             config=BacktestEngineConfig(
                 trader_id=self._trader_id,
                 logging=LoggingConfig(log_level=self._log_level),
@@ -195,23 +202,30 @@ class BacktestingRunner:
                 ),
             )
         )
-        return engine
 
-    def _add_venue(self, engine: BacktestEngine, venue_config: VenueConfig | None):
+    def _add_venue(
+        self, engine: BacktestEngine, venue_config: VenueConfig | None
+    ) -> None:
         if venue_config is None:
             return
         engine.add_venue(**venue_config.model_dump())
 
-    def _add_instrument(self, engine: BacktestEngine, instruments: list[str]):
+    def _add_instrument(
+        self, engine: BacktestEngine, instruments: list[Instrument]
+    ) -> None:
         for ins in instruments:
             engine.add_instrument(ins)
 
-    def _add_data(self, engine: BacktestEngine, bars: list[Bar]):
+    def _add_data(self, engine: BacktestEngine, bars: list[Bar]) -> None:
         engine.add_data(bars)
 
     def _init_actor(
         self, event_manager: EventManager, mission_config: MissionOutbound
     ) -> BaseCustomActor:
+        if mission_config.catalog.bar_types is None:
+            raise ValueError(
+                f"Mission '{mission_config.mission}' has no catalog bar_types."
+            )
         actor_config: BaseCustomActorConfig = ACTOR_CONFIG_REGISTRY[self._actor_name]()
         actor: BaseCustomActor = ACTOR_REGISTRY[self._actor_name](
             config=actor_config,
@@ -233,6 +247,10 @@ class BacktestingRunner:
         trading_rule: TradingRule | None,
         order_ticket_book: dict[ClientOrderId, OrderTicket],
     ) -> BaseCustomStrategy:
+        if mission_config.catalog.bar_types is None:
+            raise ValueError(
+                f"Mission '{mission_config.mission}' has no catalog bar_types."
+            )
         strategy_config: BaseCustomStrategyConfig = STRATEGY_CONFIG_REGISTRY[
             self._strategy_name
         ]()
@@ -259,10 +277,11 @@ class BacktestingRunner:
             position_evaluator_name=mission_config.managers.position_evaluator,
             calendar_service=self._calendar_service,
         )
-
         return strategy
 
-    def _save_report(self, engine: BacktestEngine, mission_path: Path, mission: str):
-        report_path = mission_path / self.MISSION_REPORT_PATH / f"{mission}.html"
+    def _save_report(
+        self, engine: BacktestEngine, output_dir: Path, mission: str
+    ) -> None:
+        report_path = output_dir / self.MISSION_REPORT_PATH / f"{mission}.html"
         report_path.parent.mkdir(parents=True, exist_ok=True)
         create_tearsheet(engine=engine, output_path=str(report_path))
