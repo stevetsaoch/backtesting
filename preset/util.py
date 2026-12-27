@@ -1,2 +1,0 @@
-class Sweep(list):
-    pass
