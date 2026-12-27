@@ -35,6 +35,22 @@ python audit_data.py --asof - --symbols AA                # literal ticker resol
 python -m market_data.calendar.manager
 python -m market_data.corporate_actions.manager
 python -m market_data.corporate_actions.manager --full-backfill
+
+# 7. Launch NiceGUI + Plotly Candle & Volume Viewer
+python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080
+```
+
+## Candle & Volume Viewer (NiceGUI + Plotly)
+
+A fast, read-only local web viewer under `gui/` for inspecting OHLCV candlesticks and volume directly from the Nautilus Parquet catalog (no Postgres required):
+
+- **Fast PyArrow loader** (`gui/bar_loader.py`): filename interval pruning + vectorized 128-bit fixed-point decoding (sub-second loads vs slow `ParquetDataCatalog.bars()` scans).
+- **In-memory caching**: cached catalog bar-type index (`Rescan` refreshes) and instant `RTH ↔ ETH` toggling with zero disk I/O.
+- **US/Eastern display & dark theme**: Plotly candlesticks with optional volume subplot, custom OHLC + volume hover tooltip, and uniform `36px` top toolbar controls.
+- **Config**: reads `[nautilus].catalog_path` defensively from `env/config.toml` if present, otherwise defaults to `/Volumes/backtesting_main/catalog` (overridable via `--catalog` or the **Catalog** popover).
+
+```bash
+python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080
 ```
 
 ## Documentation Index
@@ -50,5 +66,5 @@ python -m market_data.corporate_actions.manager --full-backfill
 
 ```bash
 source .venv/bin/activate
-python -m unittest tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py -v
+python -m unittest tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/gui/test_gui_core.py -v
 ```

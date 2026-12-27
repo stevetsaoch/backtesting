@@ -1,0 +1,351 @@
+"""NiceGUI + Plotly Candle & Volume Viewer application."""
+
+import time
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Literal
+
+import pandas as pd
+from nicegui import run, ui
+
+from gui.bar_loader import filter_session_df, load_bars_df
+from gui.components.plotly_chart import BG_COLOR, PlotlyChart, build_plotly_figure
+from gui.discovery import filter_symbols, list_bar_types
+from gui.models import BarTypeRef
+from gui.settings import GuiSettings, load_settings
+
+
+def _default_date_range() -> tuple[str, str]:
+    end = date.today()
+    start = end - timedelta(days=7)
+    return start.isoformat(), end.isoformat()
+
+
+class ViewerState:
+    def __init__(self, settings: GuiSettings) -> None:
+        self.catalog_path: Path = settings.catalog_path
+        self.bar_types: list[BarTypeRef] = []
+        self.symbol_query: str = ""
+        self.selected_symbol: str | None = None
+        self.selected_bar_type: str | None = None
+        start_s, end_s = _default_date_range()
+        self.start_date: str = start_s
+        self.end_date: str = end_s
+        self.session: Literal["rth", "eth"] = settings.default_session
+        self.show_volume: bool = True
+        self.raw_bars_df: pd.DataFrame = pd.DataFrame()
+        self.bars_df: pd.DataFrame = pd.DataFrame()
+
+    def timeframes_for_symbol(self, symbol: str | None) -> dict[str, str]:
+        if not symbol:
+            return {}
+        return {
+            ref.bar_type_str: ref.timeframe_label
+            for ref in self.bar_types
+            if ref.instrument_id == symbol
+        }
+
+
+def build_ui(settings: GuiSettings) -> None:
+    """Register the NiceGUI root page for the fast Plotly viewer."""
+    state = ViewerState(settings)
+
+    @ui.page("/")
+    def index_page() -> None:
+        ui.dark_mode().enable()
+        ui.colors(primary="#26a69a", secondary="#5dade2", dark=BG_COLOR)
+        ui.add_head_html(
+            f"""
+            <style>
+              body, .q-page {{
+                background-color: {BG_COLOR} !important;
+                color: #d1d4dc;
+              }}
+              .viewer-card {{
+                background-color: #181c27;
+                border: 1px solid #262b38;
+              }}
+              .top-toolbar .q-field--with-bottom {{
+                padding-bottom: 0 !important;
+              }}
+              .top-toolbar .q-field__control,
+              .top-toolbar .q-field__control-container,
+              .top-toolbar .q-field__marginal,
+              .top-toolbar .q-btn,
+              .top-toolbar .q-btn-group {{
+                height: 36px !important;
+                min-height: 36px !important;
+                max-height: 36px !important;
+              }}
+              .top-toolbar .q-field__control-container {{
+                padding-top: 0 !important;
+                display: flex !important;
+                align-items: center !important;
+              }}
+              .top-toolbar .q-field__native,
+              .top-toolbar .q-field__input {{
+                height: 36px !important;
+                min-height: 36px !important;
+                line-height: 36px !important;
+                padding-top: 0 !important;
+                padding-bottom: 0 !important;
+                display: flex !important;
+                align-items: center !important;
+              }}
+              .top-toolbar .q-field--labeled .q-field__native,
+              .top-toolbar .q-field--labeled .q-field__input {{
+                padding-top: 0 !important;
+                padding-bottom: 0 !important;
+              }}
+              .top-toolbar .q-field__label {{
+                top: -6px !important;
+                left: -2px !important;
+                transform: none !important;
+                font-size: 10px !important;
+                line-height: 12px !important;
+                padding: 0 4px !important;
+                background-color: #181c27 !important;
+              }}
+              .top-toolbar .q-btn-group {{
+                overflow: hidden !important;
+                white-space: nowrap !important;
+              }}
+              .top-toolbar .q-btn-group > .q-btn {{
+                padding: 0 10px !important;
+                white-space: nowrap !important;
+              }}
+              .top-toolbar .toolbar-toggle-box {{
+                height: 36px !important;
+                min-height: 36px !important;
+                max-height: 36px !important;
+                display: inline-flex;
+                align-items: center;
+                padding: 0 10px;
+                border: 1px solid rgba(255, 255, 255, 0.24);
+                border-radius: 4px;
+                white-space: nowrap;
+              }}
+            </style>
+            """
+        )
+
+        # Forward-declared UI handles
+        symbol_select: ui.select
+        tf_select: ui.select
+        status_label: ui.label
+        summary_strip: ui.row
+        chart: PlotlyChart
+
+        def refresh_summary_strip() -> None:
+            summary_strip.clear()
+            with summary_strip:
+                df = state.bars_df
+                if df.empty:
+                    ui.label("No data loaded.").classes("text-caption text-grey-5")
+                    return
+                o = float(df["open"].iloc[0])
+                h = float(df["high"].max())
+                l = float(df["low"].min())
+                c = float(df["close"].iloc[-1])
+                v = float(df["volume"].sum())
+                chg = c - o
+                chg_pct = (chg / o * 100.0) if o else 0.0
+                chg_color = "text-teal-4" if chg >= 0 else "text-red-4"
+                items = [
+                    ("Bars", f"{len(df):,}", "text-grey-2"),
+                    ("Open", f"{o:.2f}", "text-grey-2"),
+                    ("High", f"{h:.2f}", "text-teal-4"),
+                    ("Low", f"{l:.2f}", "text-red-4"),
+                    ("Close", f"{c:.2f}", chg_color),
+                    ("Δ", f"{chg:+.2f} ({chg_pct:+.2f}%)", chg_color),
+                    ("Volume", f"{v:,.0f}", "text-grey-2"),
+                    (
+                        "Range (ET)",
+                        f"{df['timestamp'].iloc[0].strftime('%Y-%m-%d %H:%M')} → "
+                        f"{df['timestamp'].iloc[-1].strftime('%Y-%m-%d %H:%M')}",
+                        "text-grey-4",
+                    ),
+                ]
+                for k, val, cls in items:
+                    with ui.row().classes("items-baseline gap-1"):
+                        ui.label(f"{k}:").classes("text-caption text-grey-5")
+                        ui.label(val).classes(f"text-caption font-mono {cls}")
+
+        def redraw() -> None:
+            title = ""
+            if state.selected_bar_type and not state.bars_df.empty:
+                title = (
+                    f"{state.selected_bar_type}  •  "
+                    f"{'RTH' if state.session == 'rth' else 'ETH'}"
+                )
+            fig = build_plotly_figure(
+                df=state.bars_df,
+                show_volume=state.show_volume,
+                session=state.session,
+                title=title,
+            )
+            chart.update(fig)
+            refresh_summary_strip()
+
+        def on_session_change(new_session: Literal["rth", "eth"]) -> None:
+            state.session = new_session
+            if not state.raw_bars_df.empty:
+                state.bars_df = filter_session_df(state.raw_bars_df, state.session)
+                redraw()
+
+        def refresh_timeframe_options(symbol: str | None) -> None:
+            opts = state.timeframes_for_symbol(symbol)
+            tf_select.options = opts
+            if state.selected_bar_type not in opts:
+                state.selected_bar_type = next(iter(opts.keys()), None)
+            tf_select.value = state.selected_bar_type
+            tf_select.update()
+
+        def apply_symbol_filter(query: str) -> None:
+            state.symbol_query = query
+            matches = filter_symbols(state.bar_types, query)
+            symbol_select.options = matches
+            if state.selected_symbol not in matches:
+                state.selected_symbol = matches[0] if matches else None
+            symbol_select.value = state.selected_symbol
+            symbol_select.update()
+            refresh_timeframe_options(state.selected_symbol)
+
+        async def rescan_catalog(force_refresh: bool = False) -> None:
+            status_label.set_text("Scanning catalog...")
+            t0 = time.perf_counter()
+            try:
+                refs = await run.io_bound(list_bar_types, state.catalog_path, force_refresh)
+                state.bar_types = refs
+                apply_symbol_filter(state.symbol_query)
+                ms = (time.perf_counter() - t0) * 1000.0
+                status_label.set_text(
+                    f"Found {len(refs):,} bar types in {state.catalog_path} ({ms:.0f} ms)"
+                )
+            except Exception as exc:
+                status_label.set_text(f"Catalog scan failed: {exc}")
+                ui.notify(f"Catalog scan failed: {exc}", type="negative")
+
+        async def load_data() -> None:
+            if not state.selected_bar_type:
+                ui.notify("Select a symbol and timeframe first.", type="warning")
+                return
+            status_label.set_text(f"Loading {state.selected_bar_type}...")
+            t0 = time.perf_counter()
+            try:
+                raw_df = await run.io_bound(
+                    load_bars_df,
+                    state.catalog_path,
+                    state.selected_bar_type,
+                    state.start_date,
+                    state.end_date,
+                    None,
+                )
+                state.raw_bars_df = raw_df
+                state.bars_df = filter_session_df(raw_df, state.session)
+                redraw()
+                ms = (time.perf_counter() - t0) * 1000.0
+                status_label.set_text(
+                    f"Loaded {len(state.bars_df):,} bars ({len(raw_df):,} ETH) in {ms:.1f} ms ({state.selected_bar_type})"
+                )
+            except Exception as exc:
+                status_label.set_text(f"Load failed: {exc}")
+                ui.notify(f"Load failed: {exc}", type="negative")
+
+        # -------------------- Layout --------------------
+        with ui.column().classes("w-full gap-2 p-3"):
+            # Header & Top Controls Bar (uniform 36px control height)
+            with ui.card().classes("viewer-card w-full p-2"):
+                with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
+                    ui.label("Nautilus Plotly Viewer").classes(
+                        "text-subtitle1 font-bold text-teal-4 mr-2"
+                    )
+
+                    # Catalog popover button
+                    with ui.button(icon="folder_open", text="Catalog").props("dense outline no-caps"):
+                        with ui.menu().classes("p-3 viewer-card") as catalog_menu:
+                            ui.label("Parquet Catalog Path").classes("text-caption text-grey-4")
+                            cat_input = ui.input(value=str(state.catalog_path)).props(
+                                "dense outlined"
+                            ).classes("w-96")
+
+                            async def apply_catalog() -> None:
+                                state.catalog_path = Path(cat_input.value.strip())
+                                catalog_menu.close()
+                                await rescan_catalog(force_refresh=True)
+
+                            with ui.row().classes("justify-end gap-2 mt-2"):
+                                ui.button("Rescan", on_click=apply_catalog).props(
+                                    "dense color=primary"
+                                )
+
+                    ui.input(
+                        placeholder="Search symbol...",
+                        value=state.symbol_query,
+                        on_change=lambda e: apply_symbol_filter(e.value or ""),
+                    ).props("dense outlined clearable").classes("w-36")
+
+                    symbol_select = ui.select(
+                        options=[],
+                        label="Symbol",
+                        on_change=lambda e: (
+                            setattr(state, "selected_symbol", e.value),
+                            refresh_timeframe_options(e.value),
+                        ),
+                    ).props("dense outlined stack-label options-dense").classes("w-36")
+
+                    tf_select = ui.select(
+                        options={},
+                        label="Timeframe",
+                        on_change=lambda e: setattr(state, "selected_bar_type", e.value),
+                    ).props("dense outlined stack-label options-dense").classes("w-24")
+
+                    ui.input(
+                        label="Start",
+                        value=state.start_date,
+                        on_change=lambda e: setattr(state, "start_date", e.value or ""),
+                    ).props("dense outlined stack-label type=date").classes("w-36")
+
+                    ui.input(
+                        label="End",
+                        value=state.end_date,
+                        on_change=lambda e: setattr(state, "end_date", e.value or ""),
+                    ).props("dense outlined stack-label type=date").classes("w-36")
+
+                    ui.toggle(
+                        {"rth": "RTH", "eth": "ETH"},
+                        value=state.session,
+                        on_change=lambda e: on_session_change(e.value),
+                    ).props("dense no-caps toggle-color=primary")
+
+                    with ui.element("div").classes("toolbar-toggle-box"):
+                        ui.checkbox(
+                            "Volume",
+                            value=state.show_volume,
+                            on_change=lambda e: (
+                                setattr(state, "show_volume", bool(e.value)),
+                                redraw(),
+                            ),
+                        ).props("dense")
+
+                    ui.button("Load", icon="refresh", on_click=load_data).props(
+                        "dense no-caps color=primary"
+                    )
+
+            # Summary Strip
+            summary_strip = ui.row().classes(
+                "viewer-card w-full px-3 py-1 items-center gap-4 wrap"
+            )
+            refresh_summary_strip()
+
+            # Main Plotly Chart
+            with ui.card().classes("viewer-card w-full p-1"):
+                chart = PlotlyChart()
+
+            # Status Bar
+            status_label = ui.label(f"Catalog: {state.catalog_path}").classes(
+                "text-caption text-grey-5"
+            )
+
+        # Initial catalog scan after page connects (uses process cache on refresh)
+        ui.timer(0.1, lambda: rescan_catalog(force_refresh=False), once=True)

@@ -24,9 +24,6 @@ sources/
 # other
 .DS_Store
 
-# gui
-gui/
-
 # presets
 preset/presets/*.py
 !preset/presets/consolidation_and_breakout_example.py

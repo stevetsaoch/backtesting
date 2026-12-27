@@ -30,6 +30,7 @@ dependencies = [
     "streamlit>=1.60.0",
     "toml>=0.10.2",
     "watchdog>=6.0.0",
+    "nicegui>=4.2.0",
 ]
 
 [tool.uv.sources]
