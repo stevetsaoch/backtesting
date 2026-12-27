@@ -24,7 +24,7 @@ class ConsolidationAndBreakoutIndicatorManageActor(
     def _daily_reset(self, event):
         for cb in self._reset_callbacks:
             cb()
-        self._current_session_time = None
+        self._current_session_datetime = None
 
     def on_stop(self):
         pass

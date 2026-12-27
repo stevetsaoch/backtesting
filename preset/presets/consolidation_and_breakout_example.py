@@ -25,7 +25,7 @@ from schemas import (
     ManagerPresetOutbound,
     BacktestingPresetOutbound,
 )
-from config import VENUE_ENV_CONFIG
+from config import NAUTILUS_CONFIG, VENUE_ENV_CONFIG
 from preset.schemas import PresetOutbound
 
 indicator_field_presets = [
@@ -190,7 +190,7 @@ catalog_preset = CatalogPresetOutbound(
     warmup_data_delta_preset=WarmupDataDatetimeDeltaPresetOutbound(
         unit="day", value=-5
     ),
-    catalog_path="/Volumes/backtesting_main/catalog",
+    catalog_path=NAUTILUS_CONFIG.catalog_path,
     bar_presets=[
         BarPresetOutbound(
             external_bar_unit="minute",

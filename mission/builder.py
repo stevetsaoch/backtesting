@@ -4,7 +4,9 @@ from decimal import Decimal
 from nautilus_trader.model import Venue, Currency, Money, InstrumentId, BarType
 from nautilus_trader.backtest.models import FillModel, LatencyModel
 from nautilus_trader.model.enums import OmsType, AccountType
-from nautilus_trader.persistence.catalog import ParquetDataCatalog
+
+from market_data.provider.calendar import TradingCalendarService
+from market_data.provider.catalog_loader import CatalogBarLoader
 
 from indicator.schemas import (
     IndicatorFieldConfig,
@@ -53,7 +55,14 @@ from util import load_class_from_path
 
 
 class MissionConfigBuilder:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        catalog_loader: CatalogBarLoader | None = None,
+        calendar_service: TradingCalendarService | None = None,
+    ):
+        self._catalog_loader = catalog_loader
+        self._calendar_service = calendar_service
         self._indicator_fields: list[IndicatorFieldConfig] = []
         self._indicator_metas: list[IndicatorMeta] = []
         self._trading_signal_factors: list[FactorConfig] = []
@@ -378,7 +387,7 @@ class MissionConfigBuilder:
 
         fill_model = FillModel(
             prob_fill_on_limit=preset.prob_fill_on_limit,
-            prob_slippage=preset.prob_fill_on_limit,
+            prob_slippage=preset.prob_slippage,
             random_seed=preset.random_seed,
         )
         latency_model = (
@@ -400,68 +409,74 @@ class MissionConfigBuilder:
             latency_model=latency_model,
         )
 
+    def _resolve_warmup_start_datetime(
+        self,
+        data_start_datetime: datetime.datetime,
+        preset: CatalogPresetInbound,
+    ) -> datetime.datetime:
+        delta_preset = preset.warmup_data_delta_preset
+        if delta_preset.unit == "day":
+            if self._calendar_service is not None:
+                shifted_date = self._calendar_service.shift_trading_days(
+                    data_start_datetime.date(), delta_preset.value
+                )
+                return datetime.datetime.combine(
+                    shifted_date, data_start_datetime.time()
+                )
+            return data_start_datetime + datetime.timedelta(days=delta_preset.value)
+        if delta_preset.unit == "minute":
+            return data_start_datetime + datetime.timedelta(minutes=delta_preset.value)
+        if delta_preset.unit == "second":
+            return data_start_datetime + datetime.timedelta(seconds=delta_preset.value)
+        raise ValueError(f"Unsupported warmup delta unit: {delta_preset.unit!r}")
+
     def _build_catalog_config(
         self,
         preset: CatalogPresetInbound,
         data_start_datetime: datetime.datetime,
         data_end_datetime: datetime.datetime,
+        symbol_size: int | None = None,
     ) -> CatalogConfig:
-        catalog = ParquetDataCatalog(path=preset.catalog_path)
+        loader = (
+            self._catalog_loader
+            if self._catalog_loader is not None
+            else CatalogBarLoader(catalog_path=preset.catalog_path)
+        )
+        symbols = (
+            preset.symbols[:symbol_size] if symbol_size is not None else preset.symbols
+        )
+        venue_str = str(self._venue.venue)
+        instrument_ids = [f"{symbol}.{venue_str}" for symbol in symbols]
+        bar_types = {
+            InstrumentId.from_str(f"{symbol}.{venue_str}"): [
+                BarType.from_str(
+                    self._to_bar_type_string(
+                        bar_preset=bp, symbol=symbol, venue=venue_str
+                    )
+                )
+                for bp in preset.bar_presets
+            ]
+            for symbol in symbols
+        }
+        load_result = loader.load(
+            instrument_ids=instrument_ids,
+            bar_types_by_instrument=bar_types,
+            start=data_start_datetime,
+            end=data_end_datetime,
+        )
 
-        warmup_data_start_delta: datetime.timedelta
-        if preset.warmup_data_delta_preset.unit == "day":
-            warmup_data_start_delta = datetime.timedelta(
-                days=preset.warmup_data_delta_preset.value
-            )
-        elif preset.warmup_data_delta_preset.unit == "minute":
-            warmup_data_start_delta = datetime.timedelta(
-                minutes=preset.warmup_data_delta_preset.value
-            )
-        elif preset.warmup_data_delta_preset.unit == "second":
-            warmup_data_start_delta = datetime.timedelta(
-                seconds=preset.warmup_data_delta_preset.value
-            )
-
-        catac = CatalogConfig(
+        return CatalogConfig(
             data_start_datetime=data_start_datetime,
             data_end_datetime=data_end_datetime,
-            warmup_data_start_datetime=data_start_datetime + warmup_data_start_delta,
-            catalog=ParquetDataCatalog(path=preset.catalog_path),
-            instrument_ids=[
-                f"{symbol}.{str(self._venue.venue)}" for symbol in preset.symbols
-            ],
-            instruments=catalog.instruments(
-                instrument_ids=[
-                    f"{symbol}.{str(self._venue.venue)}" for symbol in preset.symbols
-                ]
+            warmup_data_start_datetime=self._resolve_warmup_start_datetime(
+                data_start_datetime, preset
             ),
-            bar_types={
-                InstrumentId.from_str(f"{symbol}.{str(self._venue.venue)}"): [
-                    BarType.from_str(
-                        self._to_bar_type_string(
-                            bar_preset=bp, symbol=symbol, venue=str(self._venue.venue)
-                        )
-                    )
-                    for bp in preset.bar_presets
-                ]
-                for symbol in preset.symbols
-            },
-            bars=catalog.bars(
-                bar_types=[
-                    self._to_bar_type_string(
-                        bar_preset=bp, symbol=symbol, venue=str(self._venue.venue)
-                    )
-                    for bp in preset.bar_presets
-                    for symbol in preset.symbols
-                ],
-                instrument_ids=[
-                    f"{symbol}.{str(self._venue.venue)}" for symbol in preset.symbols
-                ],
-                start=data_start_datetime,
-                end=data_end_datetime,
-            ),
+            catalog=load_result.catalog,
+            instrument_ids=instrument_ids,
+            instruments=load_result.instruments,
+            bar_types=bar_types,
+            bars=load_result.bars,
         )
-        return catac
 
     def _debug_build_catalog_config(
         self,
@@ -470,62 +485,12 @@ class MissionConfigBuilder:
         data_start_datetime: datetime.datetime,
         data_end_datetime: datetime.datetime,
     ) -> CatalogConfig:
-        catalog = ParquetDataCatalog(path=preset.catalog_path)
-        symbols = preset.symbols[0:symbol_size]
-
-        # warmup data delta
-        warmup_data_start_delta: datetime.timedelta
-        if preset.warmup_data_delta_preset.unit == "day":
-            warmup_data_start_delta = datetime.timedelta(
-                days=preset.warmup_data_delta_preset.value
-            )
-        elif preset.warmup_data_delta_preset.unit == "minute":
-            warmup_data_start_delta = datetime.timedelta(
-                minutes=preset.warmup_data_delta_preset.value
-            )
-        elif preset.warmup_data_delta_preset.unit == "second":
-            warmup_data_start_delta = datetime.timedelta(
-                seconds=preset.warmup_data_delta_preset.value
-            )
-
-        catac = CatalogConfig(
+        return self._build_catalog_config(
+            preset=preset,
             data_start_datetime=data_start_datetime,
             data_end_datetime=data_end_datetime,
-            warmup_data_start_datetime=data_start_datetime + warmup_data_start_delta,
-            catalog=ParquetDataCatalog(path=preset.catalog_path),
-            instrument_ids=[f"{symbol}.{str(self._venue.venue)}" for symbol in symbols],
-            instruments=catalog.instruments(
-                instrument_ids=[
-                    f"{symbol}.{str(self._venue.venue)}" for symbol in symbols
-                ]
-            ),
-            bar_types={
-                InstrumentId.from_str(f"{symbol}.{str(self._venue.venue)}"): [
-                    BarType.from_str(
-                        self._to_bar_type_string(
-                            bar_preset=bp, symbol=symbol, venue=str(self._venue.venue)
-                        )
-                    )
-                    for bp in preset.bar_presets
-                ]
-                for symbol in symbols
-            },
-            bars=catalog.bars(
-                bar_types=[
-                    self._to_bar_type_string(
-                        bar_preset=bp, symbol=symbol, venue=str(self._venue.venue)
-                    )
-                    for bp in preset.bar_presets
-                    for symbol in symbols
-                ],
-                instrument_ids=[
-                    f"{symbol}.{str(self._venue.venue)}" for symbol in symbols
-                ],
-                start=data_start_datetime,
-                end=data_end_datetime,
-            ),
+            symbol_size=symbol_size,
         )
-        return catac
 
     def _build_backtesting_config(self, preset: BacktestingPresetInbound):
         return BacktestingConfig(**preset.model_dump())

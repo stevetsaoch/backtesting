@@ -28,6 +28,7 @@ from order.registry import ORDER_VALIDATOR_REGISTRY, ORDER_COMPOSER_REGISTRY
 from order.order import OrderTicketManager, OrderTicket
 from order.composer import OrderTicketComposer
 from position.registry import POSITION_EVALUATOR_REGISTRY
+from market_data.provider.calendar import TradingCalendarService
 from event.manager import EventManager
 from event.schemas import Event
 
@@ -63,6 +64,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         order_composer_name: str,
         # position
         position_evaluator_name: str,
+        calendar_service: TradingCalendarService | None = None,
         # event
     ):
         super().__init__(config)
@@ -70,6 +72,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         self._name = name
         self._bar_types = bar_types
         self._data_start_datetime = data_start_datetime
+        self._calendar_service = calendar_service
 
         # order
         self._order_ticket_book = order_ticket_book
@@ -133,6 +136,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             cache_info_provider=self.cache,
             clock_provider=self.clock,
             event_manager=self._event_manager,
+            calendar_service=self._calendar_service,
         )
         self._order_ticket_manager: OrderTicketManager = OrderTicketManager(
             event_manager=self._event_manager,
@@ -148,6 +152,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             order_factory_method_provider=self.order_factory,
             cache_info_provider=self.cache,
             event_manager=self._event_manager,
+            calendar_service=self._calendar_service,
         )
 
         # position
@@ -159,6 +164,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             cache_info_provider=self.cache,
             clock_provider=self.clock,
             event_manager=self._event_manager,
+            calendar_service=self._calendar_service,
         )
 
         # trading rule manager

@@ -1,113 +1,207 @@
+"""CLI entrypoint for running backtesting missions backed by market_data Postgres & Nautilus catalog.
+
+Data ingestion, auditing, and catalog transformation live in:
+  - python startup.py
+  - python audit_data.py
+  - python transform_data.py
+"""
+
+from __future__ import annotations
+
+import argparse
 import datetime
 from pathlib import Path
-from preset.repository import PresetRepository
-from preset.registry import PresetRegistry
-from mission.manager import MissionManager
-from mission.builder import MissionConfigBuilder
-from runner import BacktestingRunner
+from typing import Literal
 
-preset_registry = PresetRegistry(presets_path=Path("./preset/presets"))
-preset_registry.load_all()
 
-file_dir = Path("/Volumes/backtesting_main/record")
-preset_repository = PresetRepository(
-    root_dir=file_dir, preset_pairs=preset_registry.all()
-)
-preset_repository.save_presets()
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build and run NautilusTrader backtesting missions using market_data providers."
+    )
+    parser.add_argument(
+        "--preset",
+        default="consolidation_and_breakout_v1",
+        help="Preset name registered under ./preset/presets.",
+    )
+    parser.add_argument(
+        "--start-date",
+        default="2019-12-04",
+        help="Walk-forward start date (YYYY-MM-DD).",
+    )
+    parser.add_argument("--window-size", type=int, default=1)
+    parser.add_argument(
+        "--window-unit",
+        choices=("day", "month"),
+        default="month",
+    )
+    parser.add_argument("--is-window-size", type=int, default=3)
+    parser.add_argument("--oos-window-size", type=int, default=1)
+    parser.add_argument("--cycle", type=int, default=2)
+    parser.add_argument(
+        "--symbols",
+        nargs="+",
+        help="Optional explicit symbol list (uses StaticUniverseProvider instead of Postgres).",
+    )
+    parser.add_argument(
+        "--exchanges",
+        nargs="+",
+        default=["AMEX", "NASDAQ", "NYSE"],
+        help="Exchanges filter for PostgresUniverseProvider.",
+    )
+    parser.add_argument(
+        "--statuses",
+        nargs="+",
+        default=["active"],
+        help="Asset statuses filter for PostgresUniverseProvider.",
+    )
+    parser.add_argument(
+        "--strict-coverage",
+        action="store_true",
+        help="Raise CatalogCoverageError if any requested symbol-month is missing/failed.",
+    )
+    parser.add_argument(
+        "--exclude-corporate-actions",
+        nargs="+",
+        help="Optional corporate action types to exclude inside a mission window (e.g. forward_splits reverse_splits).",
+    )
+    parser.add_argument("--symbol-size", type=int, default=3)
+    parser.add_argument("--rounds", type=int, default=15)
+    parser.add_argument(
+        "--full-run",
+        action="store_true",
+        help="Run cycle_run() across all symbols/rounds instead of debug_cycle_run().",
+    )
+    parser.add_argument("--actor-name", default="consolidation_and_breakout")
+    parser.add_argument("--strategy-name", default="consolidation_and_breakout")
+    parser.add_argument("--trader-id", default="trader-nobody")
+    parser.add_argument("--log-level", choices=("INFO", "DEBUG"), default="INFO")
+    parser.add_argument(
+        "--record-dir",
+        help="Override output record root (defaults to [nautilus].record_path).",
+    )
+    parser.add_argument(
+        "--catalog-path",
+        help="Override Nautilus catalog path (defaults to [nautilus].catalog_path).",
+    )
+    return parser
 
-mm = MissionManager(
-    builder=MissionConfigBuilder(),
-    record_root_dir=file_dir,
-    preset_name="consolidation_and_breakout_v1",
-    window_size=1,
-    window_unit="month",
-    is_window_size=3,
-    oos_window_size=1,
-    cycle=2,
-    start_date=datetime.date(2019, 12, 4),
-    symbol_file_path=Path("/Volumes/backtesting_main/data/_missions/10_20_1min"),
-    symbol_file_name_pattern=" 00:00:00|1|minute|23|day.parquet",
-)
-mm.build_missions()
 
-runner = BacktestingRunner(
-    preset_registry=preset_registry,
-    preset_repository=preset_repository,
-    mission_manager=mm,
-    trader_id="trader-nobody",
-    log_level="INFO",
-    time_bars_timestamp_on_close=True,
-    time_bars_build_with_no_updates=True,
-    time_bars_skip_first_non_full_bar=True,
-    mission_file_path=Path(
-        "/Volumes/backtesting_main/record/consolidation_and_breakout_v1/"
-    ),
-    actor_name="consolidation_and_breakout",
-    strategy_name="consolidation_and_breakout",
-)
-runner.debug_cycle_run(symbol_size=3, rounds=15)
-# runner.debug_run(symbol_size=4, rounds=1)
+def run_backtest(args: argparse.Namespace) -> None:
+    from config import (
+        NAUTILUS_CONFIG,
+        POSTGRES_CONFIG,
+        VENUE_ENV_CONFIG,
+    )
+    from market_data.asset.repository import AssetRepository
+    from market_data.calendar.repository import MarketCalendarRepository
+    from market_data.corporate_actions.repository import CorporateActionsRepository
+    from market_data.db.pool import DatabasePool
+    from market_data.provider import (
+        CatalogBarLoader,
+        CorporateActionIndex,
+        PostgresUniverseProvider,
+        StaticUniverseProvider,
+        TradingCalendarService,
+        UniverseProvider,
+    )
+    from market_data.transformer.repository import NautilusBarIndexRepository
+    from mission.builder import MissionConfigBuilder
+    from mission.manager import MissionManager
+    from preset.registry import PresetRegistry
+    from preset.repository import PresetRepository
+    from runner import BacktestingRunner
+
+    record_dir = Path(args.record_dir or NAUTILUS_CONFIG.record_path)
+    catalog_path = Path(args.catalog_path or NAUTILUS_CONFIG.catalog_path)
+    window_unit: Literal["day", "month"] = args.window_unit
+    start_date = datetime.date.fromisoformat(args.start_date)
+
+    preset_registry = PresetRegistry(presets_path=Path("./preset/presets"))
+    preset_registry.load_all()
+
+    preset_repository = PresetRepository(
+        root_dir=record_dir, preset_pairs=preset_registry.all()
+    )
+    preset_repository.save_presets()
+
+    pool = DatabasePool(POSTGRES_CONFIG)
+    pool.open()
+    try:
+        calendar_service = TradingCalendarService(MarketCalendarRepository(pool))
+        nautilus_index_repo = NautilusBarIndexRepository(pool)
+
+        universe_provider: UniverseProvider
+        if args.symbols:
+            universe_provider = StaticUniverseProvider(args.symbols)
+        else:
+            ca_index = (
+                CorporateActionIndex(CorporateActionsRepository(pool))
+                if args.exclude_corporate_actions
+                else None
+            )
+            universe_provider = PostgresUniverseProvider(
+                asset_repo=AssetRepository(pool),
+                nautilus_index_repo=nautilus_index_repo,
+                venue=VENUE_ENV_CONFIG.name,
+                exchanges=args.exchanges,
+                statuses=args.statuses,
+                corporate_action_index=ca_index,
+                exclude_action_types=args.exclude_corporate_actions,
+            )
+
+        catalog_loader = CatalogBarLoader(
+            catalog_path=catalog_path,
+            nautilus_index_repo=nautilus_index_repo,
+            strict_coverage=args.strict_coverage,
+        )
+
+        builder = MissionConfigBuilder(
+            catalog_loader=catalog_loader,
+            calendar_service=calendar_service,
+        )
+        mission_manager = MissionManager(
+            builder=builder,
+            record_root_dir=record_dir,
+            preset_name=args.preset,
+            window_size=args.window_size,
+            window_unit=window_unit,
+            is_window_size=args.is_window_size,
+            oos_window_size=args.oos_window_size,
+            cycle=args.cycle,
+            start_date=start_date,
+            universe_provider=universe_provider,
+            calendar_service=calendar_service,
+        )
+        mission_manager.build_missions()
+
+        runner = BacktestingRunner(
+            preset_registry=preset_registry,
+            preset_repository=preset_repository,
+            mission_manager=mission_manager,
+            trader_id=args.trader_id,
+            log_level=args.log_level,
+            time_bars_timestamp_on_close=True,
+            time_bars_build_with_no_updates=True,
+            time_bars_skip_first_non_full_bar=True,
+            mission_file_path=record_dir / args.preset,
+            actor_name=args.actor_name,
+            strategy_name=args.strategy_name,
+            calendar_service=calendar_service,
+        )
+        if args.full_run:
+            runner.cycle_run()
+        else:
+            runner.debug_cycle_run(symbol_size=args.symbol_size, rounds=args.rounds)
+    finally:
+        pool.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    run_backtest(args)
+    return 0
+
 
 if __name__ == "__main__":
-    # data download
-
-    import duckdb
-    import datetime
-    from pathlib import Path
-
-    from alpaca.trading.client import TradingClient
-    from alpaca.trading.enums import AssetStatus
-    from alpaca.data.historical import StockHistoricalDataClient
-    from alpaca.data.enums import DataFeed
-    from alpaca.data.timeframe import TimeFrame
-
-    from market_data.data.manager import DataManager
-    from market_data.asset.manager import AssetManager
-    from util import PydanticModelPandasDataframeTransformer
-    from config import MARKET_DATA_CONFIG, ALPACA_CONFIG
-
-    trading_client = TradingClient(
-        api_key=ALPACA_CONFIG.api_key, secret_key=ALPACA_CONFIG.secret_key
-    )
-
-    asset_file_path = (
-        Path(MARKET_DATA_CONFIG.root_directory) / MARKET_DATA_CONFIG.assets_file
-    )
-
-    asset_manager = AssetManager(file_path=asset_file_path, client=trading_client)
-
-    symbols = asset_manager.get_symbols(
-        exchanges=["NASDAQ", "AMEX", "NYSE"], status=AssetStatus.ACTIVE
-    )
-
-    historical_data_client = StockHistoricalDataClient(
-        api_key=ALPACA_CONFIG.api_key, secret_key=ALPACA_CONFIG.secret_key
-    )
-
-    data_manager = DataManager(
-        client=historical_data_client,
-        root_directory=MARKET_DATA_CONFIG.root_directory,
-        aggregated_data_daily_file_name=MARKET_DATA_CONFIG.aggregated_data_daily_file,
-        aggregated_data_monthly_file_name=MARKET_DATA_CONFIG.aggregated_data_monthly_file,
-        index_file_name=MARKET_DATA_CONFIG.index_file,
-        model_frame_transformer=PydanticModelPandasDataframeTransformer(),
-    )
-    symbol_downloaded = (
-        duckdb.sql(
-            """
-    select distinct(symbol) from '/Volumes/backtesting_main/data/_index.parquet'
-    """
-        )
-        .df()["symbol"]
-        .to_list()
-    )
-    dbs = set(symbol_downloaded)
-    result = [x for x in symbols if x not in dbs]
-    for symbol in result:
-        data_manager.download_and_save_raw_bars(
-            symbol=symbol,
-            started_at=datetime.datetime(2016, 1, 1, 0, 0, 0),
-            ended_at=datetime.datetime(2026, 9, 2, 0, 0, 0),
-            timeframe=TimeFrame.Minute,
-            feed=DataFeed.SIP,
-        )
+    raise SystemExit(main())

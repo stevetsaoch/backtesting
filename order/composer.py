@@ -19,6 +19,11 @@ from protocols.provider import (
     CacheInfoProvider,
 )
 from order.order import OrderTicket, OrderState, OrderRole
+from market_data.provider.calendar import (
+    NY_TZ,
+    TradingCalendarService,
+    et_datetime_to_naive_utc,
+)
 from trading_rule.schemas import TradingRule
 from event.manager import EventManager
 from event.schemas import Event, EventType, EventPayload
@@ -43,6 +48,7 @@ class OrderTicketComposer(ABC, Generic[T_WL_CO]):
         order_factory_method_provider: OrderFactoryMethodProvider,
         cache_info_provider: CacheInfoProvider,
         event_manager: EventManager,
+        calendar_service: TradingCalendarService | None = None,
     ):
         self._trading_rule = trading_rule
         self._order_ticket_groups: list[OrderTicketGroup] = []
@@ -51,6 +57,17 @@ class OrderTicketComposer(ABC, Generic[T_WL_CO]):
         self._order_factory_method_provider = order_factory_method_provider
         self._cache_info_provider = cache_info_provider
         self._event_manager = event_manager
+        self._calendar_service = calendar_service
+
+    def _resolve_forced_close_utc(self):
+        utc_now = self._clock_provider.utc_now()
+        ny_date = utc_now.astimezone(NY_TZ).date()
+        forced_close_et = self._trading_rule.session_rule.forced_close_at
+        if self._calendar_service is not None:
+            return self._calendar_service.resolve_et_time_utc(
+                ny_date, forced_close_et, clamp_to_close=True
+            )
+        return et_datetime_to_naive_utc(ny_date, forced_close_et)
 
     @property
     @abstractmethod
@@ -124,12 +141,7 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         parent_order_ticket.order_side = OrderSide.BUY
         parent_order_ticket.entry_order_type = OrderType.MARKET
         parent_order_ticket.time_in_force = TimeInForce.FOK
-        parent_order_ticket.expire_time = self._clock_provider.utc_now().replace(
-            hour=self._trading_rule.session_rule.forced_close_at.hour,
-            minute=self._trading_rule.session_rule.forced_close_at.minute,
-            second=self._trading_rule.session_rule.forced_close_at.second,
-            tzinfo=None,
-        )
+        parent_order_ticket.expire_time = self._resolve_forced_close_utc()
         parent_order_ticket.order_reference_price = self._calculate_entry_price(
             instrument_id
         )
@@ -143,12 +155,7 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         child_order_ticket.order_side = OrderSide.SELL
         child_order_ticket.entry_order_type = OrderType.STOP_MARKET
         child_order_ticket.time_in_force = TimeInForce.GTD
-        child_order_ticket.expire_time = self._clock_provider.utc_now().replace(
-            hour=self._trading_rule.session_rule.forced_close_at.hour,
-            minute=self._trading_rule.session_rule.forced_close_at.minute,
-            second=self._trading_rule.session_rule.forced_close_at.second,
-            tzinfo=None,
-        )
+        child_order_ticket.expire_time = self._resolve_forced_close_utc()
         child_order_ticket.reduce_only = True
         child_order_ticket.order_reference_price = self._calculate_risk_price(
             instrument_id

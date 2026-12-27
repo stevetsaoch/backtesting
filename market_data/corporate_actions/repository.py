@@ -164,3 +164,41 @@ class CorporateActionsRepository:
         with self._db.connection() as conn:
             rows = conn.execute(query, params).fetchall()
         return [CorporateActionFields(**r) for r in rows]
+
+    def get_by_symbols_in_range(
+        self,
+        symbols: Sequence[str],
+        start_date: datetime.date,
+        end_date: datetime.date,
+        action_types: Sequence[str] | None = None,
+    ) -> list[CorporateActionFields]:
+        """Return corporate actions for symbols with any relevant event date in [start_date, end_date]."""
+        if not symbols:
+            return []
+        clauses: list[psql.Composable] = [
+            psql.SQL("symbol = ANY(%s)"),
+            psql.SQL(
+                "(COALESCE(ex_date, effective_date, process_date) >= %s "
+                "AND COALESCE(ex_date, effective_date, process_date) <= %s)"
+            ),
+        ]
+        params: list[object] = [list(symbols), start_date, end_date]
+        if action_types:
+            clauses.append(psql.SQL("corporate_action_type = ANY(%s)"))
+            params.append(list(action_types))
+
+        query = psql.SQL(
+            """
+            SELECT
+                id, symbol, corporate_action_type, cusip,
+                process_date, ex_date, effective_date, record_date, payable_date,
+                payload, created_at, edited_at
+            FROM market_data.corporate_actions
+            WHERE {}
+            ORDER BY symbol, COALESCE(ex_date, effective_date, process_date), id
+            """
+        ).format(psql.SQL(" AND ").join(clauses))
+
+        with self._db.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [CorporateActionFields(**r) for r in rows]

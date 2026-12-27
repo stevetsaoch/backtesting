@@ -6,6 +6,7 @@ from nautilus_trader.model import Position, InstrumentId, ClientOrderId
 from nautilus_trader.model.orders import Order
 
 from trading_rule.schemas import TradingRule
+from market_data.provider.calendar import NY_TZ, TradingCalendarService, utc_to_ny_time
 from trading_signal.signal import BaseSignal
 from trading_signal.manager import SignalManager
 from protocols.provider import ClockProvider, CacheInfoProvider
@@ -41,12 +42,14 @@ class PositionEvaluator(ABC):
         cache_info_provider: CacheInfoProvider,
         clock_provider: ClockProvider,
         event_manager: EventManager,
+        calendar_service: TradingCalendarService | None = None,
     ):
         self._event_mannger: EventManager = event_manager
         self._signal_manager: SignalManager = signal_manager
         self._cache_info_provider: CacheInfoProvider = cache_info_provider
         self._trading_rule: TradingRule = trading_rule
         self._clock_provider = clock_provider
+        self._calendar_service = calendar_service
         self._is_forced_close_triggered: bool = False
         self._is_exit_signal_triggered: bool = False
         self._client_order_ids: list[ClientOrderId] = []
@@ -138,10 +141,7 @@ class ORBPositionEvaluator(PositionEvaluator):
         return self._is_exit_signal_triggered
 
     def evaluate_forced_close_triggered(self) -> bool:
-        if (
-            self._clock_provider.utc_now().replace(tzinfo=None).time()
-            >= self._trading_rule.session_rule.forced_close_at
-        ):
+        if self._check_forced_close_time_trigger():
             self._is_forced_close_triggered = True
             open_position_client_order_ids = [
                 oop.opening_order_id for oop in self._get_open_positions()
@@ -200,23 +200,20 @@ class ORBPositionEvaluator(PositionEvaluator):
         return orders_inflight + orders_open
 
     def _get_signals(self, instrument_id: InstrumentId):
-        try:
-            sigs = self._signal_manager.entry_signal_map[instrument_id].signals
-            return sigs
-        except:
-            pass
-        finally:
-            return
+        entry = self._signal_manager.entry_signal_map.get(instrument_id)
+        return entry.signals if entry is not None else None
 
     def _get_exit_signals(self, client_order_id: ClientOrderId):
-        try:
-            sigs = self._signal_manager.exit_signal_map[client_order_id].signals
-            return sigs
-        except:
-            pass
+        exit_entry = self._signal_manager.exit_signal_map.get(client_order_id)
+        return exit_entry.signals if exit_entry is not None else None
 
-    def _check_forced_close_time_trigger(self):
-        return (
-            self._clock_provider.utc_now().replace(tzinfo=None).time()
-            >= self._trading_rule.session_rule.forced_close_at
-        )
+    def _check_forced_close_time_trigger(self) -> bool:
+        utc_now = self._clock_provider.utc_now()
+        now_et = utc_to_ny_time(utc_now)
+        forced_close_et = self._trading_rule.session_rule.forced_close_at
+        if self._calendar_service is not None:
+            ny_date = utc_now.astimezone(NY_TZ).date()
+            session = self._calendar_service.get_session_bounds_utc(ny_date)
+            if session is not None and session.close_et.time() < forced_close_et:
+                forced_close_et = session.close_et.time()
+        return now_et >= forced_close_et

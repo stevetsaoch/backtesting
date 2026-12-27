@@ -19,18 +19,23 @@ with open(ENV_PATH, "r") as f:
 
 PROJECT_CONFIG = ProjectConfig(**config["project"])
 POSTGRES_CONFIG = PostgresConfig(**config["database"]["postgres"])
-if PROJECT_CONFIG.flag == "paper" and PROJECT_CONFIG.proxy == "gateway":
-    IB_CONFIG = IBConnectionPoolInfo(
-        host=config["IB"]["host"],
-        port=config["IB"]["paper_gateway_port"],
-        size=config["IB"]["size"],
-    )
-if PROJECT_CONFIG.flag == "paper" and PROJECT_CONFIG.proxy == "tws":
-    IB_CONFIG = IBConnectionPoolInfo(
-        host=config["IB"]["host"],
-        port=config["IB"]["paper_tws_port"],
-        size=config["IB"]["size"],
-    )
+
+IB_CONFIG: IBConnectionPoolInfo | None = None
+_ib_section = config.get("IB")
+if _ib_section is not None and PROJECT_CONFIG.flag == "paper":
+    if PROJECT_CONFIG.proxy == "gateway" and "paper_gateway_port" in _ib_section:
+        IB_CONFIG = IBConnectionPoolInfo(
+            host=_ib_section["host"],
+            port=_ib_section["paper_gateway_port"],
+            size=_ib_section["size"],
+        )
+    elif PROJECT_CONFIG.proxy == "tws" and "paper_tws_port" in _ib_section:
+        IB_CONFIG = IBConnectionPoolInfo(
+            host=_ib_section["host"],
+            port=_ib_section["paper_tws_port"],
+            size=_ib_section["size"],
+        )
+
 SYMBOL_CONFIG = SymbolInfo(**config["symbol"])
 NAUTILUS_CONFIG = NautilusConfig(**config["nautilus"])
 VENUE_ENV_CONFIG = VenueEnvConfig(**config["venue"])

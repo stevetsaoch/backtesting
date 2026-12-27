@@ -14,6 +14,7 @@ from nautilus_trader.model import Bar, Money
 from nautilus_trader.analysis import create_tearsheet
 
 from trading_rule.schemas import TradingRule
+from market_data.provider.calendar import TradingCalendarService
 from watchlist.interfaces import WatchlistManagerProvider
 from preset.registry import PresetRegistry
 from preset.repository import PresetRepository
@@ -27,6 +28,7 @@ from schemas import VenueConfig
 from event.manager import EventManager
 from order.order import OrderTicket
 from trading_rule.schemas import TradingRule
+from market_data.provider.calendar import TradingCalendarService
 
 
 class SharedInfo(BaseModel):
@@ -58,10 +60,13 @@ class BacktestingRunner:
         actor_name: str,
         # strategy
         strategy_name: str,
+        # calendar
+        calendar_service: TradingCalendarService | None = None,
     ):
         self._preset_registry = preset_registry
         self._preset_repository = preset_repository
         self._mission_manager = mission_manager
+        self._calendar_service = calendar_service
 
         # engine
         self._trader_id = trader_id
@@ -86,89 +91,27 @@ class BacktestingRunner:
         self._current_mission: str
 
     def cycle_run(self):
-        """
-        run by cycle, same cycle of iis and os will share trading rule venue
-        """
-        for mission_config in self._mission_manager.get_mission_configs(
-            self._mission_file_path
-        ):
-            if mission_config.oos:
-                return
-
-            engine = self._build_engine()
-            if self._mission_name_shared_info_pair.get(mission_config.name) is None:
-                order_ticket_book = defaultdict()
-                trading_rule = mission_config.trading_rule
-                venue = mission_config.venue
-                self._mission_name_shared_info_pair[mission_config.name] = SharedInfo(
-                    trading_rule=trading_rule,
-                    order_ticket_book=order_ticket_book,
-                    config=mission_config,
-                )
-                self._current_mission = mission_config.mission
-            elif (
-                self._mission_name_shared_info_pair.get(mission_config.name) is not None
-                and self._current_mission != mission_config.mission
-            ):
-                mission_info = self._mission_name_shared_info_pair.get(
-                    mission_config.name
-                )
-                order_ticket_book = mission_info.order_ticket_book
-                trading_rule = mission_info.trading_rule
-                venue = mission_config.venue
-                venue.starting_balances = [
-                    Money(
-                        trading_rule.portfolio_info.balance,
-                        trading_rule.portfolio_info.currency,
-                    )
-                ]
-
-                self._current_mission = mission_config.mission
-
-            event_manager = EventManager(
-                root_path=self._mission_file_path,
-                backtesting_name=mission_config.mission,
-            )
-            self._actor = self._init_actor(
-                event_manager=event_manager,
-                mission_config=mission_config,
-            )
-            self._strategy = self._init_strategy(
-                event_manager=event_manager,
-                mission_config=mission_config,
-                watchlist_manager_provider=self._actor,
-                trading_rule=trading_rule,
-                order_ticket_book=order_ticket_book,
-            )
-            # engine
-            self._add_venue(engine=engine, venue_config=venue)
-            self._add_instrument(
-                engine=engine, instruments=mission_config.catalog.instruments
-            )
-            self._add_data(engine=engine, bars=mission_config.catalog.bars)
-            engine.add_actor(self._actor)
-            engine.add_strategy(self._strategy)
-            engine.run()
-
-            # update mission status
-            self._mission_manager.update_mission_status(
-                self._mission_file_path, mission_config.mission
-            )
-            # save report
-            self._save_report(
-                engine=engine,
-                mission_path=self._mission_file_path,
-                mission=mission_config.mission,
-            )
+        """Run IS missions by cycle; same cycle shares trading_rule and order_ticket_book."""
+        self._run_missions(
+            self._mission_manager.get_mission_configs(self._mission_file_path),
+            max_rounds=None,
+        )
 
     def debug_cycle_run(self, symbol_size: int, rounds: int):
+        """Run up to ``rounds`` IS missions using a capped symbol_size per mission."""
+        self._run_missions(
+            self._mission_manager.get_debug_mission_configs(
+                self._mission_file_path, symbol_size=symbol_size
+            ),
+            max_rounds=rounds,
+        )
+
+    def _run_missions(self, mission_configs, *, max_rounds: int | None):
         current_round = 1
 
-        for mission_config in self._mission_manager.get_debug_mission_configs(
-            self._mission_file_path, symbol_size=symbol_size
-        ):
+        for mission_config in mission_configs:
             if mission_config.oos:
-                return
+                continue
 
             engine = self._build_engine()
             if self._mission_name_shared_info_pair.get(mission_config.name) is None:
@@ -237,7 +180,7 @@ class BacktestingRunner:
             )
 
             current_round += 1
-            if current_round > rounds:
+            if max_rounds is not None and current_round > max_rounds:
                 break
 
     def _build_engine(self):
@@ -314,6 +257,7 @@ class BacktestingRunner:
             order_validator_name=mission_config.managers.order_validator,
             order_composer_name=mission_config.managers.order_composer,
             position_evaluator_name=mission_config.managers.position_evaluator,
+            calendar_service=self._calendar_service,
         )
 
         return strategy

@@ -38,6 +38,10 @@ python -m market_data.corporate_actions.manager --full-backfill
 
 # 7. Launch NiceGUI + Plotly Candle & Volume Viewer
 python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080
+
+# 8. Run backtesting missions via the refactored CLI (Postgres + Nautilus catalog)
+python main.py --preset consolidation_and_breakout_v1 --start-date 2024-01-02 --symbol-size 3 --rounds 5
+python main.py --symbols AAPL MSFT --strict-coverage --full-run
 ```
 
 ## Candle & Volume Viewer (NiceGUI + Plotly)
@@ -61,10 +65,15 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 | [docs/startup_pipeline.md](docs/startup_pipeline.md) | System startup flow, realtime `docker-compose.yml` generator, volume/`pgdata` checks, CLI flags, and function reference |
 | [docs/market_data_sync.md](docs/market_data_sync.md) | `assets`, `market_calendar` (ET → UTC), and `corporate_actions` (`(id, symbol)` composite PK + JSONB) sync pipelines |
 | [docs/bar_data_auditor.md](docs/bar_data_auditor.md) | Bar data audit decision tree, 4 download/replace triggers, progressive 4-count rule, `--full-audit`, and adaptive `AlpacaRateLimiter` |
+| [docs/backtesting_mission_init.md](docs/backtesting_mission_init.md) | Current backtesting mission initialization flow (presets, sweeps, walk-forward missions, catalog loading, engine execution) with Mermaid diagram |
+| [docs/market_data_provider.md](docs/market_data_provider.md) | Phase 1 `market_data/provider/` integration layer (calendar, universe, corporate actions, fast catalog loader) with Mermaid diagram |
+| [docs/mission_refactor.md](docs/mission_refactor.md) | Phase 2 mission & preset refactor (provider-backed universe, UTC trading windows, fast catalog load, trading-day warmup) with Mermaid diagram |
+| [docs/execution_session_alignment.md](docs/execution_session_alignment.md) | Phase 3 runner & execution layer UTC↔ET session alignment, early-close clamping, and bug fixes with Mermaid diagram |
+| [docs/backtesting_entrypoint.md](docs/backtesting_entrypoint.md) | Phase 4 refactored `main.py` CLI & defensive `config.py` wiring end-to-end with Mermaid diagram |
 
 ## Running Tests
 
 ```bash
 source .venv/bin/activate
-python -m unittest tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/gui/test_gui_core.py -v
+python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/gui/test_gui_core.py -v
 ```

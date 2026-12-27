@@ -11,6 +11,7 @@ from nautilus_trader.model import InstrumentId, ClientOrderId, Bar, BarType
 
 
 from trading_rule.schemas import TradingRule
+from market_data.provider.calendar import TradingCalendarService, utc_to_ny_time
 from protocols.provider import ClockProvider, CacheInfoProvider
 from order.order import OrderTicket
 from event.manager import EventManager
@@ -34,10 +35,12 @@ class OrderValidator(ABC):
         cache_info_provider: CacheInfoProvider,
         clock_provider: ClockProvider,
         event_manager: EventManager,
+        calendar_service: TradingCalendarService | None = None,
     ):
         self._trading_rule: TradingRule = trading_rule
         self._cache_info_provider = cache_info_provider
         self._clock_provider = clock_provider
+        self._calendar_service = calendar_service
         self._pre_order_validation_result: dict[InstrumentId, dict[str, bool]] = (
             defaultdict(dict)
         )
@@ -159,32 +162,42 @@ class ORBLongOrderValidator(OrderValidator):
             defaultdict(dict)
         )
 
+    def _now_ny_time(self):
+        return utc_to_ny_time(self._clock_provider.utc_now())
+
+    def _effective_close_time(self, configured_close):
+        if self._calendar_service is None:
+            return configured_close
+        ny_date = self._clock_provider.utc_now().astimezone(
+            __import__("market_data.provider.calendar", fromlist=["NY_TZ"]).NY_TZ
+        ).date()
+        session = self._calendar_service.get_session_bounds_utc(ny_date)
+        if session is not None and session.close_et.time() < configured_close:
+            return session.close_et.time()
+        return configured_close
+
     @OrderValidator.validation_result(target_attr="_pre_order_validation_result")
     def _validate_trading_session(self, instrument_id: InstrumentId):
-        if (
-            self._clock_provider.utc_now().time()
-            < self._trading_rule.session_rule.market_open_at
-        ):
+        now_et = self._now_ny_time()
+        effective_close = self._effective_close_time(
+            self._trading_rule.session_rule.market_close_at
+        )
+        if now_et < self._trading_rule.session_rule.market_open_at:
             return False
-        elif (
-            self._clock_provider.utc_now().time()
-            < self._trading_rule.session_rule.trading_start_at
-        ):
+        elif now_et < self._trading_rule.session_rule.trading_start_at:
             return False
-        elif (
-            self._clock_provider.utc_now().time()
-            > self._trading_rule.session_rule.market_close_at
-        ):
+        elif now_et > effective_close:
             return False
         else:
             return True
 
     @OrderValidator.validation_result(target_attr="_pre_order_validation_result")
     def _validate_kill_switch(self, instrument_id: InstrumentId):
-        if (
-            self._clock_provider.utc_now().time()
-            > self._trading_rule.session_rule.forced_close_at
-        ):
+        now_et = self._now_ny_time()
+        effective_forced_close = self._effective_close_time(
+            self._trading_rule.session_rule.forced_close_at
+        )
+        if now_et > effective_forced_close:
             return False
         else:
             return True
@@ -275,7 +288,7 @@ class ORBLongOrderValidator(OrderValidator):
             side=self._position_side, instrument_id=instrument_id
         )
         for p in open_positions:
-            if unix_nanos_to_dt(p.ts_opened) == date:
+            if unix_nanos_to_dt(p.ts_opened).date() == date:
                 latest_bar = self._get_last_bar(instrument_id)
                 pnl = p.unrealized_pnl(latest_bar.low)
                 total += pnl.as_decimal()

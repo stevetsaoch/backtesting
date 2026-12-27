@@ -6,6 +6,8 @@ from pathlib import Path
 from collections import defaultdict
 from typing import Literal, Iterator
 
+from market_data.provider.calendar import TradingCalendarService
+from market_data.provider.universe import UniverseProvider
 from mixin.mixin import FileNameMixin
 from mission.builder import MissionConfigBuilder
 from mission.schemas import MissionInbound, MissionOutbound
@@ -47,8 +49,10 @@ class MissionManager(FileNameMixin):
         oos_window_size: int,
         cycle: int,
         start_date: datetime.date,
-        symbol_file_path: Path,
-        symbol_file_name_pattern: str,
+        universe_provider: UniverseProvider | None = None,
+        calendar_service: TradingCalendarService | None = None,
+        symbol_file_path: Path | None = None,
+        symbol_file_name_pattern: str | None = None,
     ):
         self._builder = builder
         self._record_root_dir = record_root_dir
@@ -73,7 +77,10 @@ class MissionManager(FileNameMixin):
         self._window_unit: Literal["day", "month"] = window_unit
         self._is_window_size = is_window_size
         self._oos_window_size = oos_window_size
-        # symbol
+        # market data integration
+        self._universe_provider = universe_provider
+        self._calendar_service = calendar_service
+        # legacy symbol fallback
         self._symbol_file_path = symbol_file_path
         self._symbol_file_name_pattern = symbol_file_name_pattern
 
@@ -155,8 +162,8 @@ class MissionManager(FileNameMixin):
             catalog_preset.warmup_data_delta_preset.model_dump()
         )
 
-        start = window_pair[0]
-        symbols = self._get_symbols(start)
+        start, end = window_pair
+        symbols = self._get_symbols(start, end)
         in_catalog_preset = CatalogPresetInbound(
             warmup_data_delta_preset=warmup_data_delta_preset,
             symbols=symbols,
@@ -229,18 +236,23 @@ class MissionManager(FileNameMixin):
 
     def update_mission_status(self, mission_file_path: Path, mission: str):
         tmp_file_name = f"tmp.{self.MISSIONS_PARQUET}"
+        src_sql = str(mission_file_path / self.MISSIONS_PARQUET).replace("'", "''")
+        dst_sql = str(mission_file_path / tmp_file_name).replace("'", "''")
         con = duckdb.connect()
-        con.execute(
-            f"""
-            COPY (
-                SELECT * REPLACE (
-                    CASE WHEN mission = ? THEN true ELSE is_finished END AS is_finished
-                )
-                FROM read_parquet('{mission_file_path / self.MISSIONS_PARQUET}')
-            ) TO '{mission_file_path/tmp_file_name}' (FORMAT PARQUET);
-            """,
-            [mission],
-        )
+        try:
+            con.execute(
+                f"""
+                COPY (
+                    SELECT * REPLACE (
+                        CASE WHEN mission = ? THEN true ELSE is_finished END AS is_finished
+                    )
+                    FROM read_parquet('{src_sql}')
+                ) TO '{dst_sql}' (FORMAT PARQUET);
+                """,
+                [mission],
+            )
+        finally:
+            con.close()
 
         os.replace(
             mission_file_path / tmp_file_name, mission_file_path / self.MISSIONS_PARQUET
@@ -253,7 +265,21 @@ class MissionManager(FileNameMixin):
         )
         return unfinished_missions
 
-    def _get_symbols(self, datetime: datetime.datetime):
+    def _get_symbols(
+        self,
+        start_dt: datetime.datetime,
+        end_dt: datetime.datetime | None = None,
+    ) -> list[str]:
+        if self._universe_provider is not None:
+            resolved_end = end_dt if end_dt is not None else start_dt
+            return self._universe_provider.get_symbols(start_dt, resolved_end)
+
+        if self._symbol_file_path is None or self._symbol_file_name_pattern is None:
+            raise ValueError(
+                "MissionManager requires either universe_provider or both "
+                "symbol_file_path and symbol_file_name_pattern"
+            )
+
         r = duckdb.sql(
             """
             SELECT DISTINCT(symbol) FROM read_parquet(?);
@@ -261,7 +287,7 @@ class MissionManager(FileNameMixin):
             params=[
                 str(
                     self._symbol_file_path
-                    / f"{datetime.date().replace(day=1).isoformat()}{self._symbol_file_name_pattern}"
+                    / f"{start_dt.date().replace(day=1).isoformat()}{self._symbol_file_name_pattern}"
                 )
             ],
         ).df()
@@ -293,6 +319,8 @@ class MissionManager(FileNameMixin):
         return start, end
 
     def _to_datetime_range(self, start: datetime.date, end: datetime.date) -> Window:
+        if self._calendar_service is not None:
+            return self._calendar_service.resolve_trading_window_utc(start, end)
         return datetime.datetime.combine(
             start, datetime.time.min
         ), datetime.datetime.combine(end, datetime.time(23, 59, 59))
