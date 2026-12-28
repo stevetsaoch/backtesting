@@ -12,7 +12,7 @@ See [docs/examples/consolidation_and_breakout_example.toml](../examples/consolid
 |---|---|---|---|
 | `preset/loader.py` | 87 | Resolves and lazily loads `.toml` presets via `tomllib`, applying `VenueEnvConfig` & `NautilusConfig` defaults | `list_preset_names()`, `resolve_preset_path()`, `_apply_env_defaults()`, `load_preset()` |
 | `preset/expander.py` | 105 | Recursively discovers `SweepConfig` axes and expands them into concrete `Preset` copies | `FieldPath`, `SweepEntry`, `_find_sweeps()`, `_get_at()`, `expand_preset()` |
-| `preset/schemas.py` | 27 | Unified top-level composite Pydantic V2 `Preset` model | `Preset` |
+| `preset/schemas.py` | 29 | Unified top-level composite Pydantic V2 `Preset` model (including optional `oos_selection: OOSSelectionConfig`) | `Preset` |
 
 ---
 
@@ -85,11 +85,11 @@ flowchart LR
 - **External Libraries:** `itertools.product`, `typing.Any`, `pydantic.BaseModel`.
 - **Used By (Callers):** `mission/manager.py`, `tests/backtesting/{test_preset_loader_and_expander,test_entry_point_and_runner}.py`.
 
-### 3. `preset/schemas.py` (27 lines)
-**Purpose:** Unified composite `Preset` model aggregating every subsystem's preset schema (indicators, trading signals, candidate ranking, trading rules, catalog, managers, venue, backtesting).
-- **Imports From This Repo:** `indicator.schemas`, `trading_signal.schemas`, `candidate.schemas`, `trading_rule.schemas`, `schemas`.
-- **External Libraries:** `pydantic.BaseModel`.
-- **Used By (Callers):** `preset/{loader,expander}.py`, `mission/{manager,schemas,store}.py`, `tests/backtesting/{test_preset_loader_and_expander,test_mission_refactor}.py`.
+### 3. `preset/schemas.py` (29 lines)
+**Purpose:** Unified composite `Preset` model aggregating every subsystem's preset schema (indicators, trading signals, candidate ranking, trading rules, catalog, managers, venue, backtesting, and optional `oos_selection: OOSSelectionConfig`).
+- **Imports From This Repo:** `indicator.schemas`, `oos.schemas.OOSSelectionConfig`, `trading_signal.schemas`, `candidate.schemas`, `trading_rule.schemas`, `schemas`.
+- **External Libraries:** `pydantic.{BaseModel, Field}`.
+- **Used By (Callers):** `preset/{loader,expander}.py`, `mission/{manager,schemas,store}.py`, `oos/selector.py`, `tests/backtesting/{test_preset_loader_and_expander,test_mission_refactor,test_oos_selection_and_execution}.py`.
 
 ---
 

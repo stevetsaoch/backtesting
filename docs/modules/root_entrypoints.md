@@ -8,8 +8,8 @@ The root directory hosts the 5 CLI entrypoints (`startup.py`, `audit_data.py`, `
 
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
-| `main.py` | 251 | Refactored backtesting CLI wiring Postgres, providers, `preset/loader.py`, `MissionManager`, and `BacktestingRunner` | `PROJECT_ROOT`, `DEFAULT_PRESETS_DIR`, `build_parser()`, `run_backtest()`, `main()` |
-| `runner.py` | 400 | Builds Nautilus `BacktestEngine` per mission, attaches actor/strategy/events (passing `daily_reset_at`), saves HTML tearsheets | `SharedInfo`, `BacktestingRunner` |
+| `main.py` | 360 | Refactored backtesting CLI wiring Postgres, providers, `preset/loader.py`, `MissionManager`, `BacktestingRunner`, and `OOSOrchestrator` (with `--skip-oos`, `--oos-only`, `--embargo-days`, and selector/gate overrides) | `PROJECT_ROOT`, `DEFAULT_PRESETS_DIR`, `build_parser()`, `run_backtest()`, `main()` |
+| `runner.py` | 414 | Builds Nautilus `BacktestEngine` per IS or OOS mission (`cycle_run`, `debug_cycle_run`, `oos_run`), attaches actor/strategy/events, saves HTML tearsheets | `SharedInfo`, `BacktestingRunner` |
 | `startup.py` | 6 | CLI shim → `market_data.startup:main` | — |
 | `audit_data.py` | 6 | CLI shim → `market_data.data.auditor:main` | — |
 | `transform_data.py` | 6 | CLI shim → `market_data.transformer.runner:main` | — |
@@ -72,14 +72,14 @@ flowchart LR
 ## Per-File Documentation & Connections
 
 ### Entrypoints
-- **`main.py` (251L)**
-  - *Imports From This Repo:* `config`, `event.{schemas,store}`, `market_data.{asset,calendar,corporate_actions,transformer}/repository`, `market_data/db/pool`, `market_data/provider`, `mission/{builder,manager,store}`, `preset/loader`, `runner`.
+- **`main.py` (360L)**
+  - *Imports From This Repo:* `config`, `event.{schemas,store}`, `market_data.{asset,calendar,corporate_actions,transformer}/repository`, `market_data/db/pool`, `market_data/provider`, `mission/{builder,manager,store}`, `oos/{orchestrator,schemas}`, `preset/loader`, `runner`.
   - *External Libraries:* `argparse`, `datetime`, `pathlib.Path`, `typing.Literal`, `uuid.UUID`.
-  - *Used By (Callers):* `tests/backtesting/test_entry_point_and_runner.py` (line 14).
-- **`runner.py` (400L)**
+  - *Used By (Callers):* `tests/backtesting/{test_entry_point_and_runner,test_oos_selection_and_execution}.py`.
+- **`runner.py` (414L)**
   - *Imports From This Repo:* `actor.{base,registry}`, `strategy.{base,registry}`, `event.{manager,schemas,store}`, `market_data/provider/calendar`, `mission.{manager,schemas}`, `order/order`, `schemas`, `trading_rule/schemas`, `watchlist/interfaces`.
   - *External Libraries:* `nautilus_trader` (`BacktestEngine`, `create_tearsheet`, configs, models), `pydantic`, `pandas`, `loguru`.
-  - *Used By (Callers):* `main.py` (line 135), `tests/backtesting/test_entry_point_and_runner.py` (line 21).
+  - *Used By (Callers):* `main.py`, `tests/backtesting/test_entry_point_and_runner.py`.
 - **`startup.py` (6L)** → delegates to `market_data.startup.main`.
 - **`audit_data.py` (6L)** → delegates to `market_data.data.auditor.main`.
 - **`transform_data.py` (6L)** → delegates to `market_data.transformer.runner.main`.

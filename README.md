@@ -43,9 +43,11 @@ python transform_data.py --symbols AAPL MSFT --force            # explicit symbo
 # 8. Launch NiceGUI + Plotly Candle & Volume Viewer (+ /events run review dashboard)
 python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080
 
-# 9. Run backtesting missions via the refactored CLI (Postgres + Nautilus catalog)
-python main.py --preset consolidation_and_breakout_v1 --start-date 2024-01-02 --symbol-size 3 --rounds 5
-python main.py --symbols AAPL MSFT --strict-coverage --full-run
+# 9. Run backtesting missions via the refactored CLI (IS + automatic post-IS OOS selection)
+python main.py --preset docs/examples/consolidation_and_breakout_example.toml --start-date 2024-01-02 --symbol-size 3 --rounds 5
+python main.py --symbols AAPL MSFT --strict-coverage --full-run --embargo-days 2
+python main.py --preset consolidation_and_breakout_v1 --new-run --skip-oos
+python main.py --preset consolidation_and_breakout_v1 --run-id <RUN_ID> --oos-only --oos-selector plateau_risk --oos-top-k 2
 ```
 
 ## Candle & Volume Viewer + `/events` Dashboard (NiceGUI + Plotly)
@@ -80,7 +82,7 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 ### Backtesting Engine & Orchestration
 | Document | Contents |
 |---|---|
-| [docs/backtesting_entrypoint.md](docs/backtesting_entrypoint.md) | `main.py` CLI, `preset/`, `mission/`, `runner.py`, and Postgres run/mission lifecycle |
+| [docs/backtesting_entrypoint.md](docs/backtesting_entrypoint.md) | `main.py` CLI, `preset/`, `mission/`, `oos/`, `runner.py`, and Postgres IS → OOS run/mission lifecycle |
 | [docs/trading_engine_runtime.md](docs/trading_engine_runtime.md) | Per-bar runtime sequence and registry wiring for `actor/`, `strategy/`, `indicator/`, and `watchlist/` |
 | [docs/signals_candidates_rules.md](docs/signals_candidates_rules.md) | `trading_signal/`, `candidate/`, `trading_rule/`, and `fee/fee.py` |
 | [docs/order_position_lifecycle.md](docs/order_position_lifecycle.md) | `order/` & `position/` state transitions, composition, validation, and forced close |
@@ -96,7 +98,7 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 | Area | Modules |
 |---|---|
 | **Trading Engine** | [actor](docs/modules/actor.md), [strategy](docs/modules/strategy.md), [indicator](docs/modules/indicator.md), [watchlist](docs/modules/watchlist.md), [trading_signal](docs/modules/trading_signal.md), [candidate](docs/modules/candidate.md), [trading_rule](docs/modules/trading_rule.md), [order](docs/modules/order.md), [position](docs/modules/position.md), [fee](docs/modules/fee.md) |
-| **Orchestration & Events** | [preset](docs/modules/preset.md), [mission](docs/modules/mission.md), [event](docs/modules/event.md) |
+| **Orchestration & Events** | [preset](docs/modules/preset.md), [mission](docs/modules/mission.md), [oos](docs/modules/oos.md), [event](docs/modules/event.md) |
 | **Foundation & Root** | [protocols](docs/modules/protocols.md), [mixin](docs/modules/mixin.md), [root_entrypoints](docs/modules/root_entrypoints.md) |
 | **Market Data (`market_data/`)** | [core](docs/modules/market_data/core.md), [db](docs/modules/market_data/db.md), [asset](docs/modules/market_data/asset.md), [calendar](docs/modules/market_data/calendar.md), [corporate_actions](docs/modules/market_data/corporate_actions.md), [data](docs/modules/market_data/data.md), [transformer](docs/modules/market_data/transformer.md), [provider](docs/modules/market_data/provider.md) |
 | **GUI & Analysis** | [gui](docs/modules/gui.md), [analysis](docs/modules/analysis.md) |
@@ -113,5 +115,5 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 
 ```bash
 source .venv/bin/activate
-python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/backtesting/test_entry_point_and_runner.py tests/backtesting/test_preset_loader_and_expander.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/gui/test_gui_core.py tests/gui/test_events_gui.py -v
+python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/backtesting/test_entry_point_and_runner.py tests/backtesting/test_preset_loader_and_expander.py tests/backtesting/test_oos_selection_and_execution.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/gui/test_gui_core.py tests/gui/test_events_gui.py -v
 ```

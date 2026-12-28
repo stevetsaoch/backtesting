@@ -9,9 +9,9 @@ The `mission/` module manages the lifecycle of backtesting runs and walk-forward
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
 | `mission/builder.py` | 441 | Stateless converter turning `MissionInbound` into runnable `MissionOutbound` with bars, venue, fee model, and rules | `MissionConfigBuilder` |
-| `mission/manager.py` | 349 | Run preparation/resume, preset expansion, walk-forward IS/OOS window generation, pending mission iteration | `_local_now_naive()`, `MissionManager` |
-| `mission/schemas.py` | 166 | Run/mission record models and inbound/outbound mission config DTOs | `RunParams`, `RunRecord`, `MissionInbound`, `MissionRecord`, `MissionOutbound` |
-| `mission/store.py` | 686 | `MissionStore` protocol + `PostgresMissionStore` (uses `mission/sql/init.sql`) + `InMemoryMissionStore` | `INIT_SQL_PATH`, `_local_now_naive()`, `_mission_sort_key()`, `MissionStore`, `PostgresMissionStore`, `InMemoryMissionStore` |
+| `mission/manager.py` | 570 | Run preparation/resume, preset expansion, walk-forward IS/OOS window generation (with optional `embargo_days`), Top-K OOS mission materialization, pending IS/OOS iteration | `_local_now_naive()`, `MissionManager` |
+| `mission/schemas.py` | 169 | Run/mission record models (`RunParams.embargo_days`, `RunRecord.oos_status`) and inbound/outbound mission config DTOs | `RunParams`, `RunRecord`, `MissionInbound`, `MissionRecord`, `MissionOutbound` |
+| `mission/store.py` | 948 | `MissionStore` protocol + `PostgresMissionStore` (uses `mission/sql/init.sql`) + `InMemoryMissionStore`, including `preset_evaluations` and `oos_selections` CRUD | `INIT_SQL_PATH`, `_local_now_naive()`, `_mission_sort_key()`, `MissionStore`, `PostgresMissionStore`, `InMemoryMissionStore` |
 
 ---
 
@@ -87,23 +87,23 @@ flowchart LR
 - **External Libraries:** `datetime`, `decimal.Decimal`, `nautilus_trader.backtest.models.{FillModel, LatencyModel}`, `nautilus_trader.model.{BarType, Currency, InstrumentId, Money, Venue}`, `nautilus_trader.model.enums.{AccountType, OmsType}`.
 - **Used By (Callers):** `main.py` (line 131), `mission/manager.py` (line 15), `tests/backtesting/{test_entry_point_and_runner,test_mission_refactor}.py`.
 
-### 2. `mission/manager.py` (349 lines)
-**Purpose:** `MissionManager` handles `prepare_run()` (explicit `run_id`, resume latest active run, or create new UUID run), calls `expand_preset()`, generates walk-forward IS/OOS windows, persists via `MissionStore`, yields pending IS configs, and marks runs `completed`/`failed`. Uses naive local timestamps via `_local_now_naive()`.
-- **Imports From This Repo:** `preset.{expander,schemas}`, `mission.{builder,schemas,store}`, `market_data.provider.{calendar,universe}`, `{candidate,indicator,trading_rule,trading_signal}.schemas`, `schemas`.
-- **External Libraries:** `datetime`, `collections.abc.Iterator`, `decimal.Decimal`, `typing.Literal`, `uuid`, `loguru.logger`.
-- **Used By (Callers):** `main.py` (line 132), `runner.py` (line 34), `tests/backtesting/{test_entry_point_and_runner,test_mission_refactor}.py`.
+### 2. `mission/manager.py` (570 lines)
+**Purpose:** `MissionManager` handles `prepare_run()` (explicit `run_id`, resume latest active run, or create new UUID run; supports `allow_completed=True` for `--oos-only`), calls `expand_preset()`, generates walk-forward IS/OOS windows (shifting OOS start by `embargo_days` trading days when configured), materializes Top-K OOS missions via `materialize_oos_missions()`, yields pending IS or materialized OOS configs, and coordinates `finalize_run_if_done()` across IS and OOS.
+- **Imports From This Repo:** `preset.{expander,schemas}`, `mission.{builder,schemas,store}`, `oos.schemas.{OOSCycleReport, OOSStatus, PresetEvaluation}`, `market_data.provider.{calendar,universe}`.
+- **External Libraries:** `datetime`, `collections.abc.{Callable, Iterator}`, `decimal.Decimal`, `typing.Literal`, `uuid`, `loguru.logger`.
+- **Used By (Callers):** `main.py`, `runner.py`, `oos/orchestrator.py`, `tests/backtesting/{test_entry_point_and_runner,test_mission_refactor,test_oos_selection_and_execution}.py`.
 
-### 3. `mission/schemas.py` (166 lines)
-**Purpose:** Defines Postgres record DTOs (`RunParams`, `RunRecord`, `MissionRecord`) and runtime config boundaries (`MissionInbound`, `MissionOutbound`).
-- **Imports From This Repo:** `preset.schemas`, `{candidate,indicator,trading_rule,trading_signal}.schemas`, `schemas`.
+### 3. `mission/schemas.py` (169 lines)
+**Purpose:** Defines Postgres record DTOs (`RunParams` with `embargo_days`, `RunRecord` with `oos_status`, `MissionRecord`) and runtime config boundaries (`MissionInbound`, `MissionOutbound`).
+- **Imports From This Repo:** `oos.schemas.OOSStatus`, `preset.schemas`, `{candidate,indicator,trading_rule,trading_signal}.schemas`, `schemas`.
 - **External Libraries:** `datetime`, `decimal.Decimal`, `typing.Literal`, `uuid.UUID`, `pydantic`.
-- **Used By (Callers):** `mission/{builder,manager,store}.py`, `runner.py` (line 35).
+- **Used By (Callers):** `mission/{builder,manager,store}.py`, `oos/{metrics,orchestrator}.py`, `runner.py`.
 
-### 4. `mission/store.py` (686 lines)
-**Purpose:** Defines `MissionStore` protocol, `PostgresMissionStore` (parameterized CRUD over `backtesting.runs`, `backtesting.presets`, `backtesting.missions` created by `mission/sql/init.sql`), and `InMemoryMissionStore` test double.
-- **Imports From This Repo:** `market_data.db.pool.DatabasePool`, `mission.schemas`, `preset.schemas`.
+### 4. `mission/store.py` (948 lines)
+**Purpose:** Defines `MissionStore` protocol, `PostgresMissionStore` (parameterized CRUD over `backtesting.runs`, `backtesting.presets`, `backtesting.missions`, `backtesting.preset_evaluations`, and `backtesting.oos_selections` created by `mission/sql/init.sql`), and `InMemoryMissionStore` test double. Filters `list_pending_missions()` to rows with `config_json IS NOT NULL`.
+- **Imports From This Repo:** `market_data.db.pool.DatabasePool`, `mission.schemas`, `oos.schemas`, `preset.schemas`.
 - **External Libraries:** `datetime`, `decimal.Decimal`, `pathlib.Path`, `typing.{Any, Protocol}`, `uuid.UUID`, `psycopg.types.json.Jsonb`.
-- **Used By (Callers):** `main.py` (line 133), `mission/manager.py` (line 22), `tests/backtesting/{test_entry_point_and_runner,test_mission_refactor}.py`.
+- **Used By (Callers):** `main.py`, `mission/manager.py`, `tests/backtesting/{test_entry_point_and_runner,test_mission_refactor,test_oos_selection_and_execution}.py`.
 
 ---
 

@@ -53,7 +53,7 @@ flowchart LR
 ```mermaid
 flowchart TD
     ENT["CLI Entrypoints\nstartup.py | audit_data.py | transform_data.py | main.py | launch_gui.py"]
-    ORCH["Orchestration\npreset/ | mission/ | runner.py"]
+    ORCH["Orchestration\npreset/ | mission/ | oos/ | runner.py"]
     ENG["Trading Engine\nactor/ | strategy/ | indicator/ | watchlist/\ntrading_signal/ | candidate/ | trading_rule/\norder/ | position/ | fee/"]
     OBS["Observability & Analysis\nevent/ | gui/ | analysis/"]
     DATA["Data Platform\nmarket_data/\n(db, asset, calendar, corporate_actions, data, transformer, provider, catalog_codec)"]
@@ -195,6 +195,7 @@ erDiagram
         text preset_name
         jsonb params_json
         text status "active | completed | failed"
+        text oos_status "pending | running | completed | skipped | failed"
         timestamp created_at
         timestamp updated_at
     }
@@ -222,8 +223,43 @@ erDiagram
         timestamp finished_at
     }
 
+    PRESET_EVALUATIONS {
+        uuid run_id PK, FK
+        text cycle PK
+        text kind PK
+        integer preset_index PK
+        jsonb metrics_json
+        boolean passed_gates
+        jsonb failed_gate_reasons
+        double base_score
+        double neighbor_score
+        integer neighbor_count
+        double final_score
+        integer rank
+        boolean selected
+        boolean is_fallback
+        jsonb sweep_coords_json
+        timestamp created_at
+    }
+
+    OOS_SELECTIONS {
+        uuid run_id PK, FK
+        text cycle PK
+        text selector
+        jsonb config_json
+        text status "pending_oos | completed | no_qualifying_preset | failed"
+        integer trials_count
+        jsonb selected_preset_indices
+        jsonb wfe_return_json
+        jsonb wfe_sharpe_json
+        timestamp created_at
+        timestamp updated_at
+    }
+
     RUNS ||--o{ PRESETS : "run_id (ON DELETE CASCADE)"
     RUNS ||--o{ MISSIONS : "run_id (ON DELETE CASCADE)"
+    RUNS ||--o{ PRESET_EVALUATIONS : "run_id (ON DELETE CASCADE)"
+    RUNS ||--o{ OOS_SELECTIONS : "run_id (ON DELETE CASCADE)"
 ```
 
 #### `backtesting` Indexes
