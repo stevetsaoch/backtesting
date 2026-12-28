@@ -31,21 +31,12 @@ class ZScoreRankingConfig:
     ascending: bool
 
 
-class PercentileRankingPresetInbound(BaseModel):
+class PercentileRankingPreset(BaseModel):
     tie_breaking_method: TieBreakingMethod
     ascending: bool
 
 
-class PercentileRankingPresetOutbound(BaseModel):
-    tie_breaking_method: TieBreakingMethod
-    ascending: bool
-
-
-class ZScoreRankingPresetInbound(BaseModel):
-    ascending: bool
-
-
-class ZScoreRankingPresetOutbound(BaseModel):
+class ZScoreRankingPreset(BaseModel):
     ascending: bool
 
 
@@ -58,14 +49,9 @@ class FactorRankingConfigs:
         return asdict(self, dict_factory=enum_value_factory)
 
 
-class FactorRankingPresetInbound(BaseModel):
-    percentile: PercentileRankingPresetInbound
-    zscore: ZScoreRankingPresetInbound
-
-
-class FactorRankingPresetOutbound(BaseModel):
-    percentile: PercentileRankingPresetOutbound
-    zscore: ZScoreRankingPresetOutbound
+class FactorRankingPreset(BaseModel):
+    percentile: PercentileRankingPreset
+    zscore: ZScoreRankingPreset
 
 
 @dataclass(frozen=True)
@@ -74,11 +60,6 @@ class RankingConfig:
     signal_aggregation_method: AggregationMethod
 
 
-class RankingPresetInbound(BaseModel):
-    ranking_method: str
-    signal_aggregation_method: str
-
-
-class RankingPresetOutbound(BaseModel):
+class RankingPreset(BaseModel):
     ranking_method: str
     signal_aggregation_method: str

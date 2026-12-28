@@ -1,37 +1,51 @@
 from __future__ import annotations
 
 from itertools import product
-from pathlib import Path
 from typing import Any
 
-import pandas as pd
 from pydantic import BaseModel
 
-from mixin.mixin import FileNameMixin
-from preset.schemas import PresetOutbound
+from preset.schemas import Preset
 from schemas import SweepConfig
 
 type FieldPath = tuple[str | int, ...]
+type SweepEntry = tuple[FieldPath, str | int, SweepConfig]
 
 
-def _find_sweeps(
-    obj: object, path: FieldPath = ()
-) -> list[tuple[FieldPath, SweepConfig]]:
-    found: list[tuple[FieldPath, SweepConfig]] = []
+def _find_sweeps(obj: object, path: FieldPath = ()) -> list[SweepEntry]:
+    """Recursively collect ``(parent_path, sweep_field, sweep_config)`` entries.
 
-    if isinstance(obj, SweepConfig):
-        found.append((path, obj))
-        return found
+    Supports both a single ``SweepConfig`` and a ``list[SweepConfig]`` attached
+    to a field on a Pydantic model or dict.
+    """
+    found: list[SweepEntry] = []
 
     if isinstance(obj, BaseModel):
         for name, value in obj:
-            found.extend(_find_sweeps(value, path + (name,)))
+            if isinstance(value, SweepConfig):
+                found.append((path, name, value))
+            elif isinstance(value, list) and value and all(
+                isinstance(item, SweepConfig) for item in value
+            ):
+                for item in value:
+                    found.append((path, name, item))
+            else:
+                found.extend(_find_sweeps(value, path + (name,)))
     elif isinstance(obj, list):
         for i, item in enumerate(obj):
             found.extend(_find_sweeps(item, path + (i,)))
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            if isinstance(k, (str, int)):
+            if not isinstance(k, (str, int)):
+                continue
+            if isinstance(v, SweepConfig):
+                found.append((path, k, v))
+            elif isinstance(v, list) and v and all(
+                isinstance(item, SweepConfig) for item in v
+            ):
+                for item in v:
+                    found.append((path, k, item))
+            else:
                 found.extend(_find_sweeps(v, path + (k,)))
 
     return found
@@ -47,18 +61,14 @@ def _get_at(root: object, path: FieldPath) -> Any:
     return obj
 
 
-def expand_preset(preset: PresetOutbound) -> list[PresetOutbound]:
+def expand_preset(preset: Preset) -> list[Preset]:
     """Expand all ``SweepConfig`` axes on ``preset`` into concrete preset copies."""
     sweeps = _find_sweeps(preset)
     if not sweeps:
         return [preset.model_copy(deep=True)]
 
     axes: list[list[tuple[FieldPath, str | int, str, Any]]] = []
-    for sweep_path, sweep in sweeps:
-        if not sweep_path:
-            raise ValueError("SweepConfig cannot be the root object.")
-        parent_path = sweep_path[:-1]
-        sweep_field = sweep_path[-1]
+    for parent_path, sweep_field, sweep in sweeps:
         parent_sample = _get_at(preset, parent_path)
         if not sweep.values:
             raise ValueError(
@@ -78,7 +88,7 @@ def expand_preset(preset: PresetOutbound) -> list[PresetOutbound]:
             [(parent_path, sweep_field, sweep.field_name, v) for v in sweep.values]
         )
 
-    results: list[PresetOutbound] = []
+    results: list[Preset] = []
     for combo in product(*axes):
         new_root = preset.model_copy(deep=True)
         for parent_path, sweep_field, target_field, value in combo:
@@ -90,33 +100,6 @@ def expand_preset(preset: PresetOutbound) -> list[PresetOutbound]:
                 setattr(parent, target_field, value)
                 if isinstance(sweep_field, str):
                     setattr(parent, sweep_field, None)
-        results.append(PresetOutbound.model_validate(new_root.model_dump()))
+        results.append(Preset.model_validate(new_root.model_dump()))
 
     return results
-
-
-class PresetRepository(FileNameMixin):
-    """Legacy/utility Parquet exporter for expanded presets."""
-
-    def __init__(
-        self, root_dir: Path, preset_pairs: dict[str, PresetOutbound]
-    ) -> None:
-        self._preset_pairs: dict[str, PresetOutbound] = preset_pairs
-        self._root_dir: Path = root_dir
-        self._file_name: str = self.PRESETS_PARQUET
-
-    def save_presets(self) -> None:
-        """Save expanded presets to ``root_dir / <name> / presets.parquet``."""
-        self._root_dir.mkdir(parents=True, exist_ok=True)
-
-        for name, preset in self._preset_pairs.items():
-            file_dir = self._root_dir / name
-            file_dir.mkdir(parents=True, exist_ok=True)
-            flat_preset = expand_preset(preset)
-            data = pd.DataFrame([p.model_dump() for p in flat_preset])
-            data.to_parquet(
-                path=file_dir / self._file_name,
-                engine="pyarrow",
-                compression="snappy",
-                index=False,
-            )

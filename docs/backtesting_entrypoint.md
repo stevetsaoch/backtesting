@@ -9,7 +9,7 @@ This document describes how `main.py` loads a preset, initializes or resumes a r
 ```mermaid
 flowchart TD
     CLI["python main.py [flags]\n(build_parser -> run_backtest)"] --> CFG["config.py\n(env/config.toml resolved via __file__)"]
-    CFG --> PR["PresetRegistry(DEFAULT_PRESETS_DIR)\n.load_all() -> .get(args.preset)"]
+    CFG --> PR["preset/loader.py (lazy)\nload_preset(args.preset)\n(only invoked on new run;\nskipped on resume)"]
     CFG --> POOL["DatabasePool(POSTGRES_CONFIG).open()"]
 
     POOL --> STORE["PostgresMissionStore(pool)\n.init_schema() (mission/sql/init.sql)"]
@@ -111,7 +111,7 @@ LIMIT 1
 | Table | Primary Key | Purpose |
 |---|---|---|
 | `backtesting.runs` | `run_id` | One row per walk-forward run (`preset_name`, `params_json`, `status`, timestamps). |
-| `backtesting.presets` | `(run_id, preset_index)` | Expanded `PresetOutbound` grid-search configs stored as `JSONB`. |
+| `backtesting.presets` | `(run_id, preset_index)` | Expanded `Preset` grid-search configs stored as `JSONB`. |
 | `backtesting.missions` | `(run_id, mission_id)` | Individual `is` / `oos` missions with window timestamps, `config_json` (`NULL` for `oos`), `status`, `error_message`, `started_at`, `finished_at`. |
 
 ### Disk Output (`record_dir/<preset>/<run_id>/`)

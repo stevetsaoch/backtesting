@@ -77,43 +77,7 @@ class TradingRule(BaseModel):
     session_rule: SessionRule
 
 
-class TradingRulePresetInbound(BaseModel):
-    # portfolio
-    venue: str
-    currency: str
-    balance: str
-
-    # fee model info
-    fee_per_share: str
-    minimum_fee_per_order: str
-    maximum_fee_ratio_per_order: str
-
-    # position
-    open_position_maximum: str
-
-    # order
-    trading_bar_type: str
-    stop_price_buffer: str
-    order_size_multiplier_ratio: str
-    order_size_multiplier_trigger_loss_ratio: str
-
-    # risk
-    tradable_balance_ratio: str
-    remaining_trade: str
-    intraday_risk_ratio: str
-    target_profit_minimum: str
-    cost_ratio_maximum: str
-    risk_value_ratio_minimum: str
-
-    # session
-    market_open_at: datetime.time
-    market_close_at: datetime.time
-    trading_start_at: datetime.time
-    forced_close_at: datetime.time
-    daily_reset_at: datetime.time = datetime.time(23, 59, 59)
-
-
-class TradingRulePresetOutbound(BaseModel):
+class TradingRulePreset(BaseModel):
     # portfolio
     venue: str
     currency: str
@@ -149,4 +113,4 @@ class TradingRulePresetOutbound(BaseModel):
     daily_reset_at: datetime.time = datetime.time(23, 59, 59)
 
     # grid
-    sweep: SweepConfig | None
+    sweep: SweepConfig | list[SweepConfig] | None = None

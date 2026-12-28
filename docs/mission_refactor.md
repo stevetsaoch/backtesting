@@ -6,7 +6,7 @@ Phase 2 integrates `MissionManager` and `MissionConfigBuilder` with the `market_
 
 ```mermaid
 flowchart TD
-    PR["PresetRegistry & PresetRepository\n(presets.parquet; catalog_path from NAUTILUS_CONFIG)"] --> MM["MissionManager\n(mission/manager.py)"]
+    PR["preset/loader.py & preset/expander.py\n(TOML presets + env/config.toml defaults)"] --> MM["MissionManager\n(mission/manager.py)"]
     UNI["UniverseProvider\n(PostgresUniverseProvider / StaticUniverseProvider)"] --> MM
     CAL["TradingCalendarService\n(market_data/provider/calendar.py)"] --> MM
 
@@ -34,7 +34,7 @@ flowchart TD
 |---|---|
 | `mission/manager.py` | Accepts `universe_provider` & `calendar_service`; `_to_datetime_range()` resolves UTC trading windows; `_get_symbols(start, end)` delegates to `UniverseProvider`; `update_mission_status()` escapes quotes in file paths and closes DuckDB connection. |
 | `mission/builder.py` | Accepts `catalog_loader` & `calendar_service`; merges `_build_catalog_config()` & `_debug_build_catalog_config()`; resolves day-based warmup deltas via `shift_trading_days()`; fixes `FillModel(prob_slippage=preset.prob_slippage)`. |
-| `preset/presets/consolidation_and_breakout_example.py` | Replaces hardcoded `/Volumes/backtesting_main/catalog` with `NAUTILUS_CONFIG.catalog_path`. |
+| `docs/examples/consolidation_and_breakout_example.toml` | Declarative TOML example preset inheriting defaults from `env/config.toml`. |
 | `tests/backtesting/test_mission_refactor.py` | End-to-end unit test using `StaticUniverseProvider`, `TradingCalendarService`, and `CatalogBarLoader` against a temporary Nautilus catalog. |
 
 ## Verification

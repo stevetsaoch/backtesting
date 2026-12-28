@@ -1,47 +1,27 @@
-from pydantic import BaseModel
-from indicator.schemas import (
-    IndicatorFieldPresetInbound,
-    IndicatorFieldPresetOutbound,
-    IndicatorMetaPresetInbound,
-    IndicatorMetaPresetOutbound,
-)
-from trading_signal.schemas import FactorPresetInbound, FactorPresetOutbound
-from trading_signal.schemas import SignalMetaPresetInbound, SignalMetaPresetOutbound
-from candidate.schemas import RankingPresetInbound, RankingPresetOutbound
-from trading_rule.schemas import TradingRulePresetInbound, TradingRulePresetOutbound
+from pydantic import BaseModel, Field
+
+from candidate.schemas import RankingPreset
+from indicator.schemas import IndicatorFieldPreset, IndicatorMetaPreset
 from schemas import (
-    ManagerPresetInbound,
-    VenuePresetInbound,
-    CatalogPresetInbound,
-    ManagerPresetOutbound,
-    VenuePresetOutbound,
-    CatalogPresetOutbound,
-    BacktestingPresetOutbound,
-    BacktestingPresetInbound,
+    BacktestingPreset,
+    CatalogPreset,
+    ManagerPreset,
+    VenuePreset,
 )
+from trading_rule.schemas import TradingRulePreset
+from trading_signal.schemas import FactorPreset, SignalMetaPreset
 
 
-class PresetInbound(BaseModel):
-    indicator_field_presets: list[IndicatorFieldPresetInbound]
-    indicator_meta_presets: list[IndicatorMetaPresetInbound]
-    trading_signal_factor_presets: list[FactorPresetInbound]
-    trading_signal_meta_presets: list[SignalMetaPresetInbound]
-    candidate_ranking_preset: RankingPresetInbound
-    trading_rule_preset: TradingRulePresetInbound
-    manager_preset: ManagerPresetInbound
-    venue_preset: VenuePresetInbound
-    catalog_preset: CatalogPresetInbound
-    backtesting_preset: BacktestingPresetInbound
-
-
-class PresetOutbound(BaseModel):
-    indicator_field_presets: list[IndicatorFieldPresetOutbound]
-    indicator_meta_presets: list[IndicatorMetaPresetOutbound]
-    trading_signal_factor_presets: list[FactorPresetOutbound]
-    trading_signal_meta_presets: list[SignalMetaPresetOutbound]
-    candidate_ranking_preset: RankingPresetOutbound
-    venue_preset: VenuePresetOutbound
-    trading_rule_preset: TradingRulePresetOutbound
-    catalog_preset: CatalogPresetOutbound
-    manager_preset: ManagerPresetOutbound
-    backtesting_preset: BacktestingPresetOutbound
+class Preset(BaseModel):
+    actor_name: str = "consolidation_and_breakout"
+    strategy_name: str = "consolidation_and_breakout"
+    indicator_field_presets: list[IndicatorFieldPreset]
+    indicator_meta_presets: list[IndicatorMetaPreset]
+    trading_signal_factor_presets: list[FactorPreset]
+    trading_signal_meta_presets: list[SignalMetaPreset]
+    candidate_ranking_preset: RankingPreset
+    venue_preset: VenuePreset
+    trading_rule_preset: TradingRulePreset
+    catalog_preset: CatalogPreset
+    manager_preset: ManagerPreset
+    backtesting_preset: BacktestingPreset = Field(default_factory=BacktestingPreset)

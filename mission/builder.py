@@ -8,32 +8,31 @@ from nautilus_trader.model import BarType, Currency, InstrumentId, Money, Venue
 from nautilus_trader.model.enums import AccountType, OmsType
 
 from candidate.schemas import (
-    FactorRankingPresetInbound,
     PercentileRankingConfig,
     RankingConfig,
-    RankingPresetInbound,
+    RankingPreset,
     ZScoreRankingConfig,
 )
 from indicator.schemas import (
     IndicatorFieldConfig,
-    IndicatorFieldPresetInbound,
+    IndicatorFieldPreset,
     IndicatorMeta,
-    IndicatorMetaPresetInbound,
+    IndicatorMetaPreset,
 )
 from market_data.provider.calendar import TradingCalendarService
 from market_data.provider.catalog_loader import CatalogBarLoader
 from mission.schemas import MissionInbound, MissionOutbound
 from schemas import (
     BacktestingConfig,
-    BacktestingPresetInbound,
-    BarPresetInbound,
+    BacktestingPreset,
+    BarPreset,
     CatalogConfig,
-    CatalogPresetInbound,
+    CatalogPreset,
     ManagerConfig,
-    ManagerPresetInbound,
+    ManagerPreset,
     Operator,
     VenueConfig,
-    VenuePresetInbound,
+    VenuePreset,
     build_bar_type_str,
 )
 from trading_rule.schemas import (
@@ -44,15 +43,15 @@ from trading_rule.schemas import (
     RiskRule,
     SessionRule,
     TradingRule,
-    TradingRulePresetInbound,
+    TradingRulePreset,
 )
 from trading_signal.schemas import (
     AggregationMethod,
     FactorConfig,
-    FactorPresetInbound,
+    FactorPreset,
     FactorRankingConfigs,
     SignalMeta,
-    SignalMetaPresetInbound,
+    SignalMetaPreset,
 )
 from fee.fee import IbkrTieredFeeConfig, IbkrTieredFeeModel
 
@@ -124,6 +123,8 @@ class MissionConfigBuilder:
             oos=mission_inbound.oos,
             cycle=mission_inbound.cycle,
             is_finished=mission_inbound.is_finished,
+            actor_name=mission_inbound.actor_name,
+            strategy_name=mission_inbound.strategy_name,
             indicator_fields=indicator_fields,
             indicator_metas=indicator_metas,
             trading_signal_factors=trading_signal_factors,
@@ -145,7 +146,7 @@ class MissionConfigBuilder:
         return self.build(mission_inbound, symbol_size=symbol_size)
 
     def _build_indicator_fields(
-        self, preset: IndicatorFieldPresetInbound
+        self, preset: IndicatorFieldPreset
     ) -> IndicatorFieldConfig:
         return IndicatorFieldConfig(
             name=preset.name,
@@ -165,7 +166,7 @@ class MissionConfigBuilder:
 
     def _build_indicator_meta(
         self,
-        preset: IndicatorMetaPresetInbound,
+        preset: IndicatorMetaPreset,
         indicator_fields: list[IndicatorFieldConfig],
     ) -> IndicatorMeta:
         return IndicatorMeta(
@@ -176,10 +177,8 @@ class MissionConfigBuilder:
             ],
         )
 
-    def _build_trading_signal_factor(self, preset: FactorPresetInbound) -> FactorConfig:
-        ranking_preset = FactorRankingPresetInbound.model_validate(
-            preset.ranking_config
-        )
+    def _build_trading_signal_factor(self, preset: FactorPreset) -> FactorConfig:
+        ranking_preset = preset.ranking_config
         ranking_config = FactorRankingConfigs(
             percentile=PercentileRankingConfig(
                 **ranking_preset.percentile.model_dump()
@@ -198,7 +197,7 @@ class MissionConfigBuilder:
 
     def _build_trading_signal_meta(
         self,
-        preset: SignalMetaPresetInbound,
+        preset: SignalMetaPreset,
         trading_signal_factors: list[FactorConfig],
     ) -> SignalMeta:
         return SignalMeta(
@@ -214,7 +213,7 @@ class MissionConfigBuilder:
         )
 
     def _build_candidate_ranking_config(
-        self, preset: RankingPresetInbound
+        self, preset: RankingPreset
     ) -> RankingConfig:
         return RankingConfig(
             ranking_method=preset.ranking_method,
@@ -223,7 +222,7 @@ class MissionConfigBuilder:
             ),
         )
 
-    def _build_trading_rule(self, preset: TradingRulePresetInbound) -> TradingRule:
+    def _build_trading_rule(self, preset: TradingRulePreset) -> TradingRule:
         sei = SessionRule(
             market_open_at=preset.market_open_at,
             market_close_at=preset.market_close_at,
@@ -309,10 +308,10 @@ class MissionConfigBuilder:
             session_rule=sei,
         )
 
-    def _build_manager_config(self, preset: ManagerPresetInbound) -> ManagerConfig:
+    def _build_manager_config(self, preset: ManagerPreset) -> ManagerConfig:
         return ManagerConfig.model_validate(preset.model_dump())
 
-    def _build_venue_config(self, preset: VenuePresetInbound) -> VenueConfig:
+    def _build_venue_config(self, preset: VenuePreset) -> VenueConfig:
         fee_model_cls = FEE_MODEL_REGISTRY.get(preset.fee_model_path)
         if fee_model_cls is None:
             raise ValueError(
@@ -354,7 +353,7 @@ class MissionConfigBuilder:
     def _resolve_warmup_start_datetime(
         self,
         data_start_datetime: datetime.datetime,
-        preset: CatalogPresetInbound,
+        preset: CatalogPreset,
     ) -> datetime.datetime:
         delta_preset = preset.warmup_data_delta_preset
         if delta_preset.unit == "day":
@@ -374,7 +373,7 @@ class MissionConfigBuilder:
 
     def _build_catalog_config(
         self,
-        preset: CatalogPresetInbound,
+        preset: CatalogPreset,
         *,
         venue_str: str,
         data_start_datetime: datetime.datetime,
@@ -422,13 +421,13 @@ class MissionConfigBuilder:
         )
 
     def _build_backtesting_config(
-        self, preset: BacktestingPresetInbound
+        self, preset: BacktestingPreset
     ) -> BacktestingConfig:
         return BacktestingConfig.model_validate(preset.model_dump())
 
     @staticmethod
     def _to_bar_type_string(
-        bar_preset: BarPresetInbound, symbol: str, venue: str
+        bar_preset: BarPreset, symbol: str, venue: str
     ) -> str:
         return build_bar_type_str(
             symbol=symbol,

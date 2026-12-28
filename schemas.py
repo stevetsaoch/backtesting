@@ -15,7 +15,7 @@ from nautilus_trader.persistence.catalog import ParquetDataCatalog
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.model import Venue, Currency, Money, BarType, Bar
 from nautilus_trader.backtest.models import FillModel, LatencyModel, FeeModel
-from nautilus_trader.model.enums import OmsType, AccountType
+from nautilus_trader.model.enums import AccountType, BarAggregation, OmsType
 from nautilus_trader.model.currencies import USD
 from nautilus_trader.config import (
     BacktestDataConfig,
@@ -540,7 +540,28 @@ class VenueEnvConfig(BaseModel):
     base_latency_nanos: int
 
 
-class VenuePresetInbound(BaseModel):
+def normalize_bar_spec_requirement(value: str) -> str:
+    """Normalize a bar spec like ``'1-MINUTE'`` or ``'1-12'`` to Nautilus ``'<step>-<agg>'``."""
+    parts = value.strip().split("-", 1)
+    if len(parts) != 2 or not parts[0].isdigit():
+        raise ValueError(
+            f"Invalid bar_spec_requirement {value!r}; expected '<step>-<AGGREGATION>' (e.g. '1-MINUTE')."
+        )
+    step_str, agg_raw = parts
+    if agg_raw.isdigit():
+        agg = BarAggregation(int(agg_raw))
+    else:
+        agg_key = agg_raw.upper()
+        try:
+            agg = BarAggregation[agg_key]
+        except KeyError as exc:
+            raise ValueError(
+                f"Unknown bar aggregation {agg_raw!r} in bar_spec_requirement {value!r}."
+            ) from exc
+    return f"{int(step_str)}-{agg}"
+
+
+class VenuePreset(BaseModel):
     name: str
     oms_type: str
     account_type: str
@@ -554,10 +575,6 @@ class VenuePresetInbound(BaseModel):
     fee_model_path: str
     fee_model_config_path: str
     base_latency_nanos: int
-
-
-class VenuePresetOutbound(VenuePresetInbound):
-    pass
 
 
 class VenueConfig(BaseModel):
@@ -579,7 +596,7 @@ class SessionConfig:
     market_close_at: datetime.time
 
 
-class ManagerPresetInbound(BaseModel):
+class ManagerPreset(BaseModel):
     trading_rule_manager: str
     candidate_manager: str
     order_validator: str
@@ -587,10 +604,6 @@ class ManagerPresetInbound(BaseModel):
     position_evaluator: str
     watchlist_manager: str
     signal_manager: str
-
-
-class ManagerPresetOutbound(ManagerPresetInbound):
-    pass
 
 
 class ManagerConfig(BaseModel):
@@ -603,7 +616,7 @@ class ManagerConfig(BaseModel):
     signal_manager: str
 
 
-class BarPresetInbound(BaseModel):
+class BarPreset(BaseModel):
     external_bar_unit: Literal["year", "month", "day", "minute"]
     external_bar_size: int
     l1_type: Literal["bid", "ask", "trade"]
@@ -611,10 +624,6 @@ class BarPresetInbound(BaseModel):
     internal_bar_size: int | None = None
     internal_bar_unit: Literal["year", "month", "day", "minute"] | None = None
     is_warmup_data: bool
-
-
-class BarPresetOutbound(BarPresetInbound):
-    pass
 
 
 class CatalogConfig(BaseModel):
@@ -629,35 +638,20 @@ class CatalogConfig(BaseModel):
     bars: list[Bar] | None
 
 
-class WarmupDataDatetimeDeltaPresetInbound(BaseModel):
+class WarmupDataDatetimeDeltaPreset(BaseModel):
     unit: Literal["day", "second", "minute"]
     value: int
 
 
-class WarmupDataDatetimeDeltaPresetOutbound(BaseModel):
-    unit: Literal["day", "second", "minute"]
-    value: int
-
-
-class CatalogPresetInbound(BaseModel):
-    warmup_data_delta_preset: WarmupDataDatetimeDeltaPresetInbound
+class CatalogPreset(BaseModel):
+    warmup_data_delta_preset: WarmupDataDatetimeDeltaPreset
     catalog_path: str
-    bar_presets: list[BarPresetInbound]
-    symbols: list[str]
+    bar_presets: list[BarPreset]
+    symbols: list[str] = PydanticField(default_factory=list)
 
 
-class CatalogPresetOutbound(BaseModel):
-    warmup_data_delta_preset: WarmupDataDatetimeDeltaPresetOutbound
-    catalog_path: str
-    bar_presets: list[BarPresetOutbound]
-
-
-class BacktestingPresetInbound(BaseModel):
-    snapshot_time: datetime.time | None
-
-
-class BacktestingPresetOutbound(BaseModel):
-    snapshot_time: datetime.time | None
+class BacktestingPreset(BaseModel):
+    snapshot_time: datetime.time | None = None
 
 
 class BacktestingConfig(BaseModel):

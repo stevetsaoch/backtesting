@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
 from loguru import logger
 
-from candidate.schemas import RankingPresetInbound
-from indicator.schemas import IndicatorFieldPresetInbound, IndicatorMetaPresetInbound
 from market_data.provider.calendar import TradingCalendarService
 from market_data.provider.universe import UniverseProvider
 from mission.builder import MissionConfigBuilder
@@ -20,18 +18,8 @@ from mission.schemas import (
     RunRecord,
 )
 from mission.store import MissionStore
-from preset.repository import expand_preset
-from preset.schemas import PresetInbound, PresetOutbound
-from schemas import (
-    BacktestingPresetInbound,
-    BarPresetInbound,
-    CatalogPresetInbound,
-    ManagerPresetInbound,
-    VenuePresetInbound,
-    WarmupDataDatetimeDeltaPresetInbound,
-)
-from trading_rule.schemas import TradingRulePresetInbound
-from trading_signal.schemas import FactorPresetInbound, SignalMetaPresetInbound
+from preset.expander import expand_preset
+from preset.schemas import Preset
 
 Window = tuple[datetime.datetime, datetime.datetime]
 
@@ -74,12 +62,16 @@ class MissionManager:
 
     def prepare_run(
         self,
-        preset: PresetOutbound,
+        preset: Preset | Callable[[], Preset] | None = None,
         *,
         run_id: UUID | None = None,
         new_run: bool = False,
     ) -> UUID:
-        """Resolve an existing run to resume or create and populate a new run."""
+        """Resolve an existing run to resume or create and populate a new run.
+
+        When resuming an existing run, ``preset`` is not evaluated so callers
+        can pass a lazy loader and skip preset file I/O on resume.
+        """
         if run_id is not None and new_run:
             raise ValueError("Cannot specify both run_id and new_run=True.")
 
@@ -134,9 +126,14 @@ class MissionManager:
                 )
                 return latest.run_id
 
-        return self._create_and_populate_run(preset)
+        if preset is None:
+            raise ValueError(
+                f"No active run found for preset '{self._preset_name}' and no preset was provided to create a new run."
+            )
+        resolved_preset = preset() if callable(preset) else preset
+        return self._create_and_populate_run(resolved_preset)
 
-    def _create_and_populate_run(self, preset: PresetOutbound) -> UUID:
+    def _create_and_populate_run(self, preset: Preset) -> UUID:
         now = _local_now_naive()
         run_id = uuid4()
         run_record = RunRecord(
@@ -175,7 +172,7 @@ class MissionManager:
         for cycle_key, windows_by_kind in walk_forward_windows.items():
             for preset_index, preset_item in indexed_presets:
                 for pair in windows_by_kind["is"]:
-                    inbound = self._outbound_preset_to_inbound_preset(
+                    mission_preset = self._attach_window_symbols(
                         pair, preset_item, symbols=symbols_by_window[pair]
                     )
                     missions.append(
@@ -188,7 +185,7 @@ class MissionManager:
                             preset_index=preset_index,
                             data_start_datetime=pair[0],
                             data_end_datetime=pair[1],
-                            config=inbound,
+                            config=mission_preset,
                             status="pending",
                         )
                     )
@@ -265,68 +262,22 @@ class MissionManager:
             return True
         return False
 
-    def _outbound_preset_to_inbound_preset(
+    def _attach_window_symbols(
         self,
         window_pair: Window,
-        preset: PresetOutbound,
+        preset: Preset,
         *,
         symbols: list[str] | None = None,
-    ) -> PresetInbound:
-        catalog_preset = preset.catalog_preset
-        warmup_data_delta_preset = WarmupDataDatetimeDeltaPresetInbound.model_validate(
-            catalog_preset.warmup_data_delta_preset.model_dump()
-        )
-
+    ) -> Preset:
         start, end = window_pair
         resolved_symbols = (
-            symbols
+            list(symbols)
             if symbols is not None
             else self._universe_provider.get_symbols(start, end)
         )
-        in_catalog_preset = CatalogPresetInbound(
-            warmup_data_delta_preset=warmup_data_delta_preset,
-            symbols=resolved_symbols,
-            catalog_path=catalog_preset.catalog_path,
-            bar_presets=[
-                BarPresetInbound.model_validate(bpo.model_dump())
-                for bpo in catalog_preset.bar_presets
-            ],
-        )
-
-        return PresetInbound(
-            indicator_field_presets=[
-                IndicatorFieldPresetInbound.model_validate(ifpo.model_dump())
-                for ifpo in preset.indicator_field_presets
-            ],
-            indicator_meta_presets=[
-                IndicatorMetaPresetInbound.model_validate(impo.model_dump())
-                for impo in preset.indicator_meta_presets
-            ],
-            trading_signal_factor_presets=[
-                FactorPresetInbound.model_validate(sfpo.model_dump())
-                for sfpo in preset.trading_signal_factor_presets
-            ],
-            trading_signal_meta_presets=[
-                SignalMetaPresetInbound.model_validate(smpo.model_dump())
-                for smpo in preset.trading_signal_meta_presets
-            ],
-            candidate_ranking_preset=RankingPresetInbound.model_validate(
-                preset.candidate_ranking_preset.model_dump()
-            ),
-            trading_rule_preset=TradingRulePresetInbound.model_validate(
-                preset.trading_rule_preset.model_dump()
-            ),
-            manager_preset=ManagerPresetInbound.model_validate(
-                preset.manager_preset.model_dump()
-            ),
-            venue_preset=VenuePresetInbound.model_validate(
-                preset.venue_preset.model_dump()
-            ),
-            catalog_preset=in_catalog_preset,
-            backtesting_preset=BacktestingPresetInbound.model_validate(
-                preset.backtesting_preset.model_dump()
-            ),
-        )
+        mission_preset = preset.model_copy(deep=True)
+        mission_preset.catalog_preset.symbols = resolved_symbols
+        return mission_preset
 
     @staticmethod
     def _add_months(first_of_month: datetime.date, n: int) -> datetime.date:

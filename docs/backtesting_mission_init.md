@@ -1,6 +1,7 @@
-# Backtesting Mission Initialization Flow (Current)
+# Backtesting Mission Initialization Flow (Legacy Reference)
 
-Documents the current end-to-end process for initializing and executing a backtesting mission from `main.py` through `preset/`, `mission/`, and `runner.py`.
+> [!NOTE]
+> This document describes the historical Parquet-based (`presets.parquet` / `missions.parquet` / Python `PresetRegistry`) initialization flow, which has been superseded by declarative TOML presets (`preset/loader.py`, `preset/expander.py`) and PostgreSQL run persistence (`backtesting.*` schema). See [backtesting_entrypoint.md](backtesting_entrypoint.md) for the current architecture.
 
 ## End-to-End Flowchart
 
