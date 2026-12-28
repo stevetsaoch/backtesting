@@ -71,6 +71,7 @@ class BacktestingRunner:
         # events
         event_store: EventStore | None = None,
         event_record_level: EventRecordLevel = EventRecordLevel.STANDARD,
+        require_oos: bool = False,
     ) -> None:
         self._run_id = run_id
         self._output_dir = output_dir
@@ -80,6 +81,7 @@ class BacktestingRunner:
             event_store if event_store is not None else ParquetEventStore(output_dir)
         )
         self._event_record_level: EventRecordLevel = event_record_level
+        self._require_oos = require_oos
 
         # engine
         self._trader_id = trader_id
@@ -114,19 +116,28 @@ class BacktestingRunner:
             max_rounds=rounds,
         )
 
+    def oos_run(self, *, symbol_size: int | None = None) -> None:
+        """Run all pending materialized OOS missions for ``self._run_id``."""
+        self._run_missions(
+            self._mission_manager.iter_pending_oos_mission_configs(
+                self._run_id, symbol_size=symbol_size
+            ),
+            max_rounds=None,
+            finalize_run=False,
+        )
+
     def _run_missions(
         self,
         mission_configs: Iterable[MissionOutbound],
         *,
         max_rounds: int | None,
+        finalize_run: bool = True,
     ) -> None:
         if max_rounds is not None and max_rounds <= 0:
             return
 
         executed_rounds = 0
         for mission_config in mission_configs:
-            if mission_config.oos:
-                continue
 
             existing_info = self._mission_name_shared_info_pair.get(mission_config.name)
             if existing_info is None:
@@ -296,7 +307,10 @@ class BacktestingRunner:
             if max_rounds is not None and executed_rounds >= max_rounds:
                 break
 
-        self._mission_manager.finalize_run_if_done(self._run_id)
+        if finalize_run:
+            self._mission_manager.finalize_run_if_done(
+                self._run_id, require_oos=self._require_oos
+            )
 
     def _build_engine(self) -> BacktestEngine:
         return BacktestEngine(

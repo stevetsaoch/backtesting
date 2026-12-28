@@ -53,6 +53,58 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--oos-window-size", type=int, default=1)
     parser.add_argument("--cycle", type=int, default=2)
     parser.add_argument(
+        "--embargo-days",
+        type=int,
+        default=None,
+        help="Optional trading-day embargo gap between IS end and OOS start (overrides preset [oos_selection].embargo_days).",
+    )
+    oos_mode = parser.add_mutually_exclusive_group()
+    oos_mode.add_argument(
+        "--skip-oos",
+        action="store_true",
+        help="Skip OOS preset selection and execution after IS missions finish.",
+    )
+    oos_mode.add_argument(
+        "--oos-only",
+        action="store_true",
+        help="Run OOS preset selection and execution on an existing completed IS --run-id without re-running IS.",
+    )
+    parser.add_argument(
+        "--oos-selector",
+        choices=("plateau_risk", "composite", "sharpe"),
+        default=None,
+        help="Override OOS preset selector algorithm (default from preset [oos_selection]).",
+    )
+    parser.add_argument(
+        "--oos-top-k",
+        type=int,
+        default=None,
+        help="Override number of top IS presets to advance to OOS per cycle.",
+    )
+    parser.add_argument(
+        "--oos-min-trades",
+        type=int,
+        default=None,
+        help="Override minimum IS closed trade count quality gate.",
+    )
+    parser.add_argument(
+        "--oos-max-drawdown",
+        type=float,
+        default=None,
+        help="Override maximum IS fractional drawdown quality gate (e.g. 0.25 for 25%%).",
+    )
+    parser.add_argument(
+        "--oos-plateau-weight",
+        type=float,
+        default=None,
+        help="Override plateau neighbor score weight in [0, 1] for plateau_risk selector.",
+    )
+    parser.add_argument(
+        "--allow-fallback",
+        action="store_true",
+        help="Promote highest-scoring IS preset even if no preset passes all quality gates.",
+    )
+    parser.add_argument(
         "--symbols",
         nargs="+",
         help="Optional explicit symbol list (uses StaticUniverseProvider instead of Postgres).",
@@ -139,8 +191,13 @@ def run_backtest(args: argparse.Namespace) -> None:
     from mission.builder import MissionConfigBuilder
     from mission.manager import MissionManager
     from mission.store import PostgresMissionStore
+    from oos.orchestrator import OOSOrchestrator
+    from oos.schemas import OOSSelectionConfig
     from preset.loader import load_preset
     from runner import BacktestingRunner
+
+    if args.oos_only and not args.run_id:
+        raise ValueError("--oos-only requires --run-id <UUID>.")
 
     record_dir = Path(args.record_dir or NAUTILUS_CONFIG.record_path)
     catalog_path = Path(args.catalog_path or NAUTILUS_CONFIG.catalog_path)
@@ -204,18 +261,25 @@ def run_backtest(args: argparse.Namespace) -> None:
             start_date=start_date,
             universe_provider=universe_provider,
             calendar_service=calendar_service,
+            embargo_days=args.embargo_days if args.embargo_days is not None else 0,
         )
         run_id = mission_manager.prepare_run(
-            lambda: load_preset(
-                args.preset,
-                presets_dir=DEFAULT_PRESETS_DIR,
-                venue_defaults=VENUE_ENV_CONFIG,
-                nautilus_defaults=NAUTILUS_CONFIG,
+            None
+            if args.oos_only
+            else (
+                lambda: load_preset(
+                    args.preset,
+                    presets_dir=DEFAULT_PRESETS_DIR,
+                    venue_defaults=VENUE_ENV_CONFIG,
+                    nautilus_defaults=NAUTILUS_CONFIG,
+                )
             ),
             run_id=parsed_run_id,
             new_run=args.new_run,
+            allow_completed=args.oos_only,
         )
         run_output_dir = record_dir / preset_name / str(run_id)
+        event_store = ParquetEventStore(record_dir / preset_name)
 
         runner = BacktestingRunner(
             run_id=run_id,
@@ -229,13 +293,58 @@ def run_backtest(args: argparse.Namespace) -> None:
             actor_name=args.actor_name,
             strategy_name=args.strategy_name,
             calendar_service=calendar_service,
-            event_store=ParquetEventStore(record_dir / preset_name),
+            event_store=event_store,
             event_record_level=EventRecordLevel(args.event_record_level),
+            require_oos=not args.skip_oos,
         )
-        if args.full_run:
-            runner.cycle_run()
-        else:
-            runner.debug_cycle_run(symbol_size=args.symbol_size, rounds=args.rounds)
+
+        if not args.oos_only:
+            if args.full_run:
+                runner.cycle_run()
+            else:
+                runner.debug_cycle_run(symbol_size=args.symbol_size, rounds=args.rounds)
+
+        if args.skip_oos:
+            mission_manager.finalize_run_if_done(run_id, mark_oos_skipped=True)
+        elif args.oos_only or not mission_manager.has_unfinished_missions(
+            run_id, kind="is"
+        ):
+            stored_presets = mission_manager.load_presets(run_id)
+            base_oos_cfg = (
+                next(iter(stored_presets.values())).oos_selection
+                if stored_presets
+                else OOSSelectionConfig()
+            )
+            oos_updates: dict[str, object] = {}
+            if args.oos_selector is not None:
+                oos_updates["selector"] = args.oos_selector
+            if args.oos_top_k is not None:
+                oos_updates["top_k"] = args.oos_top_k
+            if args.oos_min_trades is not None:
+                oos_updates["min_trades"] = args.oos_min_trades
+            if args.oos_max_drawdown is not None:
+                oos_updates["max_drawdown"] = args.oos_max_drawdown
+            if args.oos_plateau_weight is not None:
+                oos_updates["plateau_weight"] = args.oos_plateau_weight
+            if args.embargo_days is not None:
+                oos_updates["embargo_days"] = args.embargo_days
+            if args.allow_fallback:
+                oos_updates["allow_fallback"] = True
+            effective_oos_cfg = (
+                base_oos_cfg.model_copy(update=oos_updates)
+                if oos_updates
+                else base_oos_cfg
+            )
+            orchestrator = OOSOrchestrator(
+                run_id=run_id,
+                mission_manager=mission_manager,
+                runner=runner,
+                event_store=event_store,
+                output_dir=run_output_dir,
+                config=effective_oos_cfg,
+                symbol_size=None if args.full_run else args.symbol_size,
+            )
+            orchestrator.run()
     finally:
         pool.close()
 

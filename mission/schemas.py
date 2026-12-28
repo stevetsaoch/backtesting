@@ -14,6 +14,7 @@ from indicator.schemas import (
     IndicatorMeta,
     IndicatorMetaPreset,
 )
+from oos.schemas import OOSStatus
 from preset.schemas import Preset
 from schemas import (
     BacktestingConfig,
@@ -47,6 +48,7 @@ class RunParams(BaseModel):
     oos_window_size: int
     cycle: int
     start_date: datetime.date
+    embargo_days: int = 0
 
 
 class RunRecord(BaseModel):
@@ -56,6 +58,7 @@ class RunRecord(BaseModel):
     preset_name: str
     params: RunParams
     status: RunStatus = "active"
+    oos_status: OOSStatus = "pending"
     created_at: datetime.datetime
     updated_at: datetime.datetime
 

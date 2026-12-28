@@ -170,3 +170,15 @@ signal_manager = "orb_signal_manager"
 
 [backtesting_preset]
 snapshot_time = 10:30:00
+
+[oos_selection]
+selector = "plateau_risk"
+top_k = 1
+min_trades = 10
+max_drawdown = 0.25
+min_profit_factor = 1.0
+min_win_rate = 0.0
+require_positive_return = true
+plateau_weight = 0.35
+embargo_days = 0
+allow_fallback = false

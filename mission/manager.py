@@ -12,12 +12,14 @@ from market_data.provider.calendar import TradingCalendarService
 from market_data.provider.universe import UniverseProvider
 from mission.builder import MissionConfigBuilder
 from mission.schemas import (
+    MissionKind,
     MissionOutbound,
     MissionRecord,
     RunParams,
     RunRecord,
 )
 from mission.store import MissionStore
+from oos.schemas import OOSCycleReport, OOSStatus, PresetEvaluation
 from preset.expander import expand_preset
 from preset.schemas import Preset
 
@@ -45,7 +47,10 @@ class MissionManager:
         start_date: datetime.date,
         universe_provider: UniverseProvider,
         calendar_service: TradingCalendarService | None = None,
+        embargo_days: int = 0,
     ) -> None:
+        if embargo_days < 0:
+            raise ValueError(f"embargo_days must be >= 0, got {embargo_days}")
         self._store = store
         self._builder = builder
         self._preset_name = preset_name
@@ -56,6 +61,7 @@ class MissionManager:
             oos_window_size=oos_window_size,
             cycle=cycle,
             start_date=start_date,
+            embargo_days=embargo_days,
         )
         self._universe_provider = universe_provider
         self._calendar_service = calendar_service
@@ -66,6 +72,7 @@ class MissionManager:
         *,
         run_id: UUID | None = None,
         new_run: bool = False,
+        allow_completed: bool = False,
     ) -> UUID:
         """Resolve an existing run to resume or create and populate a new run.
 
@@ -84,7 +91,7 @@ class MissionManager:
                     f"Run '{run_id}' belongs to preset '{existing.preset_name}', "
                     f"not '{self._preset_name}'."
                 )
-            if existing.status == "completed":
+            if existing.status == "completed" and not allow_completed:
                 raise ValueError(
                     f"Run '{run_id}' is already completed. Pass --new-run to start a new run."
                 )
@@ -136,10 +143,20 @@ class MissionManager:
     def _create_and_populate_run(self, preset: Preset) -> UUID:
         now = _local_now_naive()
         run_id = uuid4()
+        effective_embargo = (
+            self._params.embargo_days
+            if self._params.embargo_days > 0
+            else preset.oos_selection.embargo_days
+        )
+        effective_params = (
+            self._params.model_copy(update={"embargo_days": effective_embargo})
+            if effective_embargo != self._params.embargo_days
+            else self._params
+        )
         run_record = RunRecord(
             run_id=run_id,
             preset_name=self._preset_name,
-            params=self._params,
+            params=effective_params,
             status="active",
             created_at=now,
             updated_at=now,
@@ -149,12 +166,13 @@ class MissionManager:
         indexed_presets = [(idx, p) for idx, p in enumerate(expanded, start=1)]
 
         walk_forward_windows = self._generate_walk_forward_windows(
-            window_size=self._params.window_size,
-            window_unit=self._params.window_unit,
-            cycle=self._params.cycle,
-            start_date=self._params.start_date,
-            is_window_size=self._params.is_window_size,
-            oos_window_size=self._params.oos_window_size,
+            window_size=effective_params.window_size,
+            window_unit=effective_params.window_unit,
+            cycle=effective_params.cycle,
+            start_date=effective_params.start_date,
+            is_window_size=effective_params.is_window_size,
+            oos_window_size=effective_params.oos_window_size,
+            embargo_days=effective_params.embargo_days,
         )
 
         symbols_by_window: dict[Window, list[str]] = {}
@@ -226,11 +244,170 @@ class MissionManager:
         run_id: UUID,
         *,
         symbol_size: int | None = None,
+        kind: MissionKind = "is",
     ) -> Iterator[MissionOutbound]:
-        pending = self._store.list_pending_missions(run_id, kind="is")
+        pending = self._store.list_pending_missions(run_id, kind=kind)
         for record in pending:
             mission_inbound = record.to_mission_inbound()
             yield self._builder.build(mission_inbound, symbol_size=symbol_size)
+
+    def iter_pending_oos_mission_configs(
+        self,
+        run_id: UUID,
+        *,
+        symbol_size: int | None = None,
+    ) -> Iterator[MissionOutbound]:
+        return self.iter_pending_mission_configs(
+            run_id, symbol_size=symbol_size, kind="oos"
+        )
+
+    def get_run(self, run_id: UUID) -> RunRecord | None:
+        return self._store.get_run(run_id)
+
+    def load_presets(self, run_id: UUID) -> dict[int, Preset]:
+        return self._store.load_presets(run_id)
+
+    def list_missions(
+        self, run_id: UUID, *, kind: MissionKind | None = None
+    ) -> list[MissionRecord]:
+        return self._store.list_missions(run_id, kind=kind)
+
+    def has_unfinished_missions(
+        self, run_id: UUID, *, kind: MissionKind = "is"
+    ) -> bool:
+        return self._store.has_unfinished_missions(run_id, kind=kind)
+
+    def update_oos_status(self, run_id: UUID, oos_status: OOSStatus) -> None:
+        self._store.update_oos_status(run_id, oos_status)
+
+    def save_preset_evaluations(
+        self, run_id: UUID, evaluations: list[PresetEvaluation]
+    ) -> None:
+        self._store.save_preset_evaluations(run_id, evaluations)
+
+    def list_preset_evaluations(
+        self,
+        run_id: UUID,
+        *,
+        cycle: str | None = None,
+        kind: MissionKind | None = None,
+    ) -> list[PresetEvaluation]:
+        return self._store.list_preset_evaluations(run_id, cycle=cycle, kind=kind)
+
+    def save_oos_selection(self, report: OOSCycleReport) -> None:
+        self._store.save_oos_selection(report)
+
+    def list_oos_selections(self, run_id: UUID) -> list[OOSCycleReport]:
+        return self._store.list_oos_selections(run_id)
+
+    def materialize_oos_missions(
+        self,
+        run_id: UUID,
+        cycle: str,
+        selected_preset_indices: list[int],
+    ) -> list[MissionRecord]:
+        """Populate OOS placeholder missions for ``cycle`` with selected presets (Top-K).
+
+        Rank 1 populates existing unmaterialized placeholder rows; ranks 2..K clone
+        additional ``kind='oos'`` rows for the same OOS windows. Idempotent on resume
+        for already-materialized ``(cycle, rank, preset_index)`` names.
+        """
+        if not selected_preset_indices:
+            return []
+
+        presets = self._store.load_presets(run_id)
+        all_missions = self._store.list_missions(run_id)
+        cycle_oos = [
+            m for m in all_missions if m.kind == "oos" and m.cycle == cycle
+        ]
+        if not cycle_oos:
+            logger.warning(
+                "No OOS placeholder missions found for run {} cycle '{}'.",
+                run_id,
+                cycle,
+            )
+            return []
+
+        # Unique chronological OOS windows for this cycle
+        windows_seen: dict[Window, None] = {}
+        for m in sorted(cycle_oos, key=lambda r: r.data_start_datetime):
+            windows_seen[(m.data_start_datetime, m.data_end_datetime)] = None
+        oos_windows = list(windows_seen.keys())
+
+        symbols_by_window: dict[Window, list[str]] = {
+            pair: self._universe_provider.get_symbols(pair[0], pair[1])
+            for pair in oos_windows
+        }
+
+        numeric_ids = [int(m.mission_id) for m in all_missions if m.mission_id.isdigit()]
+        next_mission_id = (max(numeric_ids) if numeric_ids else 0) + 1
+
+        existing_by_name: dict[str, list[MissionRecord]] = {}
+        placeholders_by_window: dict[Window, MissionRecord] = {}
+        for m in cycle_oos:
+            existing_by_name.setdefault(m.name, []).append(m)
+            if m.config is None:
+                placeholders_by_window[(m.data_start_datetime, m.data_end_datetime)] = m
+
+        to_save: list[MissionRecord] = []
+        materialized: list[MissionRecord] = []
+
+        for rank, preset_index in enumerate(selected_preset_indices, start=1):
+            preset_item = presets.get(preset_index)
+            if preset_item is None:
+                raise ValueError(
+                    f"Preset index {preset_index} not found in run '{run_id}'."
+                )
+            mission_name = f"c|{cycle}|oos|r|{rank}|prest|{preset_index}"
+            already = existing_by_name.get(mission_name)
+            if already and all(m.config is not None for m in already):
+                materialized.extend(already)
+                continue
+
+            for pair in oos_windows:
+                mission_preset = self._attach_window_symbols(
+                    pair, preset_item, symbols=symbols_by_window[pair]
+                )
+                placeholder = placeholders_by_window.pop(pair, None) if rank == 1 else None
+                if placeholder is not None:
+                    updated = placeholder.model_copy(
+                        update={
+                            "name": mission_name,
+                            "preset_index": preset_index,
+                            "config": mission_preset,
+                            "status": "pending",
+                            "error_message": None,
+                        }
+                    )
+                    to_save.append(updated)
+                    materialized.append(updated)
+                else:
+                    created = MissionRecord(
+                        run_id=run_id,
+                        mission_id=str(next_mission_id),
+                        name=mission_name,
+                        cycle=cycle,
+                        kind="oos",
+                        preset_index=preset_index,
+                        data_start_datetime=pair[0],
+                        data_end_datetime=pair[1],
+                        config=mission_preset,
+                        status="pending",
+                    )
+                    next_mission_id += 1
+                    to_save.append(created)
+                    materialized.append(created)
+
+        if to_save:
+            self._store.save_missions(run_id, to_save)
+            logger.info(
+                "Materialized {} OOS mission(s) for run {} cycle '{}' (presets={}).",
+                len(to_save),
+                run_id,
+                cycle,
+                selected_preset_indices,
+            )
+        return materialized
 
     def mark_pending(self, run_id: UUID, mission_id: str) -> None:
         self._store.mark_mission_pending(run_id, mission_id)
@@ -255,12 +432,33 @@ class MissionManager:
     def get_last_completed_balance(self, run_id: UUID, name: str) -> Decimal | None:
         return self._store.get_last_completed_balance(run_id, name)
 
-    def finalize_run_if_done(self, run_id: UUID) -> bool:
-        if not self._store.has_unfinished_missions(run_id, kind="is"):
+    def finalize_run_if_done(
+        self,
+        run_id: UUID,
+        *,
+        require_oos: bool = False,
+        mark_oos_skipped: bool = False,
+    ) -> bool:
+        if self._store.has_unfinished_missions(run_id, kind="is"):
+            return False
+
+        if mark_oos_skipped:
+            self._store.update_oos_status(run_id, "skipped")
             self._store.update_run_status(run_id, "completed")
-            logger.info("Run {} marked completed (all IS missions finished).", run_id)
+            logger.info(
+                "Run {} marked completed (all IS missions finished; OOS skipped).",
+                run_id,
+            )
             return True
-        return False
+
+        if require_oos:
+            run_record = self._store.get_run(run_id)
+            if run_record is None or run_record.oos_status not in ("completed", "skipped"):
+                return False
+
+        self._store.update_run_status(run_id, "completed")
+        logger.info("Run {} marked completed.", run_id)
+        return True
 
     def _attach_window_symbols(
         self,
@@ -310,6 +508,13 @@ class MissionManager:
             datetime.datetime.combine(end, datetime.time(23, 59, 59)),
         )
 
+    def _shift_trading_days(self, base_date: datetime.date, days: int) -> datetime.date:
+        if days == 0:
+            return base_date
+        if self._calendar_service is not None:
+            return self._calendar_service.shift_trading_days(base_date, days)
+        return base_date + datetime.timedelta(days=days)
+
     def _generate_walk_forward_windows(
         self,
         window_size: int,
@@ -318,6 +523,7 @@ class MissionManager:
         start_date: datetime.date,
         is_window_size: int,
         oos_window_size: int,
+        embargo_days: int = 0,
     ) -> dict[str, dict[str, list[Window]]]:
         if window_unit not in ("day", "month"):
             raise ValueError(
@@ -331,11 +537,25 @@ class MissionManager:
         ):
             if value < 1:
                 raise ValueError(f"{name} must be >= 1, got {value}")
+        if embargo_days < 0:
+            raise ValueError(f"embargo_days must be >= 0, got {embargo_days}")
 
         def _window(index: int) -> Window:
             return self._to_datetime_range(
                 *self._window_bounds(start_date, window_size, window_unit, index)
             )
+
+        def _oos_window(index: int, is_first_oos: bool) -> Window:
+            w_start, w_end = self._window_bounds(
+                start_date, window_size, window_unit, index
+            )
+            if is_first_oos and embargo_days > 0:
+                w_start = self._shift_trading_days(w_start, embargo_days)
+                if w_start > w_end:
+                    raise ValueError(
+                        f"embargo_days={embargo_days} pushed OOS start ({w_start}) past OOS end ({w_end})."
+                    )
+            return self._to_datetime_range(w_start, w_end)
 
         result: dict[str, dict[str, list[Window]]] = {}
         for c in range(1, cycle + 1):
@@ -343,7 +563,8 @@ class MissionManager:
             result[str(c)] = {
                 "is": [_window(offset + i) for i in range(is_window_size)],
                 "oos": [
-                    _window(offset + is_window_size + j) for j in range(oos_window_size)
+                    _oos_window(offset + is_window_size + j, is_first_oos=(j == 0))
+                    for j in range(oos_window_size)
                 ],
             }
         return result

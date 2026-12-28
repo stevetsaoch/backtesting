@@ -2,6 +2,7 @@ from pydantic import BaseModel, Field
 
 from candidate.schemas import RankingPreset
 from indicator.schemas import IndicatorFieldPreset, IndicatorMetaPreset
+from oos.schemas import OOSSelectionConfig
 from schemas import (
     BacktestingPreset,
     CatalogPreset,
@@ -25,3 +26,4 @@ class Preset(BaseModel):
     catalog_preset: CatalogPreset
     manager_preset: ManagerPreset
     backtesting_preset: BacktestingPreset = Field(default_factory=BacktestingPreset)
+    oos_selection: OOSSelectionConfig = Field(default_factory=OOSSelectionConfig)

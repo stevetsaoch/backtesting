@@ -17,6 +17,13 @@ from mission.schemas import (
     RunRecord,
     RunStatus,
 )
+from oos.schemas import (
+    OOSCycleReport,
+    OOSSelectionConfig,
+    OOSStatus,
+    PresetEvaluation,
+    PresetMetrics,
+)
 from preset.schemas import Preset
 
 INIT_SQL_PATH = Path(__file__).resolve().parent / "sql" / "init.sql"
@@ -92,6 +99,24 @@ class MissionStore(Protocol):
 
     def update_run_status(self, run_id: UUID, status: RunStatus) -> None: ...
 
+    def update_oos_status(self, run_id: UUID, oos_status: OOSStatus) -> None: ...
+
+    def save_preset_evaluations(
+        self, run_id: UUID, evaluations: list[PresetEvaluation]
+    ) -> None: ...
+
+    def list_preset_evaluations(
+        self,
+        run_id: UUID,
+        *,
+        cycle: str | None = None,
+        kind: MissionKind | None = None,
+    ) -> list[PresetEvaluation]: ...
+
+    def save_oos_selection(self, report: OOSCycleReport) -> None: ...
+
+    def list_oos_selections(self, run_id: UUID) -> list[OOSCycleReport]: ...
+
 
 class PostgresMissionStore:
     """Postgres-backed MissionStore reusing ``market_data.db.pool.DatabasePool``."""
@@ -117,15 +142,16 @@ class PostgresMissionStore:
             conn.execute(
                 """
                 INSERT INTO backtesting.runs (
-                    run_id, preset_name, params_json, status, created_at, updated_at
+                    run_id, preset_name, params_json, status, oos_status, created_at, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     run.run_id,
                     run.preset_name,
                     Jsonb(run.params.model_dump(mode="json")),
                     run.status,
+                    run.oos_status,
                     run.created_at,
                     run.updated_at,
                 ),
@@ -155,15 +181,16 @@ class PostgresMissionStore:
             conn.execute(
                 """
                 INSERT INTO backtesting.runs (
-                    run_id, preset_name, params_json, status, created_at, updated_at
+                    run_id, preset_name, params_json, status, oos_status, created_at, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     run.run_id,
                     run.preset_name,
                     Jsonb(run.params.model_dump(mode="json")),
                     run.status,
+                    run.oos_status,
                     run.created_at,
                     run.updated_at,
                 ),
@@ -173,7 +200,7 @@ class PostgresMissionStore:
         with self._pool.connection() as conn:
             row = conn.execute(
                 """
-                SELECT run_id, preset_name, params_json, status, created_at, updated_at
+                SELECT run_id, preset_name, params_json, status, oos_status, created_at, updated_at
                 FROM backtesting.runs
                 WHERE run_id = %s
                 """,
@@ -185,7 +212,7 @@ class PostgresMissionStore:
         with self._pool.connection() as conn:
             row = conn.execute(
                 """
-                SELECT run_id, preset_name, params_json, status, created_at, updated_at
+                SELECT run_id, preset_name, params_json, status, oos_status, created_at, updated_at
                 FROM backtesting.runs
                 WHERE preset_name = %s AND status = 'active'
                 ORDER BY created_at DESC
@@ -330,6 +357,7 @@ class PostgresMissionStore:
                 WHERE run_id = %s
                   AND kind = %s
                   AND status IN ('pending', 'failed')
+                  AND config_json IS NOT NULL
                 """,
                 (run_id, kind),
             ).fetchall()
@@ -457,6 +485,194 @@ class PostgresMissionStore:
                 (status, now, run_id),
             )
 
+    def update_oos_status(self, run_id: UUID, oos_status: OOSStatus) -> None:
+        now = _local_now_naive()
+        with self._pool.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE backtesting.runs
+                SET oos_status = %s, updated_at = %s
+                WHERE run_id = %s
+                """,
+                (oos_status, now, run_id),
+            )
+
+    def save_preset_evaluations(
+        self, run_id: UUID, evaluations: list[PresetEvaluation]
+    ) -> None:
+        if not evaluations:
+            return
+        now = _local_now_naive()
+        rows = [
+            (
+                run_id,
+                ev.metrics.cycle,
+                ev.metrics.kind,
+                ev.metrics.preset_index,
+                Jsonb(ev.metrics.model_dump(mode="json")),
+                ev.passed_gates,
+                Jsonb(ev.failed_gate_reasons),
+                ev.base_score,
+                ev.neighbor_score,
+                ev.neighbor_count,
+                ev.final_score,
+                ev.rank,
+                ev.selected,
+                ev.is_fallback,
+                Jsonb(ev.sweep_coords),
+                now,
+            )
+            for ev in evaluations
+        ]
+        with self._pool.transaction() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(
+                    """
+                    INSERT INTO backtesting.preset_evaluations (
+                        run_id, cycle, kind, preset_index, metrics_json,
+                        passed_gates, failed_gate_reasons,
+                        base_score, neighbor_score, neighbor_count, final_score,
+                        rank, selected, is_fallback, sweep_coords_json, created_at
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (run_id, cycle, kind, preset_index)
+                    DO UPDATE SET
+                        metrics_json = EXCLUDED.metrics_json,
+                        passed_gates = EXCLUDED.passed_gates,
+                        failed_gate_reasons = EXCLUDED.failed_gate_reasons,
+                        base_score = EXCLUDED.base_score,
+                        neighbor_score = EXCLUDED.neighbor_score,
+                        neighbor_count = EXCLUDED.neighbor_count,
+                        final_score = EXCLUDED.final_score,
+                        rank = EXCLUDED.rank,
+                        selected = EXCLUDED.selected,
+                        is_fallback = EXCLUDED.is_fallback,
+                        sweep_coords_json = EXCLUDED.sweep_coords_json,
+                        created_at = EXCLUDED.created_at
+                    """,
+                    rows,
+                )
+
+    def list_preset_evaluations(
+        self,
+        run_id: UUID,
+        *,
+        cycle: str | None = None,
+        kind: MissionKind | None = None,
+    ) -> list[PresetEvaluation]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT metrics_json, passed_gates, failed_gate_reasons,
+                       base_score, neighbor_score, neighbor_count, final_score,
+                       rank, selected, is_fallback, sweep_coords_json
+                FROM backtesting.preset_evaluations
+                WHERE run_id = %s
+                  AND (%s::text IS NULL OR cycle = %s)
+                  AND (%s::text IS NULL OR kind = %s)
+                ORDER BY cycle ASC, kind ASC, preset_index ASC
+                """,
+                (run_id, cycle, cycle, kind, kind),
+            ).fetchall()
+        return [
+            PresetEvaluation(
+                metrics=PresetMetrics.model_validate(row["metrics_json"]),
+                passed_gates=bool(row["passed_gates"]),
+                failed_gate_reasons=list(row["failed_gate_reasons"] or []),
+                base_score=float(row["base_score"]),
+                neighbor_score=(
+                    float(row["neighbor_score"])
+                    if row["neighbor_score"] is not None
+                    else None
+                ),
+                neighbor_count=int(row["neighbor_count"]),
+                final_score=float(row["final_score"]),
+                rank=int(row["rank"]) if row["rank"] is not None else None,
+                selected=bool(row["selected"]),
+                is_fallback=bool(row["is_fallback"]),
+                sweep_coords={
+                    str(k): int(v)
+                    for k, v in (row["sweep_coords_json"] or {}).items()
+                },
+            )
+            for row in rows
+        ]
+
+    def save_oos_selection(self, report: OOSCycleReport) -> None:
+        now = _local_now_naive()
+        with self._pool.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO backtesting.oos_selections (
+                    run_id, cycle, selector, config_json, status,
+                    trials_count, selected_preset_indices,
+                    wfe_return_json, wfe_sharpe_json, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (run_id, cycle)
+                DO UPDATE SET
+                    selector = EXCLUDED.selector,
+                    config_json = EXCLUDED.config_json,
+                    status = EXCLUDED.status,
+                    trials_count = EXCLUDED.trials_count,
+                    selected_preset_indices = EXCLUDED.selected_preset_indices,
+                    wfe_return_json = EXCLUDED.wfe_return_json,
+                    wfe_sharpe_json = EXCLUDED.wfe_sharpe_json,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                (
+                    report.run_id,
+                    report.cycle,
+                    report.selector,
+                    Jsonb(report.config.model_dump(mode="json")),
+                    report.status,
+                    report.trials_count,
+                    Jsonb(report.selected_preset_indices),
+                    Jsonb({str(k): v for k, v in report.wfe_return_ratio.items()}),
+                    Jsonb({str(k): v for k, v in report.wfe_sharpe_ratio.items()}),
+                    now,
+                    now,
+                ),
+            )
+
+    def list_oos_selections(self, run_id: UUID) -> list[OOSCycleReport]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, cycle, selector, config_json, status,
+                       trials_count, selected_preset_indices,
+                       wfe_return_json, wfe_sharpe_json
+                FROM backtesting.oos_selections
+                WHERE run_id = %s
+                ORDER BY cycle ASC
+                """,
+                (run_id,),
+            ).fetchall()
+        reports: list[OOSCycleReport] = []
+        for row in rows:
+            reports.append(
+                OOSCycleReport(
+                    run_id=row["run_id"],
+                    cycle=row["cycle"],
+                    selector=row["selector"],
+                    config=OOSSelectionConfig.model_validate(row["config_json"]),
+                    status=row["status"],
+                    trials_count=int(row["trials_count"]),
+                    selected_preset_indices=[
+                        int(i) for i in (row["selected_preset_indices"] or [])
+                    ],
+                    wfe_return_ratio={
+                        int(k): (float(v) if v is not None else None)
+                        for k, v in (row["wfe_return_json"] or {}).items()
+                    },
+                    wfe_sharpe_ratio={
+                        int(k): (float(v) if v is not None else None)
+                        for k, v in (row["wfe_sharpe_json"] or {}).items()
+                    },
+                )
+            )
+        return reports
+
     @staticmethod
     def _row_to_run(row: dict[str, Any]) -> RunRecord:
         return RunRecord(
@@ -464,6 +680,7 @@ class PostgresMissionStore:
             preset_name=row["preset_name"],
             params=RunParams.model_validate(row["params_json"]),
             status=row["status"],
+            oos_status=row.get("oos_status") or "pending",
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -501,6 +718,10 @@ class InMemoryMissionStore:
         self._runs: dict[UUID, RunRecord] = {}
         self._presets: dict[UUID, dict[int, Preset]] = {}
         self._missions: dict[UUID, dict[str, MissionRecord]] = {}
+        self._evaluations: dict[
+            UUID, dict[tuple[str, MissionKind, int], PresetEvaluation]
+        ] = {}
+        self._oos_selections: dict[UUID, dict[str, OOSCycleReport]] = {}
 
     def init_schema(self) -> None:
         return
@@ -566,7 +787,9 @@ class InMemoryMissionStore:
         items = [
             m
             for m in bucket.values()
-            if m.kind == kind and m.status in ("pending", "failed")
+            if m.kind == kind
+            and m.status in ("pending", "failed")
+            and m.config is not None
         ]
         items.sort(key=lambda m: _mission_sort_key(m.mission_id))
         return items
@@ -657,6 +880,45 @@ class InMemoryMissionStore:
         self._runs[run_id] = run.model_copy(
             update={"status": status, "updated_at": _local_now_naive()}
         )
+
+    def update_oos_status(self, run_id: UUID, oos_status: OOSStatus) -> None:
+        run = self._runs.get(run_id)
+        if run is None:
+            raise KeyError(f"Run '{run_id}' not found.")
+        self._runs[run_id] = run.model_copy(
+            update={"oos_status": oos_status, "updated_at": _local_now_naive()}
+        )
+
+    def save_preset_evaluations(
+        self, run_id: UUID, evaluations: list[PresetEvaluation]
+    ) -> None:
+        bucket = self._evaluations.setdefault(run_id, {})
+        for ev in evaluations:
+            key = (ev.metrics.cycle, ev.metrics.kind, ev.metrics.preset_index)
+            bucket[key] = ev
+
+    def list_preset_evaluations(
+        self,
+        run_id: UUID,
+        *,
+        cycle: str | None = None,
+        kind: MissionKind | None = None,
+    ) -> list[PresetEvaluation]:
+        bucket = self._evaluations.get(run_id, {})
+        items = [
+            ev
+            for (c, k, _), ev in sorted(bucket.items())
+            if (cycle is None or c == cycle) and (kind is None or k == kind)
+        ]
+        return items
+
+    def save_oos_selection(self, report: OOSCycleReport) -> None:
+        bucket = self._oos_selections.setdefault(report.run_id, {})
+        bucket[report.cycle] = report
+
+    def list_oos_selections(self, run_id: UUID) -> list[OOSCycleReport]:
+        bucket = self._oos_selections.get(run_id, {})
+        return [bucket[c] for c in sorted(bucket.keys())]
 
     def _update_mission(
         self,
