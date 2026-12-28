@@ -53,11 +53,26 @@ from gui.models import (
     EventsSummary,
     FunnelTotals,
     MissionRef,
+    OrderLifecycleStep,
+    OrderSummary,
+    OrderTerminalStatus,
     TraceFilter,
+    TradePositionSpan,
 )
 
 ET_TZ = ZoneInfo("America/New_York")
 UTC_TZ = datetime.timezone.utc
+
+_ORDER_EVENT_TO_STATUS: dict[EventType, tuple[OrderTerminalStatus, str]] = {
+    EventType.ORDER_CREATED: ("CREATED", "Created"),
+    EventType.ORDER_SUBMITTED: ("SUBMITTED", "Submitted"),
+    EventType.ORDER_ACCEPTED: ("ACCEPTED", "Accepted"),
+    EventType.ORDER_PARTIALLY_FILLED: ("PARTIALLY_FILLED", "Partially Filled"),
+    EventType.ORDER_FILLED: ("FILLED", "Filled"),
+    EventType.ORDER_CANCELED: ("CANCELED", "Canceled"),
+    EventType.ORDER_REJECTED: ("REJECTED", "Rejected"),
+    EventType.ORDER_EXPIRED: ("EXPIRED", "Expired"),
+}
 
 
 class LoadedMissionEvents(BaseModel):
@@ -69,6 +84,8 @@ class LoadedMissionEvents(BaseModel):
     funnel: FunnelTotals
     symbols: list[str] = Field(default_factory=list)
     dates_et: list[str] = Field(default_factory=list)
+    orders: list[OrderSummary] = Field(default_factory=list)
+    positions_by_trade: dict[str, list[TradePositionSpan]] = Field(default_factory=dict)
 
 
 def _ensure_utc(dt: datetime.datetime) -> datetime.datetime:
@@ -394,6 +411,7 @@ def load_mission_events(mission: MissionRef) -> LoadedMissionEvents:
     funnel = aggregate_funnel_totals(funnel_df)
     symbols = sorted({r.symbol for r in rows if r.symbol})
     dates_et = sorted({r.date_et for r in rows})
+    orders, positions_by_trade = build_order_summaries(ordered)
 
     return LoadedMissionEvents(
         mission=mission,
@@ -402,7 +420,310 @@ def load_mission_events(mission: MissionRef) -> LoadedMissionEvents:
         funnel=funnel,
         symbols=symbols,
         dates_et=dates_et,
+        orders=orders,
+        positions_by_trade=positions_by_trade,
     )
+
+
+def _fmt_decimal_opt(value: object) -> str | None:
+    if value is None:
+        return None
+    s = str(value)
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
+def format_duration(seconds: float) -> str:
+    """Format a non-negative duration in seconds into a compact human string."""
+    secs = max(0.0, float(seconds))
+    if secs < 60.0:
+        return f"{secs:.1f}s"
+    total_int = int(round(secs))
+    days, rem = divmod(total_int, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, sec = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d {hours:02d}h {minutes:02d}m"
+    if hours > 0:
+        return f"{hours}h {minutes:02d}m {sec:02d}s"
+    return f"{minutes}m {sec:02d}s"
+
+
+def _to_epoch_ms(dt: datetime.datetime) -> int:
+    return int(_ensure_utc(dt).timestamp() * 1000)
+
+
+def build_order_summaries(
+    envelopes: Sequence[EventEnvelope],
+) -> tuple[list[OrderSummary], dict[str, list[TradePositionSpan]]]:
+    """Aggregate order_* and position_* envelopes into OrderSummary and TradePositionSpan DTOs."""
+    ordered = sorted(envelopes, key=lambda e: (e.seq, e.timestamp_utc))
+
+    # 1. Group order_* envelopes by client_order_id
+    by_order: dict[str, list[EventEnvelope]] = {}
+    order_keys_in_sequence: list[str] = []
+    for ev in ordered:
+        if ev.event_type not in _ORDER_EVENT_TO_STATUS:
+            continue
+        coid = ev.client_order_id
+        if not coid:
+            continue
+        if coid not in by_order:
+            by_order[coid] = []
+            order_keys_in_sequence.append(coid)
+        by_order[coid].append(ev)
+
+    # 2. Correlate position_opened / position_closed by trade_id (or opening_order_id)
+    pos_open_by_key: dict[tuple[str, str], EventEnvelope] = {}
+    positions_by_trade: dict[str, list[TradePositionSpan]] = {}
+    position_id_by_trade: dict[str, str] = {}
+    position_id_by_order: dict[str, str] = {}
+
+    for ev in ordered:
+        if isinstance(ev.payload, PositionOpenedPayload):
+            tid = ev.trade_id or ev.payload.opening_order_id
+            pid = ev.position_id or tid
+            pos_open_by_key[(tid, pid)] = ev
+            position_id_by_trade[tid] = pid
+            position_id_by_order[ev.payload.opening_order_id] = pid
+        elif isinstance(ev.payload, PositionClosedPayload):
+            tid = ev.trade_id or ev.payload.opening_order_id
+            pid = ev.position_id or position_id_by_trade.get(tid) or tid
+            position_id_by_trade[tid] = pid
+            position_id_by_order[ev.payload.opening_order_id] = pid
+            if ev.payload.closing_order_id:
+                position_id_by_order[ev.payload.closing_order_id] = pid
+            opened_ev = pos_open_by_key.pop((tid, pid), None)
+            closed_et, _ = format_et_timestamp(ev.timestamp_utc)
+            closed_ms = _to_epoch_ms(ev.timestamp_utc)
+            if opened_ev is not None and isinstance(opened_ev.payload, PositionOpenedPayload):
+                opened_et, _ = format_et_timestamp(opened_ev.timestamp_utc)
+                opened_ms = _to_epoch_ms(opened_ev.timestamp_utc)
+                side = opened_ev.payload.side
+                open_seq = opened_ev.seq
+            else:
+                opened_et = closed_et
+                opened_ms = closed_ms
+                side = "—"
+                open_seq = ev.seq
+            dur_s = (
+                ev.payload.duration_s
+                if ev.payload.duration_s is not None
+                else max(0.0, (closed_ms - opened_ms) / 1000.0)
+            )
+            span = TradePositionSpan(
+                trade_id=tid,
+                position_id=pid,
+                symbol=ev.symbol or "—",
+                side=side,
+                entry_px=_fmt_decimal_opt(ev.payload.entry_px),
+                exit_px=_fmt_decimal_opt(ev.payload.exit_px),
+                realized_pnl=_fmt_decimal_opt(ev.payload.realized_pnl),
+                mae=_fmt_decimal_opt(ev.payload.mae),
+                mfe=_fmt_decimal_opt(ev.payload.mfe),
+                opened_at_et=opened_et,
+                closed_at_et=closed_et,
+                opened_epoch_ms=opened_ms,
+                closed_epoch_ms=closed_ms,
+                duration_s=dur_s,
+                open_seq=open_seq,
+                close_seq=ev.seq,
+            )
+            positions_by_trade.setdefault(tid, []).append(span)
+
+    # Include any still-open positions that never received position_closed
+    for (tid, pid), opened_ev in pos_open_by_key.items():
+        if isinstance(opened_ev.payload, PositionOpenedPayload):
+            opened_et, _ = format_et_timestamp(opened_ev.timestamp_utc)
+            opened_ms = _to_epoch_ms(opened_ev.timestamp_utc)
+            span = TradePositionSpan(
+                trade_id=tid,
+                position_id=pid,
+                symbol=opened_ev.symbol or "—",
+                side=opened_ev.payload.side,
+                entry_px=_fmt_decimal_opt(opened_ev.payload.entry_px),
+                opened_at_et=opened_et,
+                opened_epoch_ms=opened_ms,
+                open_seq=opened_ev.seq,
+            )
+            positions_by_trade.setdefault(tid, []).append(span)
+
+    # 3. Build OrderSummary per client_order_id
+    summaries: list[OrderSummary] = []
+    for coid in order_keys_in_sequence:
+        evs = by_order[coid]
+        first_ev = evs[0]
+        last_ev = evs[-1]
+        first_ms = _to_epoch_ms(first_ev.timestamp_utc)
+        last_ms = _to_epoch_ms(last_ev.timestamp_utc)
+
+        trade_id: str | None = None
+        venue_order_id: str | None = None
+        position_id: str | None = position_id_by_order.get(coid)
+        symbol: str = "—"
+        order_role = "unknown"
+        order_side = "—"
+        order_type = "—"
+        parent_order_id: str | None = None
+        child_order_id: str | None = None
+        quantity = "—"
+        order_price: str | None = None
+        trigger_price: str | None = None
+        filled_qty: str | None = None
+        avg_fill_px: str | None = None
+        commission: str | None = None
+        terminal_status: OrderTerminalStatus = "CREATED"
+        reason: str | None = None
+
+        steps: list[OrderLifecycleStep] = []
+        prev_ms = first_ms
+
+        for ev in evs:
+            if ev.trade_id and trade_id is None:
+                trade_id = ev.trade_id
+            if ev.symbol and symbol == "—":
+                symbol = ev.symbol
+            if ev.position_id and position_id is None:
+                position_id = ev.position_id
+
+            status_code, status_label = _ORDER_EVENT_TO_STATUS[ev.event_type]
+            terminal_status = status_code
+            payload = ev.payload
+
+            if isinstance(payload, OrderCreatedPayload):
+                order_role = payload.order_role
+                order_side = payload.order_side
+                order_type = payload.order_type
+                quantity = _fmt_decimal_opt(payload.quantity) or "—"
+                order_price = _fmt_decimal_opt(payload.price)
+                trigger_price = _fmt_decimal_opt(payload.trigger_price)
+                parent_order_id = payload.parent_order_id
+                child_order_id = payload.child_order_id
+            elif isinstance(payload, OrderAcceptedPayload):
+                if payload.venue_order_id:
+                    venue_order_id = payload.venue_order_id
+            elif isinstance(payload, OrderPartiallyFilledPayload):
+                filled_qty = _fmt_decimal_opt(payload.last_qty)
+                avg_fill_px = _fmt_decimal_opt(payload.last_px)
+                if payload.commission is not None:
+                    commission = _fmt_decimal_opt(payload.commission)
+            elif isinstance(payload, OrderFilledPayload):
+                qty_val = payload.total_qty if payload.total_qty is not None else payload.last_qty
+                px_val = payload.avg_px if payload.avg_px is not None else payload.last_px
+                filled_qty = _fmt_decimal_opt(qty_val)
+                avg_fill_px = _fmt_decimal_opt(px_val)
+                if payload.commission is not None:
+                    commission = _fmt_decimal_opt(payload.commission)
+            elif isinstance(
+                payload,
+                (OrderCanceledPayload, OrderRejectedPayload, OrderExpiredPayload),
+            ):
+                if payload.reason:
+                    reason = payload.reason
+
+            step_ms = _to_epoch_ms(ev.timestamp_utc)
+            step_et, _ = format_et_timestamp(ev.timestamp_utc)
+            step_utc = format_utc_timestamp(ev.timestamp_utc)
+            steps.append(
+                OrderLifecycleStep(
+                    seq=ev.seq,
+                    event_type=ev.event_type.value,
+                    status_label=status_label,
+                    timestamp_et=step_et,
+                    timestamp_utc=step_utc,
+                    timestamp_epoch_ms=step_ms,
+                    elapsed_s=max(0.0, (step_ms - first_ms) / 1000.0),
+                    delta_s=max(0.0, (step_ms - prev_ms) / 1000.0),
+                    summary=summarize_payload(ev.event_type, payload),
+                )
+            )
+            prev_ms = step_ms
+
+        if position_id is None and trade_id is not None:
+            position_id = position_id_by_trade.get(trade_id)
+
+        created_et, created_date_et = format_et_timestamp(first_ev.timestamp_utc)
+        terminal_et, _ = format_et_timestamp(last_ev.timestamp_utc)
+        lifetime_s = max(0.0, (last_ms - first_ms) / 1000.0)
+        lifetime_label = format_duration(lifetime_s)
+
+        search_parts = [
+            coid,
+            trade_id or "",
+            venue_order_id or "",
+            position_id or "",
+            symbol,
+            order_role,
+            order_side,
+            order_type,
+            terminal_status,
+            reason or "",
+        ]
+        summaries.append(
+            OrderSummary(
+                client_order_id=coid,
+                trade_id=trade_id,
+                venue_order_id=venue_order_id,
+                position_id=position_id,
+                symbol=symbol,
+                order_role=order_role,
+                order_side=order_side,
+                order_type=order_type,
+                parent_order_id=parent_order_id,
+                child_order_id=child_order_id,
+                quantity=quantity,
+                order_price=order_price,
+                trigger_price=trigger_price,
+                filled_qty=filled_qty,
+                avg_fill_px=avg_fill_px,
+                commission=commission,
+                terminal_status=terminal_status,
+                reason=reason,
+                created_at_et=created_et,
+                terminal_at_et=terminal_et,
+                date_et=created_date_et,
+                lifetime_s=lifetime_s,
+                lifetime_label=lifetime_label,
+                event_count=len(steps),
+                steps=steps,
+                search_blob=" ".join(search_parts).lower(),
+            )
+        )
+
+    return summaries, positions_by_trade
+
+
+def filter_order_summaries(
+    orders: Sequence[OrderSummary],
+    *,
+    symbol: str | None = None,
+    role: str | None = None,
+    status: str | None = None,
+    side: str | None = None,
+    search_query: str = "",
+) -> list[OrderSummary]:
+    """Filter preloaded OrderSummary items strictly in memory."""
+    sym = symbol.strip() if symbol and symbol.strip() else None
+    role_f = role.strip() if role and role.strip() else None
+    status_f = status.strip() if status and status.strip() else None
+    side_f = side.strip() if side and side.strip() else None
+    needle = search_query.strip().lower()
+
+    result: list[OrderSummary] = []
+    for order in orders:
+        if sym is not None and order.symbol != sym:
+            continue
+        if role_f is not None and order.order_role != role_f:
+            continue
+        if status_f is not None and order.terminal_status != status_f:
+            continue
+        if side_f is not None and order.order_side != side_f:
+            continue
+        if needle and needle not in order.search_blob:
+            continue
+        result.append(order)
+    return result
 
 
 def filter_event_rows(

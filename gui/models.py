@@ -201,3 +201,81 @@ class EventRow(BaseModel):
     payload_fields: dict[str, str] = Field(default_factory=dict)
     payload_json: str
     search_blob: str
+
+
+OrderTerminalStatus = Literal[
+    "CREATED",
+    "SUBMITTED",
+    "ACCEPTED",
+    "PARTIALLY_FILLED",
+    "FILLED",
+    "CANCELED",
+    "REJECTED",
+    "EXPIRED",
+]
+
+
+class OrderLifecycleStep(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    seq: int = Field(ge=0)
+    event_type: str
+    status_label: str
+    timestamp_et: str
+    timestamp_utc: str
+    timestamp_epoch_ms: int
+    elapsed_s: float = Field(ge=0.0)
+    delta_s: float = Field(ge=0.0)
+    summary: str
+
+
+class OrderSummary(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    client_order_id: str
+    trade_id: str | None = None
+    venue_order_id: str | None = None
+    position_id: str | None = None
+    symbol: str
+    order_role: str = "unknown"
+    order_side: str = "—"
+    order_type: str = "—"
+    parent_order_id: str | None = None
+    child_order_id: str | None = None
+    quantity: str = "—"
+    order_price: str | None = None
+    trigger_price: str | None = None
+    filled_qty: str | None = None
+    avg_fill_px: str | None = None
+    commission: str | None = None
+    terminal_status: OrderTerminalStatus = "CREATED"
+    reason: str | None = None
+    created_at_et: str
+    terminal_at_et: str
+    date_et: str
+    lifetime_s: float = Field(ge=0.0)
+    lifetime_label: str
+    event_count: int = Field(ge=1)
+    steps: list[OrderLifecycleStep] = Field(default_factory=list)
+    search_blob: str
+
+
+class TradePositionSpan(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    trade_id: str
+    position_id: str
+    symbol: str
+    side: str = "—"
+    entry_px: str | None = None
+    exit_px: str | None = None
+    realized_pnl: str | None = None
+    mae: str | None = None
+    mfe: str | None = None
+    opened_at_et: str
+    closed_at_et: str | None = None
+    opened_epoch_ms: int
+    closed_epoch_ms: int | None = None
+    duration_s: float | None = None
+    open_seq: int = Field(ge=0)
+    close_seq: int | None = None

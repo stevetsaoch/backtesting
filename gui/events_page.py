@@ -16,7 +16,14 @@ from gui.components.event_detail_dialog import (
 )
 from gui.components.event_funnel import build_event_funnel_figure
 from gui.components.nav import apply_viewer_theme, render_top_nav
-from gui.event_loader import discover_missions, filter_event_rows, load_mission_events
+from gui.components.order_lifetime import build_order_lifetime_figure
+from gui.event_loader import (
+    discover_missions,
+    filter_event_rows,
+    filter_order_summaries,
+    format_duration,
+    load_mission_events,
+)
 from gui.models import (
     CATEGORY_LABELS,
     EVENT_CATEGORY_ORDER,
@@ -25,7 +32,9 @@ from gui.models import (
     EventsSummary,
     FunnelTotals,
     MissionRef,
+    OrderSummary,
     TraceFilter,
+    TradePositionSpan,
 )
 from gui.settings import GuiSettings
 
@@ -70,6 +79,125 @@ TABLE_COLUMNS: list[dict[str, Any]] = [
 
 ROWS_PER_PAGE_OPTIONS: list[int] = [25, 50, 100, 200]
 
+ORDER_TABLE_COLUMNS: list[dict[str, Any]] = [
+    {
+        "name": "created_at_et",
+        "label": "Created (ET)",
+        "field": "created_at_et",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "symbol",
+        "label": "Symbol",
+        "field": "symbol",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "order_role",
+        "label": "Role",
+        "field": "order_role",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "order_side",
+        "label": "Side",
+        "field": "order_side",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "order_type",
+        "label": "Type",
+        "field": "order_type",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "quantity",
+        "label": "Qty",
+        "field": "quantity",
+        "align": "right",
+        "sortable": True,
+    },
+    {
+        "name": "price_display",
+        "label": "Price / Fill",
+        "field": "price_display",
+        "align": "right",
+        "sortable": False,
+    },
+    {
+        "name": "terminal_status",
+        "label": "Status",
+        "field": "terminal_status",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "lifetime_label",
+        "label": "Lifetime",
+        "field": "lifetime_label",
+        "align": "right",
+        "sortable": True,
+    },
+    {
+        "name": "trade_id",
+        "label": "Trade ID",
+        "field": "trade_id",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "client_order_id",
+        "label": "Order ID",
+        "field": "client_order_id",
+        "align": "left",
+        "sortable": True,
+    },
+]
+
+LIFETIME_STEP_COLUMNS: list[dict[str, Any]] = [
+    {"name": "seq", "label": "Seq", "field": "seq", "align": "right", "sortable": True},
+    {
+        "name": "status_label",
+        "label": "Stage",
+        "field": "status_label",
+        "align": "left",
+        "sortable": False,
+    },
+    {
+        "name": "timestamp_et",
+        "label": "Time (ET)",
+        "field": "timestamp_et",
+        "align": "left",
+        "sortable": False,
+    },
+    {
+        "name": "delta_label",
+        "label": "+Δ Prev",
+        "field": "delta_label",
+        "align": "right",
+        "sortable": False,
+    },
+    {
+        "name": "elapsed_label",
+        "label": "+Elapsed",
+        "field": "elapsed_label",
+        "align": "right",
+        "sortable": False,
+    },
+    {
+        "name": "summary",
+        "label": "Details",
+        "field": "summary",
+        "align": "left",
+        "sortable": False,
+    },
+]
+
 
 def _grouped_event_type_options(available_counts: dict[str, int]) -> dict[str, str]:
     """Build ordered select options grouped by EventCategory with counts."""
@@ -113,6 +241,19 @@ class EventsState:
         self.selected_date_et: str | None = None
         self.search_query: str = ""
         self.trace_filter: TraceFilter | None = None
+
+        self.all_orders: list[OrderSummary] = []
+        self.orders_by_id: dict[str, OrderSummary] = {}
+        self.orders_by_trade: dict[str, list[OrderSummary]] = {}
+        self.positions_by_trade: dict[str, list[TradePositionSpan]] = {}
+        self.filtered_orders: list[OrderSummary] = []
+        self.order_symbol: str | None = None
+        self.order_role: str | None = None
+        self.order_status: str | None = None
+        self.order_side: str | None = None
+        self.order_search: str = ""
+        self.selected_order_id: str | None = None
+        self.show_trade_group: bool = False
 
         self.is_loading: bool = False
         self.load_generation: int = 0
@@ -162,6 +303,18 @@ class EventsState:
         self.selected_date_et = None
         self.search_query = ""
         self.trace_filter = None
+        self.all_orders = []
+        self.orders_by_id = {}
+        self.orders_by_trade = {}
+        self.positions_by_trade = {}
+        self.filtered_orders = []
+        self.order_symbol = None
+        self.order_role = None
+        self.order_status = None
+        self.order_side = None
+        self.order_search = ""
+        self.selected_order_id = None
+        self.show_trade_group = False
 
     def apply_filters(self) -> list[EventRow]:
         self.filtered_rows = filter_event_rows(
@@ -173,6 +326,62 @@ class EventsState:
             trace=self.trace_filter,
         )
         return self.filtered_rows
+
+    def apply_order_filters(self) -> list[OrderSummary]:
+        self.filtered_orders = filter_order_summaries(
+            self.all_orders,
+            symbol=self.order_symbol,
+            role=self.order_role,
+            status=self.order_status,
+            side=self.order_side,
+            search_query=self.order_search,
+        )
+        return self.filtered_orders
+
+
+def _orders_to_table_dicts(orders: Sequence[OrderSummary]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for o in orders:
+        if o.avg_fill_px is not None:
+            px_disp = f"fill {o.avg_fill_px}"
+        elif o.trigger_price is not None:
+            px_disp = f"trig {o.trigger_price}"
+        elif o.order_price is not None:
+            px_disp = o.order_price
+        else:
+            px_disp = "MKT"
+        rows.append(
+            {
+                "client_order_id": o.client_order_id,
+                "trade_id": o.trade_id or "—",
+                "created_at_et": o.created_at_et,
+                "symbol": o.symbol,
+                "order_role": o.order_role,
+                "order_side": o.order_side,
+                "order_type": o.order_type,
+                "quantity": o.quantity,
+                "price_display": px_disp,
+                "terminal_status": o.terminal_status,
+                "lifetime_label": o.lifetime_label,
+                "lifetime_s": o.lifetime_s,
+            }
+        )
+    return rows
+
+
+def _order_steps_to_table_dicts(order: OrderSummary) -> list[dict[str, Any]]:
+    return [
+        {
+            "seq": s.seq,
+            "status_label": s.status_label,
+            "event_type": s.event_type,
+            "timestamp_et": s.timestamp_et,
+            "delta_label": f"+{format_duration(s.delta_s)}",
+            "elapsed_label": f"+{format_duration(s.elapsed_s)}",
+            "summary": s.summary,
+        }
+        for s in order.steps
+    ]
 
 
 def _rows_to_table_dicts(rows: Sequence[EventRow]) -> list[dict[str, Any]]:
@@ -202,6 +411,7 @@ def register_events_page(settings: GuiSettings) -> None:
         # Detail modal callback wires trace buttons directly into in-memory filters
         def _apply_trace(trace: TraceFilter) -> None:
             state.trace_filter = trace
+            view_tabs.set_value(events_tab)
             _refresh_table_and_chips()
             ui.notify(f"Tracing {trace.field}: {trace.value}", type="info")
 
@@ -388,6 +598,199 @@ def register_events_page(settings: GuiSettings) -> None:
             date_select.value = state.selected_date_et
             date_select.update()
 
+            order_symbol_select.options = sorted({o.symbol for o in state.all_orders})
+            order_symbol_select.value = state.order_symbol
+            order_symbol_select.update()
+
+            order_role_select.options = sorted({o.order_role for o in state.all_orders})
+            order_role_select.value = state.order_role
+            order_role_select.update()
+
+            order_status_select.options = sorted(
+                {o.terminal_status for o in state.all_orders}
+            )
+            order_status_select.value = state.order_status
+            order_status_select.update()
+
+            order_side_select.options = sorted(
+                {o.order_side for o in state.all_orders if o.order_side != "—"}
+            )
+            order_side_select.value = state.order_side
+            order_side_select.update()
+
+        def _render_order_lifetime() -> None:
+            order = (
+                state.orders_by_id.get(state.selected_order_id)
+                if state.selected_order_id
+                else None
+            )
+            lifetime_header.clear()
+            if order is None:
+                with lifetime_header:
+                    ui.label("Order Lifetime").classes(
+                        "text-caption font-semibold text-grey-3 uppercase tracking-wide"
+                    )
+                    ui.label("Click any order row above to inspect its lifecycle.").classes(
+                        "text-caption text-grey-5"
+                    )
+                lifetime_plot.update_figure(build_order_lifetime_figure(None))
+                lifetime_steps_table.rows = []
+                lifetime_steps_table.update()
+                return
+
+            siblings = (
+                state.orders_by_trade.get(order.trade_id, [order])
+                if order.trade_id
+                else [order]
+            )
+            pos_spans = (
+                state.positions_by_trade.get(order.trade_id, [])
+                if order.trade_id
+                else []
+            )
+            has_group = len(siblings) > 1 or bool(pos_spans)
+            if not has_group and state.show_trade_group:
+                state.show_trade_group = False
+
+            with lifetime_header:
+                with ui.row().classes("w-full items-center justify-between gap-2 wrap"):
+                    with ui.row().classes("items-center gap-2 wrap"):
+                        ui.label("Order Lifetime").classes(
+                            "text-caption font-semibold text-grey-3 uppercase tracking-wide"
+                        )
+                        ui.badge(order.symbol, color="teal-8").props("outline")
+                        ui.badge(order.order_role, color="blue-grey-7").props("outline")
+                        ui.badge(
+                            order.order_side,
+                            color="green-7" if order.order_side == "BUY" else "red-7",
+                        ).props("outline")
+                        ui.badge(
+                            order.terminal_status,
+                            color=(
+                                "teal-7"
+                                if order.terminal_status == "FILLED"
+                                else (
+                                    "orange-8"
+                                    if order.terminal_status == "CANCELED"
+                                    else "red-7"
+                                    if order.terminal_status in ("REJECTED", "EXPIRED")
+                                    else "blue-7"
+                                )
+                            ),
+                        ).props("outline")
+                        ui.label(
+                            f"{order.client_order_id} · {order.lifetime_label} · {order.event_count} events"
+                        ).classes("text-caption font-mono text-grey-4")
+
+                    with ui.row().classes("items-center gap-2 wrap"):
+                        if has_group:
+                            def _toggle_group(e: Any) -> None:
+                                state.show_trade_group = bool(e.value)
+                                _render_order_lifetime()
+
+                            ui.switch(
+                                "Full Trade Group",
+                                value=state.show_trade_group,
+                                on_change=_toggle_group,
+                            ).props("dense color=primary")
+
+                        def _trace_this_order(coid: str = order.client_order_id) -> None:
+                            _apply_trace(TraceFilter(field="client_order_id", value=coid))
+
+                        ui.button(
+                            "Trace Order in Events",
+                            icon="filter_alt",
+                            on_click=_trace_this_order,
+                        ).props("dense outline no-caps size=sm color=primary")
+
+                        if order.trade_id:
+                            def _trace_this_trade(tid: str = order.trade_id) -> None:
+                                _apply_trace(TraceFilter(field="trade_id", value=tid))
+
+                            ui.button(
+                                "Trace Trade in Events",
+                                icon="account_tree",
+                                on_click=_trace_this_trade,
+                            ).props("dense outline no-caps size=sm color=teal-5")
+
+            lifetime_plot.update_figure(
+                build_order_lifetime_figure(
+                    order,
+                    sibling_orders=siblings,
+                    position_spans=pos_spans,
+                    show_trade_group=state.show_trade_group,
+                )
+            )
+            lifetime_steps_table.rows = _order_steps_to_table_dicts(order)
+            lifetime_steps_table.update()
+
+        def _clear_order_filters() -> None:
+            state.order_symbol = None
+            state.order_role = None
+            state.order_status = None
+            state.order_side = None
+            state.order_search = ""
+            order_symbol_select.value = None
+            order_symbol_select.update()
+            order_role_select.value = None
+            order_role_select.update()
+            order_status_select.value = None
+            order_status_select.update()
+            order_side_select.value = None
+            order_side_select.update()
+            order_search_input.value = ""
+            order_search_input.update()
+            _refresh_orders_view()
+
+        def _refresh_orders_view() -> None:
+            filtered = state.apply_order_filters()
+            orders_table.rows = _orders_to_table_dicts(filtered)
+            orders_table.update()
+
+            if state.all_orders:
+                order_filter_status.set_text(
+                    f"Showing {len(filtered):,} of {len(state.all_orders):,} orders"
+                )
+            else:
+                order_filter_status.set_text("")
+
+            order_kpi_row.clear()
+            with order_kpi_row:
+                filled_cnt = sum(1 for o in filtered if o.terminal_status == "FILLED")
+                canceled_cnt = sum(1 for o in filtered if o.terminal_status == "CANCELED")
+                rejected_cnt = sum(
+                    1 for o in filtered if o.terminal_status in ("REJECTED", "EXPIRED")
+                )
+                avg_life = (
+                    format_duration(
+                        sum(o.lifetime_s for o in filtered) / len(filtered)
+                    )
+                    if filtered
+                    else "—"
+                )
+                for lbl, val, cls in (
+                    ("Orders", f"{len(filtered):,}", "text-grey-2"),
+                    ("Filled", f"{filled_cnt:,}", "text-teal-4"),
+                    ("Canceled", f"{canceled_cnt:,}", "text-orange-4"),
+                    ("Rejected / Expired", f"{rejected_cnt:,}", "text-red-4"),
+                    ("Avg Lifetime", avg_life, "text-grey-3"),
+                ):
+                    with ui.row().classes(
+                        "items-baseline gap-1 px-2 py-1 rounded"
+                    ).style("background-color: #131722; border: 1px solid #262b38;"):
+                        ui.label(f"{lbl}:").classes("text-caption text-grey-5")
+                        ui.label(val).classes(f"text-caption font-mono font-bold {cls}")
+
+            # Keep selection valid or auto-select first filtered order
+            visible_ids = {o.client_order_id for o in filtered}
+            if state.selected_order_id not in visible_ids:
+                state.selected_order_id = filtered[0].client_order_id if filtered else None
+            _render_order_lifetime()
+
+        def _update_tab_labels() -> None:
+            events_tab.props(f'label="Events ({len(state.all_rows):,})"')
+            orders_tab.props(f'label="Orders ({len(state.all_orders):,})"')
+
         def _refresh_cascade_selectors() -> None:
             presets = state.preset_options()
             preset_select.options = presets
@@ -420,6 +823,8 @@ def register_events_page(settings: GuiSettings) -> None:
             funnel_plot.update_figure(build_event_funnel_figure(state.funnel))
             _sync_filter_options()
             _refresh_table_and_chips()
+            _refresh_orders_view()
+            _update_tab_labels()
 
         async def _scan_events_dir() -> None:
             raw_dir = dir_input.value.strip() if dir_input.value else ""
@@ -485,13 +890,32 @@ def register_events_page(settings: GuiSettings) -> None:
                 state.funnel = loaded.funnel
                 state.symbols = loaded.symbols
                 state.dates_et = loaded.dates_et
+                state.all_orders = loaded.orders
+                state.orders_by_id = {o.client_order_id: o for o in loaded.orders}
+                by_trade: dict[str, list[OrderSummary]] = {}
+                for o in loaded.orders:
+                    if o.trade_id:
+                        by_trade.setdefault(o.trade_id, []).append(o)
+                state.orders_by_trade = by_trade
+                state.positions_by_trade = loaded.positions_by_trade
+                state.selected_order_id = (
+                    loaded.orders[0].client_order_id if loaded.orders else None
+                )
+                state.show_trade_group = False
                 state.selected_event_types = []
                 state.selected_symbol = None
                 state.selected_date_et = None
                 state.search_query = ""
                 state.trace_filter = None
+                state.order_symbol = None
+                state.order_role = None
+                state.order_status = None
+                state.order_side = None
+                state.order_search = ""
                 search_input.value = ""
                 search_input.update()
+                order_search_input.value = ""
+                order_search_input.update()
                 _redraw_mission_views()
                 ms = (time.perf_counter() - t0) * 1000.0
                 status_label.set_text(
@@ -545,8 +969,32 @@ def register_events_page(settings: GuiSettings) -> None:
             if isinstance(seq, int) and seq in state.rows_by_seq:
                 detail_dialog.open_for(state.rows_by_seq[seq])
 
+        def _on_order_row_click(e: Any) -> None:
+            args = e.args if hasattr(e, "args") else None
+            if not isinstance(args, (list, tuple)) or len(args) < 2:
+                return
+            row_dict = args[1]
+            if not isinstance(row_dict, dict):
+                return
+            coid = row_dict.get("client_order_id")
+            if isinstance(coid, str) and coid in state.orders_by_id:
+                state.selected_order_id = coid
+                _render_order_lifetime()
+
+        def _on_lifetime_step_click(e: Any) -> None:
+            args = e.args if hasattr(e, "args") else None
+            if not isinstance(args, (list, tuple)) or len(args) < 2:
+                return
+            row_dict = args[1]
+            if not isinstance(row_dict, dict):
+                return
+            seq = row_dict.get("seq")
+            if isinstance(seq, int) and seq in state.rows_by_seq:
+                detail_dialog.open_for(state.rows_by_seq[seq])
+
         async def _on_reload_click() -> None:
-            if state.current_mission() is not None and dir_input.value.strip() == state.events_dir:
+            current_dir = (dir_input.value or "").strip()
+            if state.current_mission() is not None and current_dir == state.events_dir:
                 await _load_selected_mission()
             else:
                 await _scan_events_dir()
@@ -618,140 +1066,305 @@ def register_events_page(settings: GuiSettings) -> None:
 
             # Summary Row: Opportunity Funnel (left) + Clickable Event-Type Breakdown (right)
             with ui.row().classes("w-full gap-2 items-stretch wrap"):
-                with ui.card().classes("viewer-card p-3 flex-1 min-w-[360px]"):
+                with ui.card().classes(
+                    "viewer-card p-3 flex-1 min-w-[360px] h-[324px] flex flex-col"
+                ):
                     ui.label("Opportunity Funnel").classes(
-                        "text-caption font-semibold text-grey-3 uppercase tracking-wide mb-1"
+                        "text-caption font-semibold text-grey-3 uppercase tracking-wide mb-1 shrink-0"
                     )
                     funnel_plot = ui.plotly(
-                        build_event_funnel_figure(state.funnel)
-                    ).classes("w-full")
+                        build_event_funnel_figure(state.funnel, height=260)
+                    ).classes("w-full flex-1 min-h-0")
 
                 with ui.card().classes(
-                    "viewer-card p-3 flex-1 min-w-[320px] max-h-[320px] overflow-y-auto"
+                    "viewer-card p-3 flex-1 min-w-[320px] h-[324px] flex flex-col"
                 ):
                     ui.label("Event Types (Click to Toggle Filter)").classes(
-                        "text-caption font-semibold text-grey-3 uppercase tracking-wide mb-1"
+                        "text-caption font-semibold text-grey-3 uppercase tracking-wide mb-1 shrink-0"
                     )
-                    chips_container = ui.column().classes("w-full gap-1")
+                    chips_container = ui.column().classes(
+                        "w-full gap-1 flex-1 min-h-0 overflow-y-auto pr-1"
+                    )
 
-            # In-Memory Filter Bar
-            with ui.card().classes("viewer-card w-full p-2"):
-                with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
-                    event_type_select = (
-                        ui.select(
-                            options={},
-                            label="Event Types",
-                            multiple=True,
-                            value=[],
-                            on_change=lambda e: (
-                                setattr(
-                                    state,
-                                    "selected_event_types",
-                                    list(e.value) if e.value else [],
-                                ),
-                                _refresh_table_and_chips(),
-                            ),
+            # View Switcher: Events Stream vs Orders & Order Lifetime
+            with ui.tabs().props(
+                "dense align=left active-color=primary indicator-color=primary no-caps"
+            ).classes("w-full viewer-card px-2") as view_tabs:
+                events_tab = ui.tab("events", label="Events (0)", icon="list_alt")
+                orders_tab = ui.tab("orders", label="Orders (0)", icon="receipt_long")
+
+            with ui.tab_panels(view_tabs, value=events_tab).classes(
+                "w-full bg-transparent p-0"
+            ):
+                with ui.tab_panel(events_tab).classes("w-full p-0 flex flex-col gap-2"):
+                    # In-Memory Filter Bar
+                    with ui.card().classes("viewer-card w-full p-2"):
+                        with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
+                            event_type_select = (
+                                ui.select(
+                                    options={},
+                                    label="Event Types",
+                                    multiple=True,
+                                    value=[],
+                                    on_change=lambda e: (
+                                        setattr(
+                                            state,
+                                            "selected_event_types",
+                                            list(e.value) if e.value else [],
+                                        ),
+                                        _refresh_table_and_chips(),
+                                    ),
+                                )
+                                .props(
+                                    "dense outlined stack-label options-dense use-chips clearable"
+                                )
+                                .classes("w-72")
+                            )
+
+                            symbol_select = (
+                                ui.select(
+                                    options=[],
+                                    label="Symbol",
+                                    value=None,
+                                    on_change=lambda e: (
+                                        setattr(state, "selected_symbol", e.value),
+                                        _refresh_table_and_chips(),
+                                    ),
+                                )
+                                .props("dense outlined stack-label options-dense clearable")
+                                .classes("w-36")
+                            )
+
+                            date_select = (
+                                ui.select(
+                                    options=[],
+                                    label="Date (ET)",
+                                    value=None,
+                                    on_change=lambda e: (
+                                        setattr(state, "selected_date_et", e.value),
+                                        _refresh_table_and_chips(),
+                                    ),
+                                )
+                                .props("dense outlined stack-label options-dense clearable")
+                                .classes("w-36")
+                            )
+
+                            search_input = (
+                                ui.input(
+                                    placeholder="Search symbol, ID, or payload...",
+                                    value="",
+                                    on_change=lambda e: (
+                                        setattr(state, "search_query", e.value or ""),
+                                        _refresh_table_and_chips(),
+                                    ),
+                                )
+                                .props("dense outlined clearable")
+                                .classes("flex-1 min-w-[200px]")
+                            )
+
+                            ui.button(
+                                "Clear", icon="clear_all", on_click=_clear_all_filters
+                            ).props("dense outline no-caps")
+
+                            filter_status = ui.label("").classes("text-caption text-grey-4")
+
+                        trace_row = ui.row().classes("w-full items-center gap-2 mt-2")
+                        trace_row.set_visibility(False)
+
+                    # Empty / Status Banner
+                    with ui.row().classes(
+                        "viewer-card w-full px-3 py-2 items-center justify-between"
+                    ) as empty_banner:
+                        empty_banner_label = ui.label("").classes("text-caption text-grey-4")
+                        clear_empty_btn = ui.button(
+                            "Clear filters", on_click=_clear_all_filters
+                        ).props("dense outline no-caps size=sm color=primary")
+                        clear_empty_btn.set_visibility(False)
+
+                    # Events Table (default 50 rows/page, clickable rows)
+                    with ui.card().classes("viewer-card w-full p-2"):
+                        events_table = (
+                            ui.table(
+                                columns=TABLE_COLUMNS,
+                                rows=[],
+                                row_key="seq",
+                                pagination={
+                                    "rowsPerPage": 50,
+                                    "sortBy": "seq",
+                                    "descending": False,
+                                },
+                            )
+                            .props(
+                                f'dense flat dark virtual-scroll '
+                                f':rows-per-page-options="{ROWS_PER_PAGE_OPTIONS}"'
+                            )
+                            .classes("w-full cursor-pointer")
                         )
-                        .props(
-                            "dense outlined stack-label options-dense use-chips clearable"
+                        events_table.add_slot(
+                            "body-cell-event_type",
+                            """
+                            <q-td :props="props">
+                              <q-badge
+                                :color="props.row.category === 'funnel' ? 'teal-7' : (props.row.category === 'order' ? 'blue-7' : (props.row.category === 'position' ? 'amber-8' : 'grey-7'))"
+                                outline
+                                class="font-mono"
+                              >
+                                {{ props.value }}
+                              </q-badge>
+                            </q-td>
+                            """,
                         )
-                        .classes("w-72")
-                    )
+                        events_table.on("rowClick", _on_table_row_click)
 
-                    symbol_select = (
-                        ui.select(
-                            options=[],
-                            label="Symbol",
-                            value=None,
-                            on_change=lambda e: (
-                                setattr(state, "selected_symbol", e.value),
-                                _refresh_table_and_chips(),
-                            ),
+                with ui.tab_panel(orders_tab).classes("w-full p-0 flex flex-col gap-2"):
+                    # Order Filter Bar
+                    with ui.card().classes("viewer-card w-full p-2"):
+                        with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
+                            order_symbol_select = (
+                                ui.select(
+                                    options=[],
+                                    label="Symbol",
+                                    value=None,
+                                    on_change=lambda e: (
+                                        setattr(state, "order_symbol", e.value),
+                                        _refresh_orders_view(),
+                                    ),
+                                )
+                                .props("dense outlined stack-label options-dense clearable")
+                                .classes("w-32")
+                            )
+
+                            order_role_select = (
+                                ui.select(
+                                    options=[],
+                                    label="Role",
+                                    value=None,
+                                    on_change=lambda e: (
+                                        setattr(state, "order_role", e.value),
+                                        _refresh_orders_view(),
+                                    ),
+                                )
+                                .props("dense outlined stack-label options-dense clearable")
+                                .classes("w-36")
+                            )
+
+                            order_status_select = (
+                                ui.select(
+                                    options=[],
+                                    label="Status",
+                                    value=None,
+                                    on_change=lambda e: (
+                                        setattr(state, "order_status", e.value),
+                                        _refresh_orders_view(),
+                                    ),
+                                )
+                                .props("dense outlined stack-label options-dense clearable")
+                                .classes("w-40")
+                            )
+
+                            order_side_select = (
+                                ui.select(
+                                    options=[],
+                                    label="Side",
+                                    value=None,
+                                    on_change=lambda e: (
+                                        setattr(state, "order_side", e.value),
+                                        _refresh_orders_view(),
+                                    ),
+                                )
+                                .props("dense outlined stack-label options-dense clearable")
+                                .classes("w-28")
+                            )
+
+                            order_search_input = (
+                                ui.input(
+                                    placeholder="Search order ID, trade ID, symbol, reason...",
+                                    value="",
+                                    on_change=lambda e: (
+                                        setattr(state, "order_search", e.value or ""),
+                                        _refresh_orders_view(),
+                                    ),
+                                )
+                                .props("dense outlined clearable")
+                                .classes("flex-1 min-w-[200px]")
+                            )
+
+                            ui.button(
+                                "Clear", icon="clear_all", on_click=_clear_order_filters
+                            ).props("dense outline no-caps")
+
+                            order_filter_status = ui.label("").classes(
+                                "text-caption text-grey-4"
+                            )
+
+                        order_kpi_row = ui.row().classes("w-full items-center gap-2 mt-2 wrap")
+
+                    # Orders Table
+                    with ui.card().classes("viewer-card w-full p-2"):
+                        orders_table = (
+                            ui.table(
+                                columns=ORDER_TABLE_COLUMNS,
+                                rows=[],
+                                row_key="client_order_id",
+                                pagination={
+                                    "rowsPerPage": 25,
+                                    "sortBy": "created_at_et",
+                                    "descending": False,
+                                },
+                            )
+                            .props(
+                                f'dense flat dark virtual-scroll '
+                                f':rows-per-page-options="{ROWS_PER_PAGE_OPTIONS}"'
+                            )
+                            .classes("w-full cursor-pointer")
                         )
-                        .props("dense outlined stack-label options-dense clearable")
-                        .classes("w-36")
-                    )
-
-                    date_select = (
-                        ui.select(
-                            options=[],
-                            label="Date (ET)",
-                            value=None,
-                            on_change=lambda e: (
-                                setattr(state, "selected_date_et", e.value),
-                                _refresh_table_and_chips(),
-                            ),
+                        orders_table.add_slot(
+                            "body-cell-order_side",
+                            """
+                            <q-td :props="props">
+                              <q-badge
+                                :color="props.value === 'BUY' ? 'green-7' : (props.value === 'SELL' ? 'red-7' : 'grey-7')"
+                                outline
+                                class="font-mono"
+                              >
+                                {{ props.value }}
+                              </q-badge>
+                            </q-td>
+                            """,
                         )
-                        .props("dense outlined stack-label options-dense clearable")
-                        .classes("w-36")
-                    )
-
-                    search_input = (
-                        ui.input(
-                            placeholder="Search symbol, ID, or payload...",
-                            value="",
-                            on_change=lambda e: (
-                                setattr(state, "search_query", e.value or ""),
-                                _refresh_table_and_chips(),
-                            ),
+                        orders_table.add_slot(
+                            "body-cell-terminal_status",
+                            """
+                            <q-td :props="props">
+                              <q-badge
+                                :color="props.value === 'FILLED' ? 'teal-7' : (props.value === 'CANCELED' ? 'orange-8' : ((props.value === 'REJECTED' || props.value === 'EXPIRED') ? 'red-7' : 'blue-7'))"
+                                outline
+                                class="font-mono"
+                              >
+                                {{ props.value }}
+                              </q-badge>
+                            </q-td>
+                            """,
                         )
-                        .props("dense outlined clearable")
-                        .classes("flex-1 min-w-[200px]")
-                    )
+                        orders_table.on("rowClick", _on_order_row_click)
 
-                    ui.button(
-                        "Clear", icon="clear_all", on_click=_clear_all_filters
-                    ).props("dense outline no-caps")
-
-                    filter_status = ui.label("").classes("text-caption text-grey-4")
-
-                trace_row = ui.row().classes("w-full items-center gap-2 mt-2")
-                trace_row.set_visibility(False)
-
-            # Empty / Status Banner
-            with ui.row().classes(
-                "viewer-card w-full px-3 py-2 items-center justify-between"
-            ) as empty_banner:
-                empty_banner_label = ui.label("").classes("text-caption text-grey-4")
-                clear_empty_btn = ui.button(
-                    "Clear filters", on_click=_clear_all_filters
-                ).props("dense outline no-caps size=sm color=primary")
-                clear_empty_btn.set_visibility(False)
-
-            # Events Table (default 50 rows/page, clickable rows)
-            with ui.card().classes("viewer-card w-full p-2"):
-                events_table = (
-                    ui.table(
-                        columns=TABLE_COLUMNS,
-                        rows=[],
-                        row_key="seq",
-                        pagination={
-                            "rowsPerPage": 50,
-                            "sortBy": "seq",
-                            "descending": False,
-                        },
-                    )
-                    .props(
-                        f'dense flat dark virtual-scroll '
-                        f':rows-per-page-options="{ROWS_PER_PAGE_OPTIONS}"'
-                    )
-                    .classes("w-full cursor-pointer")
-                )
-                events_table.add_slot(
-                    "body-cell-event_type",
-                    """
-                    <q-td :props="props">
-                      <q-badge
-                        :color="props.row.category === 'funnel' ? 'teal-7' : (props.row.category === 'order' ? 'blue-7' : (props.row.category === 'position' ? 'amber-8' : 'grey-7'))"
-                        outline
-                        class="font-mono"
-                      >
-                        {{ props.value }}
-                      </q-badge>
-                    </q-td>
-                    """,
-                )
-                events_table.on("rowClick", _on_table_row_click)
+                    # Inline Order Lifetime Visualizer
+                    with ui.card().classes("viewer-card w-full p-3 gap-2"):
+                        lifetime_header = ui.column().classes("w-full gap-1")
+                        lifetime_plot = ui.plotly(
+                            build_order_lifetime_figure(None)
+                        ).classes("w-full")
+                        lifetime_steps_table = (
+                            ui.table(
+                                columns=LIFETIME_STEP_COLUMNS,
+                                rows=[],
+                                row_key="seq",
+                                pagination={"rowsPerPage": 0},
+                            )
+                            .props("dense flat dark hide-bottom")
+                            .classes("w-full cursor-pointer")
+                        )
+                        lifetime_steps_table.on("rowClick", _on_lifetime_step_click)
 
         # Initial render (always unselected)
         _refresh_cascade_selectors()

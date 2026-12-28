@@ -17,7 +17,13 @@ from event.schemas import (
     MissionStartedPayload,
     OpportunityDropStage,
     OpportunityDroppedPayload,
+    OrderAcceptedPayload,
+    OrderCanceledPayload,
+    OrderCreatedPayload,
     OrderFilledPayload,
+    OrderPartiallyFilledPayload,
+    OrderRejectedPayload,
+    OrderSubmittedPayload,
     PositionClosedPayload,
     PositionOpenedPayload,
     PreOrderValidatedPayload,
@@ -25,9 +31,13 @@ from event.schemas import (
 )
 from event.store import ParquetEventStore
 from gui.components.event_funnel import build_event_funnel_figure
+from gui.components.order_lifetime import build_order_lifetime_figure
 from gui.event_loader import (
+    build_order_summaries,
     discover_missions,
     filter_event_rows,
+    filter_order_summaries,
+    format_duration,
     format_et_timestamp,
     format_utc_timestamp,
     load_mission_events,
@@ -300,3 +310,292 @@ class TestEventFunnelFigure(unittest.TestCase):
         self.assertEqual(bar_trace["type"], "bar")
         self.assertEqual(len(bar_trace["x"]), 8)
         self.assertEqual(len(bar_trace["y"]), 8)
+
+
+def _sample_bracket_envelopes() -> list[EventEnvelope]:
+    """Parent entry + child stop + forced close + rejected order."""
+    t0 = datetime.datetime(2026, 1, 7, 15, 33, 2, tzinfo=datetime.timezone.utc)
+    t1 = datetime.datetime(2026, 1, 7, 18, 19, 4, tzinfo=datetime.timezone.utc)
+    t2 = datetime.datetime(2026, 1, 7, 18, 25, 0, tzinfo=datetime.timezone.utc)
+    return [
+        # Parent order (instant fill)
+        EventEnvelope(
+            seq=10,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_CREATED,
+            timestamp_utc=t0,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-parent",
+            payload=OrderCreatedPayload(
+                order_role="parent",
+                order_side="BUY",
+                order_type="MARKET",
+                quantity=Decimal("9"),
+                price=Decimal("84.41"),
+                child_order_id="O-child",
+            ),
+        ),
+        EventEnvelope(
+            seq=11,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_SUBMITTED,
+            timestamp_utc=t0,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-parent",
+            payload=OrderSubmittedPayload(status="SUBMITTED"),
+        ),
+        EventEnvelope(
+            seq=12,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_PARTIALLY_FILLED,
+            timestamp_utc=t0,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-parent",
+            payload=OrderPartiallyFilledPayload(
+                last_px=Decimal("84.40"), last_qty=Decimal("4")
+            ),
+        ),
+        EventEnvelope(
+            seq=13,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_FILLED,
+            timestamp_utc=t0,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-parent",
+            payload=OrderFilledPayload(
+                last_px=Decimal("84.42"),
+                last_qty=Decimal("5"),
+                avg_px=Decimal("84.41"),
+                total_qty=Decimal("9"),
+                commission=Decimal("1"),
+            ),
+        ),
+        # Child stop order (lives ~2h46m then canceled)
+        EventEnvelope(
+            seq=14,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_CREATED,
+            timestamp_utc=t0,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-child",
+            payload=OrderCreatedPayload(
+                order_role="child",
+                order_side="SELL",
+                order_type="STOP_MARKET",
+                quantity=Decimal("9"),
+                trigger_price=Decimal("83.92"),
+                parent_order_id="O-parent",
+            ),
+        ),
+        EventEnvelope(
+            seq=15,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_ACCEPTED,
+            timestamp_utc=t0,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-child",
+            payload=OrderAcceptedPayload(venue_order_id="SIM-1-002"),
+        ),
+        EventEnvelope(
+            seq=16,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.POSITION_OPENED,
+            timestamp_utc=t0,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-parent",
+            position_id="POS-001",
+            payload=PositionOpenedPayload(
+                opening_order_id="O-parent",
+                side="LONG",
+                entry_px=Decimal("84.41"),
+                quantity=Decimal("9"),
+            ),
+        ),
+        EventEnvelope(
+            seq=20,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_CANCELED,
+            timestamp_utc=t1,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-child",
+            payload=OrderCanceledPayload(reason="forced_close"),
+        ),
+        # Forced close order
+        EventEnvelope(
+            seq=21,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_CREATED,
+            timestamp_utc=t1,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-close",
+            payload=OrderCreatedPayload(
+                order_role="forced_close",
+                order_side="SELL",
+                order_type="MARKET",
+                quantity=Decimal("9"),
+                parent_order_id="O-parent",
+                is_forced_close=True,
+            ),
+        ),
+        EventEnvelope(
+            seq=22,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_FILLED,
+            timestamp_utc=t1,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-close",
+            payload=OrderFilledPayload(
+                last_px=Decimal("85.13"),
+                last_qty=Decimal("9"),
+                avg_px=Decimal("85.13"),
+                total_qty=Decimal("9"),
+                commission=Decimal("1"),
+            ),
+        ),
+        EventEnvelope(
+            seq=23,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.POSITION_CLOSED,
+            timestamp_utc=t1,
+            symbol="A.SIM",
+            trade_id="O-parent",
+            client_order_id="O-parent",
+            position_id="POS-001",
+            payload=PositionClosedPayload(
+                opening_order_id="O-parent",
+                closing_order_id="O-close",
+                entry_px=Decimal("84.41"),
+                exit_px=Decimal("85.13"),
+                realized_pnl=Decimal("4.48"),
+                mae=Decimal("-0.18"),
+                mfe=Decimal("7.47"),
+                duration_s=9962.0,
+            ),
+        ),
+        # Rejected order on another symbol
+        EventEnvelope(
+            seq=30,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_CREATED,
+            timestamp_utc=t2,
+            symbol="AAPL.SIM",
+            trade_id="O-rej",
+            client_order_id="O-rej",
+            payload=OrderCreatedPayload(
+                order_role="parent",
+                order_side="BUY",
+                order_type="LIMIT",
+                quantity=Decimal("5"),
+                price=Decimal("150.00"),
+            ),
+        ),
+        EventEnvelope(
+            seq=31,
+            run_id="r1",
+            mission_id="m1",
+            event_type=EventType.ORDER_REJECTED,
+            timestamp_utc=t2,
+            symbol="AAPL.SIM",
+            trade_id="O-rej",
+            client_order_id="O-rej",
+            payload=OrderRejectedPayload(reason="insufficient_funds"),
+        ),
+    ]
+
+
+class TestOrderSummariesAndLifetime(unittest.TestCase):
+    def test_format_duration(self) -> None:
+        self.assertEqual(format_duration(0.0), "0.0s")
+        self.assertEqual(format_duration(12.34), "12.3s")
+        self.assertEqual(format_duration(125.0), "2m 05s")
+        self.assertEqual(format_duration(9962.0), "2h 46m 02s")
+        self.assertEqual(format_duration(90060.0), "1d 01h 01m")
+
+    def test_build_and_filter_order_summaries(self) -> None:
+        orders, positions_by_trade = build_order_summaries(_sample_bracket_envelopes())
+        self.assertEqual(len(orders), 4)
+        self.assertIn("O-parent", positions_by_trade)
+        self.assertEqual(len(positions_by_trade["O-parent"]), 1)
+        pos = positions_by_trade["O-parent"][0]
+        self.assertEqual(pos.realized_pnl, "4.48")
+        self.assertEqual(pos.position_id, "POS-001")
+
+        by_id = {o.client_order_id: o for o in orders}
+        parent = by_id["O-parent"]
+        self.assertEqual(parent.terminal_status, "FILLED")
+        self.assertEqual(parent.avg_fill_px, "84.41")
+        self.assertEqual(parent.filled_qty, "9")
+        self.assertEqual(parent.lifetime_s, 0.0)
+        self.assertEqual(parent.lifetime_label, "0.0s")
+        self.assertEqual(parent.event_count, 4)
+        self.assertEqual(parent.position_id, "POS-001")
+
+        child = by_id["O-child"]
+        self.assertEqual(child.terminal_status, "CANCELED")
+        self.assertEqual(child.venue_order_id, "SIM-1-002")
+        self.assertEqual(child.reason, "forced_close")
+        self.assertEqual(child.lifetime_s, 9962.0)
+        self.assertEqual(child.lifetime_label, "2h 46m 02s")
+
+        rejected = by_id["O-rej"]
+        self.assertEqual(rejected.terminal_status, "REJECTED")
+        self.assertEqual(rejected.reason, "insufficient_funds")
+
+        # Filters
+        self.assertEqual(
+            len(filter_order_summaries(orders, symbol="A.SIM", status="FILLED")), 2
+        )
+        self.assertEqual(
+            len(filter_order_summaries(orders, role="child", side="SELL")), 1
+        )
+        self.assertEqual(
+            len(filter_order_summaries(orders, search_query="insufficient_funds")), 1
+        )
+
+    def test_build_order_lifetime_figure_states(self) -> None:
+        # Unselected state
+        empty_fig = build_order_lifetime_figure(None).to_dict()
+        self.assertEqual(len(empty_fig["data"]), 0)
+        self.assertTrue(empty_fig["layout"].get("annotations"))
+
+        orders, positions_by_trade = build_order_summaries(_sample_bracket_envelopes())
+        by_id = {o.client_order_id: o for o in orders}
+        siblings = [o for o in orders if o.trade_id == "O-parent"]
+
+        # Single-order instant-fill mode (4 steps at same timestamp -> spread visually)
+        single_fig = build_order_lifetime_figure(by_id["O-parent"]).to_dict()
+        self.assertEqual(len(single_fig["data"]), 1)
+        self.assertEqual(len(single_fig["data"][0]["x"]), 4)
+
+        # Full trade group mode (3 orders + 1 position lane = 4 y categories)
+        group_fig = build_order_lifetime_figure(
+            by_id["O-child"],
+            sibling_orders=siblings,
+            position_spans=positions_by_trade["O-parent"],
+            show_trade_group=True,
+        ).to_dict()
+        y_cats = group_fig["layout"]["yaxis"]["categoryarray"]
+        self.assertEqual(len(y_cats), 4)
+        self.assertGreaterEqual(len(group_fig["data"]), 4)
