@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 from collections import defaultdict, deque
 from decimal import Decimal
 from enum import Enum
@@ -24,11 +25,28 @@ def _json_default(obj: Any) -> Any:
         return obj.isoformat()
     if isinstance(obj, Enum):
         return obj.value
+    if isinstance(obj, (set, frozenset)):
+        return list(obj)
     if isinstance(
         obj, (Decimal, Path, UUID, InstrumentId, ClientOrderId, Money, Price, Quantity)
     ):
         return str(obj)
     raise TypeError(f"Object of type {obj.__class__.__name__} is not JSON serializable")
+
+
+def _normalize_json_keys(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            (k.value if isinstance(k, Enum) else str(k)): _normalize_json_keys(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [_normalize_json_keys(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [_normalize_json_keys(item) for item in obj]
+    if isinstance(obj, (set, frozenset)):
+        return [_normalize_json_keys(item) for item in obj]
+    return obj
 
 
 def _coerce_parquet_value(val: Any) -> Any:
@@ -86,16 +104,14 @@ class EventManager:
                 payload_dict["reference_file_name"] = file_name
                 payload_dict["reference_data"] = None
 
-            te["payload"] = json.dumps(payload_dict, default=_json_default)
+            te["payload"] = json.dumps(
+                _normalize_json_keys(payload_dict), default=_json_default
+            )
             records[e.created_at.date()].append(te)
 
         for date, rs in records.items():
             file_name = f"{date}"
             df = pd.DataFrame(rs)
-            existing_path = self._event_path / f"{file_name}.parquet"
-            if existing_path.exists():
-                existing_df = pd.read_parquet(existing_path)
-                df = pd.concat([existing_df, df], ignore_index=True)
             self._save_pandas_dataframe_to_parquet(
                 file_name=file_name, data=df, is_reference_file=False
             )
@@ -103,19 +119,28 @@ class EventManager:
     def _save_pandas_dataframe_to_parquet(
         self, file_name: str, data: pd.DataFrame, is_reference_file: bool
     ) -> None:
-        data_sanitized = self._sanitize_dataframe_for_parquet(data)
+        target_dir = self._reference_path if is_reference_file else self._event_path
+        path = target_dir / f"{file_name}.parquet"
 
-        if is_reference_file:
-            path = self._reference_path / f"{file_name}.parquet"
-        else:
-            path = self._event_path / f"{file_name}.parquet"
+        data_to_write = data
+        if path.exists():
+            existing_df = pd.read_parquet(path)
+            data_to_write = pd.concat([existing_df, data], ignore_index=True)
 
-        data_sanitized.to_parquet(
-            path,
-            engine="pyarrow",
-            compression="snappy",
-            index=False,
-        )
+        data_sanitized = self._sanitize_dataframe_for_parquet(data_to_write)
+        tmp_path = target_dir / f".{file_name}.{os.getpid()}.tmp.parquet"
+        try:
+            data_sanitized.to_parquet(
+                tmp_path,
+                engine="pyarrow",
+                compression="snappy",
+                index=False,
+            )
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def _sanitize_dataframe_for_parquet(self, data: pd.DataFrame) -> pd.DataFrame:
         data = data.copy()

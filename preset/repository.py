@@ -40,7 +40,10 @@ def _find_sweeps(
 def _get_at(root: object, path: FieldPath) -> Any:
     obj: Any = root
     for step in path:
-        obj = obj[step] if isinstance(step, int) else getattr(obj, step)
+        if isinstance(obj, dict) or isinstance(step, int):
+            obj = obj[step]
+        else:
+            obj = getattr(obj, step)
     return obj
 
 
@@ -57,7 +60,16 @@ def expand_preset(preset: PresetOutbound) -> list[PresetOutbound]:
         parent_path = sweep_path[:-1]
         sweep_field = sweep_path[-1]
         parent_sample = _get_at(preset, parent_path)
-        if not hasattr(parent_sample, sweep.field_name):
+        if not sweep.values:
+            raise ValueError(
+                f"SweepConfig for '{sweep.field_name}' at path {parent_path} must have at least one value."
+            )
+        if isinstance(parent_sample, dict):
+            if sweep.field_name not in parent_sample:
+                raise ValueError(
+                    f"Sweep target key '{sweep.field_name}' does not exist in dict at path {parent_path}."
+                )
+        elif not hasattr(parent_sample, sweep.field_name):
             raise ValueError(
                 f"Sweep target field '{sweep.field_name}' does not exist on "
                 f"{type(parent_sample).__name__} at path {parent_path}."
@@ -71,10 +83,14 @@ def expand_preset(preset: PresetOutbound) -> list[PresetOutbound]:
         new_root = preset.model_copy(deep=True)
         for parent_path, sweep_field, target_field, value in combo:
             parent = _get_at(new_root, parent_path)
-            setattr(parent, target_field, value)
-            if isinstance(sweep_field, str):
-                setattr(parent, sweep_field, None)
-        results.append(new_root)
+            if isinstance(parent, dict):
+                parent[target_field] = value
+                parent[sweep_field] = None
+            else:
+                setattr(parent, target_field, value)
+                if isinstance(sweep_field, str):
+                    setattr(parent, sweep_field, None)
+        results.append(PresetOutbound.model_validate(new_root.model_dump()))
 
     return results
 

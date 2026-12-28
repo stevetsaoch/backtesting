@@ -36,8 +36,6 @@ class SharedInfo(BaseModel):
 
     trading_rule: TradingRule
     order_ticket_book: dict[ClientOrderId, OrderTicket] = Field(default_factory=dict)
-    config: MissionOutbound
-    report: dict[str, object] | None = None
 
 
 class BacktestingRunner:
@@ -119,10 +117,17 @@ class BacktestingRunner:
                 order_ticket_book: dict[ClientOrderId, OrderTicket] = {}
                 trading_rule = mission_config.trading_rule
                 venue = mission_config.venue
+                prior_balance = self._mission_manager.get_last_completed_balance(
+                    self._run_id, mission_config.name
+                )
+                if prior_balance is not None:
+                    trading_rule.portfolio_info.balance = prior_balance
+                    venue.starting_balances = [
+                        Money(prior_balance, trading_rule.portfolio_info.currency)
+                    ]
                 self._mission_name_shared_info_pair[mission_config.name] = SharedInfo(
                     trading_rule=trading_rule,
                     order_ticket_book=order_ticket_book,
-                    config=mission_config,
                 )
                 self._current_mission = mission_config.mission
             else:
@@ -165,21 +170,36 @@ class BacktestingRunner:
 
                 self._mission_manager.mark_running(self._run_id, mission_config.mission)
                 engine.run()
+                event_manager.save_and_reset()
                 self._save_report(
                     engine=engine,
                     output_dir=self._output_dir,
                     mission=mission_config.mission,
                 )
                 self._mission_manager.mark_completed(
-                    self._run_id, mission_config.mission
+                    self._run_id,
+                    mission_config.mission,
+                    ending_balance=trading_rule.portfolio_info.balance,
                 )
-            except Exception as exc:
-                self._mission_manager.mark_failed(
-                    self._run_id, mission_config.mission, str(exc)
-                )
-                logger.exception(
-                    "Mission {} failed in run {}", mission_config.mission, self._run_id
-                )
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    self._mission_manager.mark_pending(
+                        self._run_id, mission_config.mission
+                    )
+                    logger.warning(
+                        "Mission {} interrupted in run {}; reset to pending.",
+                        mission_config.mission,
+                        self._run_id,
+                    )
+                else:
+                    self._mission_manager.mark_failed(
+                        self._run_id, mission_config.mission, str(exc)
+                    )
+                    logger.exception(
+                        "Mission {} failed in run {}",
+                        mission_config.mission,
+                        self._run_id,
+                    )
                 raise
             finally:
                 engine.dispose()

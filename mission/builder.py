@@ -54,7 +54,17 @@ from trading_signal.schemas import (
     SignalMeta,
     SignalMetaPresetInbound,
 )
-from util import load_class_from_path
+from fee.fee import IbkrTieredFeeConfig, IbkrTieredFeeModel
+
+FEE_MODEL_REGISTRY: dict[str, type[IbkrTieredFeeModel]] = {
+    "fee.fee:IbkrTieredFeeModel": IbkrTieredFeeModel,
+    "ibkr_tiered": IbkrTieredFeeModel,
+}
+
+FEE_CONFIG_REGISTRY: dict[str, type[IbkrTieredFeeConfig]] = {
+    "fee.fee:IbkrTieredFeeConfig": IbkrTieredFeeConfig,
+    "ibkr_tiered": IbkrTieredFeeConfig,
+}
 
 
 class MissionConfigBuilder:
@@ -124,7 +134,7 @@ class MissionConfigBuilder:
             venue=venue,
             catalog=catalog,
             backtesting_config=backtesting_config,
-        ).model_copy(deep=True)
+        )
 
     def mission_build(self, mission_inbound: MissionInbound) -> MissionOutbound:
         return self.build(mission_inbound)
@@ -302,8 +312,18 @@ class MissionConfigBuilder:
         return ManagerConfig.model_validate(preset.model_dump())
 
     def _build_venue_config(self, preset: VenuePresetInbound) -> VenueConfig:
-        fee_model_cls = load_class_from_path(preset.fee_model_path)
-        fee_config_cls = load_class_from_path(preset.fee_model_config_path)
+        fee_model_cls = FEE_MODEL_REGISTRY.get(preset.fee_model_path)
+        if fee_model_cls is None:
+            raise ValueError(
+                f"Unknown fee_model_path {preset.fee_model_path!r}; "
+                f"allowed: {sorted(FEE_MODEL_REGISTRY)}"
+            )
+        fee_config_cls = FEE_CONFIG_REGISTRY.get(preset.fee_model_config_path)
+        if fee_config_cls is None:
+            raise ValueError(
+                f"Unknown fee_model_config_path {preset.fee_model_config_path!r}; "
+                f"allowed: {sorted(FEE_CONFIG_REGISTRY)}"
+            )
         fee_model = fee_model_cls(config=fee_config_cls())
 
         fill_model = FillModel(

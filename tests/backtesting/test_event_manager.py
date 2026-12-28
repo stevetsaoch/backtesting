@@ -8,6 +8,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pandas as pd
+from nautilus_trader.model import InstrumentId
 
 from event.manager import EventManager
 from event.schemas import Event, EventPayload, EventType
@@ -67,12 +68,22 @@ class TestEventManager(unittest.TestCase):
             # Second save on the same date appends instead of overwriting
             ev2 = _DummyEvent(
                 created_at=datetime.datetime(2025, 1, 6, 16, 0, 0),
-                payload=EventPayload(result={"seq": 2}),
+                payload=EventPayload(
+                    result={
+                        InstrumentId.from_str("AAPL.SIM"): {"tags": {"a", "b"}},
+                    },
+                    reference_file_name="ref_one",
+                    reference_data=pd.DataFrame({"a": [3]}),
+                ),
             )
             manager.add(ev2)
             manager.save_and_reset()
             df2 = pd.read_parquet(event_file)
             self.assertEqual(len(df2), 2)
+            # Reference file also merged instead of overwritten
+            ref_file = root / "1" / "references" / "2025-01-06_ref_one.parquet"
+            ref_out = pd.read_parquet(ref_file)
+            self.assertEqual(list(ref_out["a"]), [1, 2, 3])
 
     def test_signal_raw_data_ignores_none_frames(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

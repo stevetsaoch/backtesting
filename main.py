@@ -27,12 +27,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="consolidation_and_breakout_v1",
         help="Preset name registered under preset/presets.",
     )
-    parser.add_argument(
+    run_mode = parser.add_mutually_exclusive_group()
+    run_mode.add_argument(
         "--run-id",
         default=None,
         help="Optional existing run UUID to resume.",
     )
-    parser.add_argument(
+    run_mode.add_argument(
         "--new-run",
         action="store_true",
         help="Create a fresh run instead of resuming the latest active run for --preset.",

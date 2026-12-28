@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import datetime
-import math
-from typing import Any, Literal
+from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from candidate.schemas import RankingConfig, RankingPresetInbound
 from indicator.schemas import (
@@ -83,13 +83,6 @@ class MissionInbound(BaseModel):
     catalog_preset: CatalogPresetInbound
     backtesting_preset: BacktestingPresetInbound
 
-    @field_validator("*", mode="before")
-    @classmethod
-    def nan_to_none(cls, v: Any) -> Any:
-        if isinstance(v, float) and math.isnan(v):
-            return None
-        return v
-
 
 class MissionRecord(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -104,6 +97,7 @@ class MissionRecord(BaseModel):
     data_end_datetime: datetime.datetime
     config: PresetInbound | None = None
     status: MissionStatus = "pending"
+    ending_balance: Decimal | None = None
     error_message: str | None = None
     started_at: datetime.datetime | None = None
     finished_at: datetime.datetime | None = None

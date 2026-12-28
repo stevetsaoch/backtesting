@@ -44,6 +44,13 @@ class TestPresetRegistryAndExpander(unittest.TestCase):
             with self.assertRaises(ValueError):
                 expand_preset(bad)
 
+            empty_sweep = make_test_preset(Path(tmp), with_sweep=False)
+            empty_sweep.indicator_field_presets[0].sweep = SweepConfig(
+                field_name="threshold", values=[]
+            )
+            with self.assertRaises(ValueError):
+                expand_preset(empty_sweep)
+
     def test_registry_cleans_sys_modules_on_import_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             presets_dir = Path(tmp)

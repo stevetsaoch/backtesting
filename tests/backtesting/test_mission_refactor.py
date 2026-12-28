@@ -308,12 +308,47 @@ class TestMissionRefactor(unittest.TestCase):
             third_run_id = mm.prepare_run(preset, new_run=True)
             self.assertNotEqual(third_run_id, second_run_id)
 
-            # Explicit run_id resumes target run; unknown run_id raises ValueError
+            # Explicit run_id resumes target run; unknown run_id or completed run raises ValueError
             self.assertEqual(mm.prepare_run(preset, run_id=second_run_id), second_run_id)
+            with self.assertRaises(ValueError):
+                mm.prepare_run(preset, run_id=run_id)  # already completed
             with self.assertRaises(ValueError):
                 mm.prepare_run(preset, run_id=uuid4())
             with self.assertRaises(ValueError):
                 mm.prepare_run(preset, run_id=second_run_id, new_run=True)
+
+            # Stranded 'running' mission is recovered to 'pending' on resume
+            m_id = store.list_missions(second_run_id, kind="is")[0].mission_id
+            mm.mark_running(second_run_id, m_id)
+            self.assertEqual(store.list_pending_missions(second_run_id), [])
+            mm.prepare_run(preset, run_id=second_run_id)
+            self.assertEqual(len(store.list_pending_missions(second_run_id)), 1)
+
+            # Atomic run creation: failure during symbol lookup leaves no orphaned run
+            class _FailingUniverse:
+                def get_symbols(
+                    self,
+                    start_dt: datetime.datetime | datetime.date,
+                    end_dt: datetime.datetime | datetime.date,
+                ) -> list[str]:
+                    raise RuntimeError("db unavailable")
+
+            mm_fail = MissionManager(
+                store=store,
+                builder=builder,
+                preset_name="p_fail",
+                window_size=1,
+                window_unit="day",
+                is_window_size=1,
+                oos_window_size=1,
+                cycle=1,
+                start_date=datetime.date(2025, 1, 6),
+                universe_provider=_FailingUniverse(),
+                calendar_service=cal_service,
+            )
+            with self.assertRaises(RuntimeError):
+                mm_fail.prepare_run(preset, new_run=True)
+            self.assertIsNone(store.get_latest_active_run("p_fail"))
 
     def test_build_bar_type_str_supports_trade_bid_ask_and_internal(self) -> None:
         self.assertEqual(

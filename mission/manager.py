@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -86,6 +87,22 @@ class MissionManager:
             existing = self._store.get_run(run_id)
             if existing is None:
                 raise ValueError(f"Run '{run_id}' not found in MissionStore.")
+            if existing.preset_name != self._preset_name:
+                raise ValueError(
+                    f"Run '{run_id}' belongs to preset '{existing.preset_name}', "
+                    f"not '{self._preset_name}'."
+                )
+            if existing.status == "completed":
+                raise ValueError(
+                    f"Run '{run_id}' is already completed. Pass --new-run to start a new run."
+                )
+            recovered = self._store.reset_running_missions(existing.run_id)
+            if recovered:
+                logger.warning(
+                    "Recovered {} stranded 'running' mission(s) to 'pending' for run {}",
+                    recovered,
+                    existing.run_id,
+                )
             logger.info(
                 "Resuming explicit run {} for preset '{}'",
                 run_id,
@@ -96,6 +113,20 @@ class MissionManager:
         if not new_run:
             latest = self._store.get_latest_active_run(self._preset_name)
             if latest is not None:
+                if latest.params != self._params:
+                    logger.warning(
+                        "Resuming active run {} with stored params {} (CLI params {} differ).",
+                        latest.run_id,
+                        latest.params,
+                        self._params,
+                    )
+                recovered = self._store.reset_running_missions(latest.run_id)
+                if recovered:
+                    logger.warning(
+                        "Recovered {} stranded 'running' mission(s) to 'pending' for run {}",
+                        recovered,
+                        latest.run_id,
+                    )
                 logger.info(
                     "Resuming latest active run {} for preset '{}'",
                     latest.run_id,
@@ -116,11 +147,9 @@ class MissionManager:
             created_at=now,
             updated_at=now,
         )
-        self._store.create_run(run_record)
 
         expanded = expand_preset(preset)
         indexed_presets = [(idx, p) for idx, p in enumerate(expanded, start=1)]
-        self._store.save_presets(run_id, indexed_presets)
 
         walk_forward_windows = self._generate_walk_forward_windows(
             window_size=self._params.window_size,
@@ -131,6 +160,14 @@ class MissionManager:
             oos_window_size=self._params.oos_window_size,
         )
 
+        symbols_by_window: dict[Window, list[str]] = {}
+        for windows_by_kind in walk_forward_windows.values():
+            for pair in windows_by_kind["is"]:
+                if pair not in symbols_by_window:
+                    symbols_by_window[pair] = self._universe_provider.get_symbols(
+                        pair[0], pair[1]
+                    )
+
         mission_index = 1
         missions: list[MissionRecord] = []
         oos_missions: list[MissionRecord] = []
@@ -138,7 +175,9 @@ class MissionManager:
         for cycle_key, windows_by_kind in walk_forward_windows.items():
             for preset_index, preset_item in indexed_presets:
                 for pair in windows_by_kind["is"]:
-                    inbound = self._outbound_preset_to_inbound_preset(pair, preset_item)
+                    inbound = self._outbound_preset_to_inbound_preset(
+                        pair, preset_item, symbols=symbols_by_window[pair]
+                    )
                     missions.append(
                         MissionRecord(
                             run_id=run_id,
@@ -172,7 +211,9 @@ class MissionManager:
                 )
                 mission_index += 1
 
-        self._store.save_missions(run_id, missions + oos_missions)
+        self._store.create_run_with_missions(
+            run_record, indexed_presets, missions + oos_missions
+        )
         logger.info(
             "Created run {} for preset '{}' with {} presets, {} IS missions, {} OOS missions",
             run_id,
@@ -194,14 +235,28 @@ class MissionManager:
             mission_inbound = record.to_mission_inbound()
             yield self._builder.build(mission_inbound, symbol_size=symbol_size)
 
+    def mark_pending(self, run_id: UUID, mission_id: str) -> None:
+        self._store.mark_mission_pending(run_id, mission_id)
+
     def mark_running(self, run_id: UUID, mission_id: str) -> None:
         self._store.mark_mission_running(run_id, mission_id)
 
-    def mark_completed(self, run_id: UUID, mission_id: str) -> None:
-        self._store.mark_mission_completed(run_id, mission_id)
+    def mark_completed(
+        self,
+        run_id: UUID,
+        mission_id: str,
+        *,
+        ending_balance: Decimal | None = None,
+    ) -> None:
+        self._store.mark_mission_completed(
+            run_id, mission_id, ending_balance=ending_balance
+        )
 
     def mark_failed(self, run_id: UUID, mission_id: str, error_message: str) -> None:
         self._store.mark_mission_failed(run_id, mission_id, error_message)
+
+    def get_last_completed_balance(self, run_id: UUID, name: str) -> Decimal | None:
+        return self._store.get_last_completed_balance(run_id, name)
 
     def finalize_run_if_done(self, run_id: UUID) -> bool:
         if not self._store.has_unfinished_missions(run_id, kind="is"):
@@ -211,7 +266,11 @@ class MissionManager:
         return False
 
     def _outbound_preset_to_inbound_preset(
-        self, window_pair: Window, preset: PresetOutbound
+        self,
+        window_pair: Window,
+        preset: PresetOutbound,
+        *,
+        symbols: list[str] | None = None,
     ) -> PresetInbound:
         catalog_preset = preset.catalog_preset
         warmup_data_delta_preset = WarmupDataDatetimeDeltaPresetInbound.model_validate(
@@ -219,10 +278,14 @@ class MissionManager:
         )
 
         start, end = window_pair
-        symbols = self._universe_provider.get_symbols(start, end)
+        resolved_symbols = (
+            symbols
+            if symbols is not None
+            else self._universe_provider.get_symbols(start, end)
+        )
         in_catalog_preset = CatalogPresetInbound(
             warmup_data_delta_preset=warmup_data_delta_preset,
-            symbols=symbols,
+            symbols=resolved_symbols,
             catalog_path=catalog_preset.catalog_path,
             bar_presets=[
                 BarPresetInbound.model_validate(bpo.model_dump())

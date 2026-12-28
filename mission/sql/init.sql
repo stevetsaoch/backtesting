@@ -31,11 +31,15 @@ CREATE TABLE IF NOT EXISTS backtesting.missions (
     config_json          JSONB NULL,
     status               TEXT NOT NULL DEFAULT 'pending'
                          CHECK (status IN ('pending', 'running', 'completed', 'failed')),
+    ending_balance       NUMERIC NULL,
     error_message        TEXT NULL,
     started_at           TIMESTAMP WITHOUT TIME ZONE NULL,
     finished_at          TIMESTAMP WITHOUT TIME ZONE NULL,
     PRIMARY KEY (run_id, mission_id)
 );
+
+ALTER TABLE backtesting.missions
+    ADD COLUMN IF NOT EXISTS ending_balance NUMERIC NULL;
 
 CREATE INDEX IF NOT EXISTS idx_missions_run_kind_status
     ON backtesting.missions (run_id, kind, status);

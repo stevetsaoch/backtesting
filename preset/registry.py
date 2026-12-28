@@ -87,8 +87,11 @@ class PresetRegistry:
         try:
             spec.loader.exec_module(module)
         except Exception as exc:
+            raise ImportError(
+                f"Error while loading preset file {py_file}: {exc}"
+            ) from exc
+        finally:
             sys.modules.pop(module_name, None)
-            raise ImportError(f"Error while loading preset file {py_file}: {exc}") from exc
 
         return module
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID
@@ -34,6 +35,13 @@ def _mission_sort_key(mission_id: str) -> tuple[int, int | str]:
 class MissionStore(Protocol):
     def init_schema(self) -> None: ...
 
+    def create_run_with_missions(
+        self,
+        run: RunRecord,
+        presets: list[tuple[int, PresetOutbound]],
+        missions: list[MissionRecord],
+    ) -> None: ...
+
     def create_run(self, run: RunRecord) -> None: ...
 
     def get_run(self, run_id: UUID) -> RunRecord | None: ...
@@ -56,13 +64,27 @@ class MissionStore(Protocol):
         self, run_id: UUID, *, kind: MissionKind = "is"
     ) -> list[MissionRecord]: ...
 
+    def reset_running_missions(self, run_id: UUID) -> int: ...
+
+    def mark_mission_pending(self, run_id: UUID, mission_id: str) -> None: ...
+
     def mark_mission_running(self, run_id: UUID, mission_id: str) -> None: ...
 
-    def mark_mission_completed(self, run_id: UUID, mission_id: str) -> None: ...
+    def mark_mission_completed(
+        self,
+        run_id: UUID,
+        mission_id: str,
+        *,
+        ending_balance: Decimal | None = None,
+    ) -> None: ...
 
     def mark_mission_failed(
         self, run_id: UUID, mission_id: str, error_message: str
     ) -> None: ...
+
+    def get_last_completed_balance(
+        self, run_id: UUID, name: str
+    ) -> Decimal | None: ...
 
     def has_unfinished_missions(
         self, run_id: UUID, *, kind: MissionKind = "is"
@@ -84,6 +106,49 @@ class PostgresMissionStore:
         ddl_bytes = self._sql_path.read_bytes()
         with self._pool.transaction() as conn:
             conn.execute(ddl_bytes)
+
+    def create_run_with_missions(
+        self,
+        run: RunRecord,
+        presets: list[tuple[int, PresetOutbound]],
+        missions: list[MissionRecord],
+    ) -> None:
+        with self._pool.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO backtesting.runs (
+                    run_id, preset_name, params_json, status, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    run.run_id,
+                    run.preset_name,
+                    Jsonb(run.params.model_dump(mode="json")),
+                    run.status,
+                    run.created_at,
+                    run.updated_at,
+                ),
+            )
+            if presets:
+                preset_rows = [
+                    (run.run_id, idx, Jsonb(preset.model_dump(mode="json")))
+                    for idx, preset in presets
+                ]
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO backtesting.presets (run_id, preset_index, config_json)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (run_id, preset_index)
+                        DO UPDATE SET config_json = EXCLUDED.config_json
+                        """,
+                        preset_rows,
+                    )
+            if missions:
+                mission_rows = self._serialize_mission_rows(run.run_id, missions)
+                with conn.cursor() as cur:
+                    cur.executemany(self._UPSERT_MISSION_SQL, mission_rows)
 
     def create_run(self, run: RunRecord) -> None:
         with self._pool.transaction() as conn:
@@ -167,10 +232,34 @@ class PostgresMissionStore:
             for row in rows
         }
 
-    def save_missions(self, run_id: UUID, missions: list[MissionRecord]) -> None:
-        if not missions:
-            return
-        rows = [
+    _UPSERT_MISSION_SQL = """
+        INSERT INTO backtesting.missions (
+            run_id, mission_id, name, cycle, kind, preset_index,
+            data_start_datetime, data_end_datetime, config_json,
+            status, ending_balance, error_message, started_at, finished_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (run_id, mission_id)
+        DO UPDATE SET
+            name = EXCLUDED.name,
+            cycle = EXCLUDED.cycle,
+            kind = EXCLUDED.kind,
+            preset_index = EXCLUDED.preset_index,
+            data_start_datetime = EXCLUDED.data_start_datetime,
+            data_end_datetime = EXCLUDED.data_end_datetime,
+            config_json = EXCLUDED.config_json,
+            status = EXCLUDED.status,
+            ending_balance = EXCLUDED.ending_balance,
+            error_message = EXCLUDED.error_message,
+            started_at = EXCLUDED.started_at,
+            finished_at = EXCLUDED.finished_at
+    """
+
+    @staticmethod
+    def _serialize_mission_rows(
+        run_id: UUID, missions: list[MissionRecord]
+    ) -> list[tuple[Any, ...]]:
+        return [
             (
                 run_id,
                 m.mission_id,
@@ -182,38 +271,21 @@ class PostgresMissionStore:
                 m.data_end_datetime,
                 Jsonb(m.config.model_dump(mode="json")) if m.config is not None else None,
                 m.status,
+                m.ending_balance,
                 m.error_message,
                 m.started_at,
                 m.finished_at,
             )
             for m in missions
         ]
+
+    def save_missions(self, run_id: UUID, missions: list[MissionRecord]) -> None:
+        if not missions:
+            return
+        rows = self._serialize_mission_rows(run_id, missions)
         with self._pool.transaction() as conn:
             with conn.cursor() as cur:
-                cur.executemany(
-                    """
-                    INSERT INTO backtesting.missions (
-                        run_id, mission_id, name, cycle, kind, preset_index,
-                        data_start_datetime, data_end_datetime, config_json,
-                        status, error_message, started_at, finished_at
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (run_id, mission_id)
-                    DO UPDATE SET
-                        name = EXCLUDED.name,
-                        cycle = EXCLUDED.cycle,
-                        kind = EXCLUDED.kind,
-                        preset_index = EXCLUDED.preset_index,
-                        data_start_datetime = EXCLUDED.data_start_datetime,
-                        data_end_datetime = EXCLUDED.data_end_datetime,
-                        config_json = EXCLUDED.config_json,
-                        status = EXCLUDED.status,
-                        error_message = EXCLUDED.error_message,
-                        started_at = EXCLUDED.started_at,
-                        finished_at = EXCLUDED.finished_at
-                    """,
-                    rows,
-                )
+                cur.executemany(self._UPSERT_MISSION_SQL, rows)
 
     def list_missions(
         self, run_id: UUID, *, kind: MissionKind | None = None
@@ -224,7 +296,7 @@ class PostgresMissionStore:
                     """
                     SELECT run_id, mission_id, name, cycle, kind, preset_index,
                            data_start_datetime, data_end_datetime, config_json,
-                           status, error_message, started_at, finished_at
+                           status, ending_balance, error_message, started_at, finished_at
                     FROM backtesting.missions
                     WHERE run_id = %s
                     """,
@@ -235,7 +307,7 @@ class PostgresMissionStore:
                     """
                     SELECT run_id, mission_id, name, cycle, kind, preset_index,
                            data_start_datetime, data_end_datetime, config_json,
-                           status, error_message, started_at, finished_at
+                           status, ending_balance, error_message, started_at, finished_at
                     FROM backtesting.missions
                     WHERE run_id = %s AND kind = %s
                     """,
@@ -253,7 +325,7 @@ class PostgresMissionStore:
                 """
                 SELECT run_id, mission_id, name, cycle, kind, preset_index,
                        data_start_datetime, data_end_datetime, config_json,
-                       status, error_message, started_at, finished_at
+                       status, ending_balance, error_message, started_at, finished_at
                 FROM backtesting.missions
                 WHERE run_id = %s
                   AND kind = %s
@@ -264,6 +336,29 @@ class PostgresMissionStore:
         records = [self._row_to_mission(row) for row in rows]
         records.sort(key=lambda m: _mission_sort_key(m.mission_id))
         return records
+
+    def reset_running_missions(self, run_id: UUID) -> int:
+        with self._pool.transaction() as conn:
+            cur = conn.execute(
+                """
+                UPDATE backtesting.missions
+                SET status = 'pending', started_at = NULL
+                WHERE run_id = %s AND status = 'running'
+                """,
+                (run_id,),
+            )
+            return int(cur.rowcount) if cur.rowcount is not None and cur.rowcount > 0 else 0
+
+    def mark_mission_pending(self, run_id: UUID, mission_id: str) -> None:
+        with self._pool.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE backtesting.missions
+                SET status = 'pending', started_at = NULL
+                WHERE run_id = %s AND mission_id = %s
+                """,
+                (run_id, mission_id),
+            )
 
     def mark_mission_running(self, run_id: UUID, mission_id: str) -> None:
         now = _utc_now_naive()
@@ -277,16 +372,25 @@ class PostgresMissionStore:
                 (now, run_id, mission_id),
             )
 
-    def mark_mission_completed(self, run_id: UUID, mission_id: str) -> None:
+    def mark_mission_completed(
+        self,
+        run_id: UUID,
+        mission_id: str,
+        *,
+        ending_balance: Decimal | None = None,
+    ) -> None:
         now = _utc_now_naive()
         with self._pool.transaction() as conn:
             conn.execute(
                 """
                 UPDATE backtesting.missions
-                SET status = 'completed', finished_at = %s, error_message = NULL
+                SET status = 'completed',
+                    ending_balance = %s,
+                    finished_at = %s,
+                    error_message = NULL
                 WHERE run_id = %s AND mission_id = %s
                 """,
-                (now, run_id, mission_id),
+                (ending_balance, now, run_id, mission_id),
             )
 
     def mark_mission_failed(
@@ -302,6 +406,27 @@ class PostgresMissionStore:
                 """,
                 (now, error_message, run_id, mission_id),
             )
+
+    def get_last_completed_balance(
+        self, run_id: UUID, name: str
+    ) -> Decimal | None:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT mission_id, ending_balance
+                FROM backtesting.missions
+                WHERE run_id = %s
+                  AND name = %s
+                  AND status = 'completed'
+                  AND ending_balance IS NOT NULL
+                """,
+                (run_id, name),
+            ).fetchall()
+        if not rows:
+            return None
+        latest = max(rows, key=lambda r: _mission_sort_key(str(r["mission_id"])))
+        val = latest["ending_balance"]
+        return Decimal(str(val)) if val is not None else None
 
     def has_unfinished_missions(
         self, run_id: UUID, *, kind: MissionKind = "is"
@@ -346,6 +471,7 @@ class PostgresMissionStore:
     @staticmethod
     def _row_to_mission(row: dict[str, Any]) -> MissionRecord:
         config_raw = row["config_json"]
+        eb = row.get("ending_balance")
         return MissionRecord(
             run_id=row["run_id"],
             mission_id=row["mission_id"],
@@ -361,6 +487,7 @@ class PostgresMissionStore:
                 else None
             ),
             status=row["status"],
+            ending_balance=Decimal(str(eb)) if eb is not None else None,
             error_message=row["error_message"],
             started_at=row["started_at"],
             finished_at=row["finished_at"],
@@ -377,6 +504,16 @@ class InMemoryMissionStore:
 
     def init_schema(self) -> None:
         return
+
+    def create_run_with_missions(
+        self,
+        run: RunRecord,
+        presets: list[tuple[int, PresetOutbound]],
+        missions: list[MissionRecord],
+    ) -> None:
+        self.create_run(run)
+        self.save_presets(run.run_id, presets)
+        self.save_missions(run.run_id, missions)
 
     def create_run(self, run: RunRecord) -> None:
         self._runs[run.run_id] = run
@@ -418,9 +555,7 @@ class InMemoryMissionStore:
         self, run_id: UUID, *, kind: MissionKind | None = None
     ) -> list[MissionRecord]:
         bucket = self._missions.get(run_id, {})
-        items = [
-            m for m in bucket.values() if kind is None or m.kind == kind
-        ]
+        items = [m for m in bucket.values() if kind is None or m.kind == kind]
         items.sort(key=lambda m: _mission_sort_key(m.mission_id))
         return items
 
@@ -436,6 +571,25 @@ class InMemoryMissionStore:
         items.sort(key=lambda m: _mission_sort_key(m.mission_id))
         return items
 
+    def reset_running_missions(self, run_id: UUID) -> int:
+        bucket = self._missions.get(run_id, {})
+        count = 0
+        for mid, mission in list(bucket.items()):
+            if mission.status == "running":
+                bucket[mid] = mission.model_copy(
+                    update={"status": "pending", "started_at": None}
+                )
+                count += 1
+        return count
+
+    def mark_mission_pending(self, run_id: UUID, mission_id: str) -> None:
+        bucket = self._missions.get(run_id)
+        if bucket is None or mission_id not in bucket:
+            raise KeyError(f"Mission '{mission_id}' not found in run '{run_id}'.")
+        bucket[mission_id] = bucket[mission_id].model_copy(
+            update={"status": "pending", "started_at": None}
+        )
+
     def mark_mission_running(self, run_id: UUID, mission_id: str) -> None:
         self._update_mission(
             run_id,
@@ -445,11 +599,18 @@ class InMemoryMissionStore:
             error_message=None,
         )
 
-    def mark_mission_completed(self, run_id: UUID, mission_id: str) -> None:
+    def mark_mission_completed(
+        self,
+        run_id: UUID,
+        mission_id: str,
+        *,
+        ending_balance: Decimal | None = None,
+    ) -> None:
         self._update_mission(
             run_id,
             mission_id,
             status="completed",
+            ending_balance=ending_balance,
             finished_at=_utc_now_naive(),
             error_message=None,
         )
@@ -464,6 +625,22 @@ class InMemoryMissionStore:
             finished_at=_utc_now_naive(),
             error_message=error_message,
         )
+
+    def get_last_completed_balance(
+        self, run_id: UUID, name: str
+    ) -> Decimal | None:
+        bucket = self._missions.get(run_id, {})
+        completed = [
+            m
+            for m in bucket.values()
+            if m.name == name
+            and m.status == "completed"
+            and m.ending_balance is not None
+        ]
+        if not completed:
+            return None
+        latest = max(completed, key=lambda m: _mission_sort_key(m.mission_id))
+        return latest.ending_balance
 
     def has_unfinished_missions(
         self, run_id: UUID, *, kind: MissionKind = "is"
@@ -488,6 +665,7 @@ class InMemoryMissionStore:
         *,
         status: MissionStatus,
         error_message: str | None,
+        ending_balance: Decimal | None = None,
         started_at: datetime.datetime | None = None,
         finished_at: datetime.datetime | None = None,
     ) -> None:
@@ -499,6 +677,8 @@ class InMemoryMissionStore:
             "status": status,
             "error_message": error_message,
         }
+        if ending_balance is not None:
+            updates["ending_balance"] = ending_balance
         if started_at is not None:
             updates["started_at"] = started_at
         if finished_at is not None:
