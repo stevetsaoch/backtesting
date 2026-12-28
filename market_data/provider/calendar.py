@@ -96,6 +96,14 @@ class TradingCalendarService:
                 ),
             )
         self._loaded_ranges.append((start_date, end_date))
+        self._loaded_ranges.sort()
+        merged: list[tuple[datetime.date, datetime.date]] = []
+        for s, e in self._loaded_ranges:
+            if merged and s <= merged[-1][1] + datetime.timedelta(days=1):
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        self._loaded_ranges = merged
 
     def preload(self, start_date: datetime.date, end_date: datetime.date) -> None:
         """Warm the in-memory cache for ``[start_date, end_date]``."""

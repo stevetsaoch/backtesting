@@ -47,27 +47,9 @@ class CatalogLoadResult:
     missing_months: list[tuple[str, str, int, int]]
 
 
-def _decode_fixed128_column(col: pa.Array | pa.ChunkedArray, *, signed: bool) -> np.ndarray:
-    """Vectorized decode of Nautilus fixed_size_binary[16] little-endian fixed-point values."""
-    arr = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
-    n = len(arr)
-    if n == 0:
-        return np.empty(0, dtype=np.float64)
-
-    buf = arr.buffers()[1]
-    if buf is None:
-        return np.full(n, np.nan, dtype=np.float64)
-
-    raw_u64 = np.frombuffer(
-        buf, dtype=np.uint64, offset=arr.offset * 16, count=n * 2
-    ).reshape(n, 2)
-    low = raw_u64[:, 0].astype(np.float64)
-    high_dtype = np.int64 if signed else np.uint64
-    high = raw_u64[:, 1].view(high_dtype).astype(np.float64)
-    result = (low + high * _TWO_POW_64) / _FIXED_POINT_SCALE
-    result = np.ascontiguousarray(result, dtype=np.float64)
-    result.setflags(write=True)
-    return result
+from market_data.catalog_codec import (
+    decode_fixed128_column as _decode_fixed128_column,
+)
 
 
 class CatalogBarLoader:

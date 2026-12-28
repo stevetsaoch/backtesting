@@ -6,13 +6,14 @@ from pathlib import Path
 from typing import Literal
 
 import pandas as pd
+from loguru import logger
 from nicegui import run, ui
 
 from gui.bar_loader import filter_session_df, load_bars_df
 from gui.components.plotly_chart import BG_COLOR, PlotlyChart, build_plotly_figure
 from gui.discovery import filter_symbols, list_bar_types
 from gui.models import BarTypeRef
-from gui.settings import GuiSettings, load_settings
+from gui.settings import GuiSettings
 
 
 def _default_date_range() -> tuple[str, str]:
@@ -35,6 +36,7 @@ class ViewerState:
         self.show_volume: bool = True
         self.raw_bars_df: pd.DataFrame = pd.DataFrame()
         self.bars_df: pd.DataFrame = pd.DataFrame()
+        self.load_generation: int = 0
 
     def timeframes_for_symbol(self, symbol: str | None) -> dict[str, str]:
         if not symbol:
@@ -48,10 +50,10 @@ class ViewerState:
 
 def build_ui(settings: GuiSettings) -> None:
     """Register the NiceGUI root page for the fast Plotly viewer."""
-    state = ViewerState(settings)
 
     @ui.page("/")
     def index_page() -> None:
+        state = ViewerState(settings)
         ui.dark_mode().enable()
         ui.colors(primary="#26a69a", secondary="#5dade2", dark=BG_COLOR)
         ui.add_head_html(
@@ -144,10 +146,12 @@ def build_ui(settings: GuiSettings) -> None:
                     ui.label("No data loaded.").classes("text-caption text-grey-5")
                     return
                 o = float(df["open"].iloc[0])
-                h = float(df["high"].max())
-                l = float(df["low"].min())
+                h = float(df["high"].to_numpy(dtype=float).max())
+                l = float(df["low"].to_numpy(dtype=float).min())
                 c = float(df["close"].iloc[-1])
-                v = float(df["volume"].sum())
+                v = float(df["volume"].to_numpy(dtype=float).sum())
+                first_ts = pd.Timestamp(df["timestamp"].iloc[0])
+                last_ts = pd.Timestamp(df["timestamp"].iloc[-1])
                 chg = c - o
                 chg_pct = (chg / o * 100.0) if o else 0.0
                 chg_color = "text-teal-4" if chg >= 0 else "text-red-4"
@@ -161,8 +165,8 @@ def build_ui(settings: GuiSettings) -> None:
                     ("Volume", f"{v:,.0f}", "text-grey-2"),
                     (
                         "Range (ET)",
-                        f"{df['timestamp'].iloc[0].strftime('%Y-%m-%d %H:%M')} → "
-                        f"{df['timestamp'].iloc[-1].strftime('%Y-%m-%d %H:%M')}",
+                        f"{first_ts.strftime('%Y-%m-%d %H:%M')} → "
+                        f"{last_ts.strftime('%Y-%m-%d %H:%M')}",
                         "text-grey-4",
                     ),
                 ]
@@ -223,6 +227,7 @@ def build_ui(settings: GuiSettings) -> None:
                     f"Found {len(refs):,} bar types in {state.catalog_path} ({ms:.0f} ms)"
                 )
             except Exception as exc:
+                logger.exception("Catalog scan failed for {}", state.catalog_path)
                 status_label.set_text(f"Catalog scan failed: {exc}")
                 ui.notify(f"Catalog scan failed: {exc}", type="negative")
 
@@ -230,25 +235,33 @@ def build_ui(settings: GuiSettings) -> None:
             if not state.selected_bar_type:
                 ui.notify("Select a symbol and timeframe first.", type="warning")
                 return
-            status_label.set_text(f"Loading {state.selected_bar_type}...")
+            state.load_generation += 1
+            gen = state.load_generation
+            selected_bt = state.selected_bar_type
+            status_label.set_text(f"Loading {selected_bt}...")
             t0 = time.perf_counter()
             try:
                 raw_df = await run.io_bound(
                     load_bars_df,
                     state.catalog_path,
-                    state.selected_bar_type,
-                    state.start_date,
-                    state.end_date,
+                    selected_bt,
+                    state.start_date or None,
+                    state.end_date or None,
                     None,
                 )
+                if gen != state.load_generation:
+                    return
                 state.raw_bars_df = raw_df
                 state.bars_df = filter_session_df(raw_df, state.session)
                 redraw()
                 ms = (time.perf_counter() - t0) * 1000.0
                 status_label.set_text(
-                    f"Loaded {len(state.bars_df):,} bars ({len(raw_df):,} ETH) in {ms:.1f} ms ({state.selected_bar_type})"
+                    f"Loaded {len(state.bars_df):,} bars ({len(raw_df):,} ETH) in {ms:.1f} ms ({selected_bt})"
                 )
             except Exception as exc:
+                if gen != state.load_generation:
+                    return
+                logger.exception("Bar load failed for {}", selected_bt)
                 status_label.set_text(f"Load failed: {exc}")
                 ui.notify(f"Load failed: {exc}", type="negative")
 

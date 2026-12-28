@@ -199,7 +199,8 @@ def startup_sync_assets(
     if owns_pool:
         pool.open()
     try:
-        init_schema(pool)
+        if owns_pool:
+            init_schema(pool)
         client = TradingClient(
             api_key=ALPACA_CONFIG.api_key,
             secret_key=ALPACA_CONFIG.secret_key,
@@ -221,7 +222,8 @@ def startup_sync_calendar(
     if owns_pool:
         pool.open()
     try:
-        init_schema(pool)
+        if owns_pool:
+            init_schema(pool)
         client = TradingClient(
             api_key=ALPACA_CONFIG.api_key,
             secret_key=ALPACA_CONFIG.secret_key,
@@ -246,7 +248,8 @@ def startup_sync_corporate_actions(
     if owns_pool:
         pool.open()
     try:
-        init_schema(pool)
+        if owns_pool:
+            init_schema(pool)
         client = CorporateActionsClient(
             api_key=ALPACA_CONFIG.api_key,
             secret_key=ALPACA_CONFIG.secret_key,

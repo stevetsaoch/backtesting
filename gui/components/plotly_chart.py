@@ -65,7 +65,7 @@ def build_plotly_figure(
         )
         return fig
 
-    x_vals = _to_naive_et_series(df["timestamp"])
+    x_vals = _to_naive_et_series(pd.Series(df["timestamp"]))
     rows = 2 if show_volume else 1
     row_heights = [0.76, 0.24] if show_volume else [1.0]
 

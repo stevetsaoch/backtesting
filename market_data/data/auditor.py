@@ -597,7 +597,9 @@ class BarDataAuditor:
         indexed = self._bar_index_repo.get_by_symbol(symbol, tf_str)
 
         # 4.2 Discover oldest month & all active months
-        if precomputed_active_months is not None:
+        if precomputed_active_months is not None and (
+            len(precomputed_active_months) > 0 or symbol_status == "inactive"
+        ):
             active_months = list(precomputed_active_months)
         else:
             active_months = self.discover_active_months(
@@ -625,6 +627,7 @@ class BarDataAuditor:
         oldest_ym = active_months[0]
         check_counter = 0
         audit_next_unaudited = False
+        skipped_empty_remote = 0
 
         for year, month in active_months:
             month_start, month_end = month_bounds_utc(year, month)
@@ -653,6 +656,7 @@ class BarDataAuditor:
                     asof=effective_asof,
                 )
                 if remote_df.empty:
+                    skipped_empty_remote += 1
                     continue
                 _write_parquet_atomic(remote_df, canonical_path)
                 for old_path in existing_files:
@@ -685,6 +689,7 @@ class BarDataAuditor:
                     asof=effective_asof,
                 )
                 if remote_df.empty:
+                    skipped_empty_remote += 1
                     continue
                 _write_parquet_atomic(remote_df, canonical_path)
                 for old_path in existing_files:
@@ -734,6 +739,7 @@ class BarDataAuditor:
                     asof=effective_asof,
                 )
                 if remote_df.empty:
+                    skipped_empty_remote += 1
                     continue
                 local_df = pd.read_parquet(canonical_path)
                 is_match, reason = bars_match_first_and_last(local_df, remote_df)
@@ -778,7 +784,7 @@ class BarDataAuditor:
 
         if self._state_repo is not None:
             ts_now = self._local_now_fn()
-            all_months_audited = result.checked == 0
+            all_months_audited = result.checked == 0 and skipped_empty_remote == 0
             inactive_done = (
                 symbol_status == "inactive"
                 and all_months_audited

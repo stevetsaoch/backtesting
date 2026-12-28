@@ -501,10 +501,22 @@ class CatalogDataTransformer:
 
             bars = _bars_from_prepared_df(bars_df, bar_type, instrument)
 
-            for old_file in in_month_files:
-                old_file.unlink(missing_ok=True)
-            self.ensure_instrument(instrument)
-            self._catalog.write_data(bars)
+            backups: list[tuple[Path, Path]] = []
+            try:
+                for old_file in in_month_files:
+                    backup_path = old_file.with_suffix(old_file.suffix + ".bak")
+                    old_file.rename(backup_path)
+                    backups.append((old_file, backup_path))
+                self.ensure_instrument(instrument)
+                self._catalog.write_data(bars)
+            except Exception:
+                for orig_path, backup_path in backups:
+                    if backup_path.exists() and not orig_path.exists():
+                        backup_path.rename(orig_path)
+                raise
+            else:
+                for _, backup_path in backups:
+                    backup_path.unlink(missing_ok=True)
 
             written_files, _ = find_month_catalog_files(
                 target_bar_dir,

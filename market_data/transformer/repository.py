@@ -3,6 +3,8 @@ from __future__ import annotations
 import datetime
 from collections.abc import Sequence
 
+from psycopg import sql as psycopg_sql
+
 from market_data.db.pool import DatabasePool
 from market_data.schemas import NautilusBarIndexRecord
 
@@ -61,31 +63,42 @@ class NautilusBarIndexRepository:
         self,
         symbols: Sequence[str],
         bar_type_suffix: str | None = None,
+        *,
+        start_ym: tuple[int, int] | None = None,
+        end_ym: tuple[int, int] | None = None,
     ) -> dict[tuple[str, str, int, int], NautilusBarIndexRecord]:
         if not symbols:
             return {}
+        conditions: list[psycopg_sql.SQL] = [psycopg_sql.SQL("symbol = ANY(%s)")]
         params: list[object] = [list(symbols)]
-        where = "WHERE symbol = ANY(%s)"
         if bar_type_suffix is not None:
-            where += " AND bar_type LIKE %s"
-            params.append(f"%-{bar_type_suffix}")
+            suffix_with_dash = f"-{bar_type_suffix}"
+            conditions.append(psycopg_sql.SQL("RIGHT(bar_type, %s) = %s"))
+            params.extend([len(suffix_with_dash), suffix_with_dash])
+        if start_ym is not None:
+            conditions.append(psycopg_sql.SQL("(year, month) >= (%s, %s)"))
+            params.extend([start_ym[0], start_ym[1]])
+        if end_ym is not None:
+            conditions.append(psycopg_sql.SQL("(year, month) <= (%s, %s)"))
+            params.extend([end_ym[0], end_ym[1]])
+
+        query = psycopg_sql.SQL(
+            """
+            SELECT
+                symbol, timeframe, venue, bar_type, year, month, status,
+                source_file_path, source_audited_at, catalog_file_path,
+                raw_bar_count, raw_first_bar_at, raw_last_bar_at,
+                catalog_bar_count, catalog_first_bar_at, catalog_last_bar_at,
+                mismatch_reason, error_message,
+                audited_at, transformed_at, updated_at
+            FROM market_data.nautilus_bar_index
+            WHERE {where_clause}
+            ORDER BY symbol, year, month
+            """
+        ).format(where_clause=psycopg_sql.SQL(" AND ").join(conditions))
 
         with self._db.connection() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT
-                    symbol, timeframe, venue, bar_type, year, month, status,
-                    source_file_path, source_audited_at, catalog_file_path,
-                    raw_bar_count, raw_first_bar_at, raw_last_bar_at,
-                    catalog_bar_count, catalog_first_bar_at, catalog_last_bar_at,
-                    mismatch_reason, error_message,
-                    audited_at, transformed_at, updated_at
-                FROM market_data.nautilus_bar_index
-                {where}
-                ORDER BY symbol, year, month
-                """,
-                params,
-            ).fetchall()
+            rows = conn.execute(query, params).fetchall()
 
         out: dict[tuple[str, str, int, int], NautilusBarIndexRecord] = {}
         for r in rows:
@@ -94,7 +107,9 @@ class NautilusBarIndexRepository:
         return out
 
     def upsert(self, record: NautilusBarIndexRecord) -> None:
-        updated_at = _to_naive_local(record.updated_at) or datetime.datetime.now()
+        updated_at = _to_naive_utc(record.updated_at) or datetime.datetime.now(
+            datetime.timezone.utc
+        ).replace(tzinfo=None)
         with self._db.transaction() as conn:
             conn.execute(
                 """
