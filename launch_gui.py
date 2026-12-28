@@ -19,6 +19,12 @@ def parse_args() -> argparse.Namespace:
         help="Path to the NautilusTrader ParquetDataCatalog.",
     )
     parser.add_argument(
+        "--events-dir",
+        type=str,
+        default=None,
+        help="Root directory containing backtest event runs (<preset>/<run_id>/<mission_id>).",
+    )
+    parser.add_argument(
         "--host",
         type=str,
         default="127.0.0.1",
@@ -35,7 +41,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    settings = load_settings(catalog_override=args.catalog)
+    settings = load_settings(
+        catalog_override=args.catalog,
+        events_dir_override=args.events_dir,
+    )
     settings.host = args.host
     settings.port = args.port
     build_ui(settings)

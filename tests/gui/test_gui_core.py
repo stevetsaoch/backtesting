@@ -63,18 +63,29 @@ class TestSettings(unittest.TestCase):
     def test_missing_env_falls_back_to_default(self) -> None:
         settings = load_settings(env_path=Path("/nonexistent/does_not_exist.toml"))
         self.assertEqual(settings.catalog_path, DEFAULT_CATALOG_PATH)
+        self.assertIsNone(settings.events_dir)
         self.assertIsNone(settings.env_path)
 
     def test_reads_toml_and_allows_override(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / "config.toml"
-            env_file.write_text('[nautilus]\ncatalog_path = "/tmp/from_toml"\n')
+            env_file.write_text(
+                '[nautilus]\n'
+                'catalog_path = "/tmp/from_toml"\n'
+                'record_path = "/tmp/events_from_toml"\n'
+            )
             s1 = load_settings(env_path=env_file)
             self.assertEqual(s1.catalog_path, Path("/tmp/from_toml"))
+            self.assertEqual(s1.events_dir, Path("/tmp/events_from_toml"))
             self.assertEqual(s1.env_path, env_file)
 
-            s2 = load_settings(catalog_override="/tmp/override", env_path=env_file)
+            s2 = load_settings(
+                catalog_override="/tmp/override",
+                events_dir_override="/tmp/events_override",
+                env_path=env_file,
+            )
             self.assertEqual(s2.catalog_path, Path("/tmp/override"))
+            self.assertEqual(s2.events_dir, Path("/tmp/events_override"))
 
     def test_corrupt_toml_falls_back_defensively(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,6 +93,7 @@ class TestSettings(unittest.TestCase):
             env_file.write_text("not valid toml [[[")
             settings = load_settings(env_path=env_file)
             self.assertEqual(settings.catalog_path, DEFAULT_CATALOG_PATH)
+            self.assertIsNone(settings.events_dir)
 
 
 class TestDiscovery(unittest.TestCase):

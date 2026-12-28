@@ -10,8 +10,10 @@ from loguru import logger
 from nicegui import run, ui
 
 from gui.bar_loader import filter_session_df, load_bars_df
-from gui.components.plotly_chart import BG_COLOR, PlotlyChart, build_plotly_figure
+from gui.components.nav import apply_viewer_theme, render_top_nav
+from gui.components.plotly_chart import PlotlyChart, build_plotly_figure
 from gui.discovery import filter_symbols, list_bar_types
+from gui.events_page import register_events_page
 from gui.models import BarTypeRef
 from gui.settings import GuiSettings
 
@@ -54,82 +56,8 @@ def build_ui(settings: GuiSettings) -> None:
     @ui.page("/")
     def index_page() -> None:
         state = ViewerState(settings)
-        ui.dark_mode().enable()
-        ui.colors(primary="#26a69a", secondary="#5dade2", dark=BG_COLOR)
-        ui.add_head_html(
-            f"""
-            <style>
-              body, .q-page {{
-                background-color: {BG_COLOR} !important;
-                color: #d1d4dc;
-              }}
-              .viewer-card {{
-                background-color: #181c27;
-                border: 1px solid #262b38;
-              }}
-              .top-toolbar .q-field--with-bottom {{
-                padding-bottom: 0 !important;
-              }}
-              .top-toolbar .q-field__control,
-              .top-toolbar .q-field__control-container,
-              .top-toolbar .q-field__marginal,
-              .top-toolbar .q-btn,
-              .top-toolbar .q-btn-group {{
-                height: 36px !important;
-                min-height: 36px !important;
-                max-height: 36px !important;
-              }}
-              .top-toolbar .q-field__control-container {{
-                padding-top: 0 !important;
-                display: flex !important;
-                align-items: center !important;
-              }}
-              .top-toolbar .q-field__native,
-              .top-toolbar .q-field__input {{
-                height: 36px !important;
-                min-height: 36px !important;
-                line-height: 36px !important;
-                padding-top: 0 !important;
-                padding-bottom: 0 !important;
-                display: flex !important;
-                align-items: center !important;
-              }}
-              .top-toolbar .q-field--labeled .q-field__native,
-              .top-toolbar .q-field--labeled .q-field__input {{
-                padding-top: 0 !important;
-                padding-bottom: 0 !important;
-              }}
-              .top-toolbar .q-field__label {{
-                top: -6px !important;
-                left: -2px !important;
-                transform: none !important;
-                font-size: 10px !important;
-                line-height: 12px !important;
-                padding: 0 4px !important;
-                background-color: #181c27 !important;
-              }}
-              .top-toolbar .q-btn-group {{
-                overflow: hidden !important;
-                white-space: nowrap !important;
-              }}
-              .top-toolbar .q-btn-group > .q-btn {{
-                padding: 0 10px !important;
-                white-space: nowrap !important;
-              }}
-              .top-toolbar .toolbar-toggle-box {{
-                height: 36px !important;
-                min-height: 36px !important;
-                max-height: 36px !important;
-                display: inline-flex;
-                align-items: center;
-                padding: 0 10px;
-                border: 1px solid rgba(255, 255, 255, 0.24);
-                border-radius: 4px;
-                white-space: nowrap;
-              }}
-            </style>
-            """
-        )
+        apply_viewer_theme()
+        render_top_nav("/", "Candle & Volume Viewer")
 
         # Forward-declared UI handles
         symbol_select: ui.select
@@ -362,3 +290,5 @@ def build_ui(settings: GuiSettings) -> None:
 
         # Initial catalog scan after page connects (uses process cache on refresh)
         ui.timer(0.1, lambda: rescan_catalog(force_refresh=False), once=True)
+
+    register_events_page(settings)
