@@ -63,10 +63,9 @@ class BacktestingRunner:
         time_bars_timestamp_on_close: bool,
         time_bars_build_with_no_updates: bool,
         time_bars_skip_first_non_full_bar: bool,
-        # actor
-        actor_name: str,
-        # strategy
-        strategy_name: str,
+        # actor & strategy (optional CLI overrides; defaults to MissionOutbound preset values)
+        actor_name: str | None = None,
+        strategy_name: str | None = None,
         # calendar
         calendar_service: TradingCalendarService | None = None,
         # events
@@ -90,8 +89,8 @@ class BacktestingRunner:
         self._time_bars_skip_first_non_full_bar = time_bars_skip_first_non_full_bar
 
         # actor & strategy
-        self._actor_name = actor_name
-        self._strategy_name = strategy_name
+        self._actor_name: str | None = actor_name
+        self._strategy_name: str | None = strategy_name
         self._actor: BaseCustomActor | None = None
         self._strategy: BaseCustomStrategy | None = None
 
@@ -335,8 +334,11 @@ class BacktestingRunner:
             raise ValueError(
                 f"Mission '{mission_config.mission}' has no catalog bar_types."
             )
-        actor_config: BaseCustomActorConfig = ACTOR_CONFIG_REGISTRY[self._actor_name]()
-        actor: BaseCustomActor = ACTOR_REGISTRY[self._actor_name](
+        resolved_actor_name = self._actor_name or mission_config.actor_name
+        actor_config: BaseCustomActorConfig = ACTOR_CONFIG_REGISTRY[
+            resolved_actor_name
+        ]()
+        actor: BaseCustomActor = ACTOR_REGISTRY[resolved_actor_name](
             config=actor_config,
             event_manager=event_manager,
             warmup_data_start_datetime=mission_config.catalog.warmup_data_start_datetime,
@@ -361,10 +363,11 @@ class BacktestingRunner:
             raise ValueError(
                 f"Mission '{mission_config.mission}' has no catalog bar_types."
             )
+        resolved_strategy_name = self._strategy_name or mission_config.strategy_name
         strategy_config: BaseCustomStrategyConfig = STRATEGY_CONFIG_REGISTRY[
-            self._strategy_name
+            resolved_strategy_name
         ]()
-        strategy: BaseCustomStrategy = STRATEGY_REGISTRY[self._strategy_name](
+        strategy: BaseCustomStrategy = STRATEGY_REGISTRY[resolved_strategy_name](
             name=mission_config.name,
             config=strategy_config,
             order_ticket_book=order_ticket_book,

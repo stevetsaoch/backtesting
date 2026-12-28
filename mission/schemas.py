@@ -7,30 +7,30 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from candidate.schemas import RankingConfig, RankingPresetInbound
+from candidate.schemas import RankingConfig, RankingPreset
 from indicator.schemas import (
     IndicatorFieldConfig,
-    IndicatorFieldPresetInbound,
+    IndicatorFieldPreset,
     IndicatorMeta,
-    IndicatorMetaPresetInbound,
+    IndicatorMetaPreset,
 )
-from preset.schemas import PresetInbound
+from preset.schemas import Preset
 from schemas import (
     BacktestingConfig,
-    BacktestingPresetInbound,
+    BacktestingPreset,
     CatalogConfig,
-    CatalogPresetInbound,
+    CatalogPreset,
     ManagerConfig,
-    ManagerPresetInbound,
+    ManagerPreset,
     VenueConfig,
-    VenuePresetInbound,
+    VenuePreset,
 )
-from trading_rule.schemas import TradingRule, TradingRulePresetInbound
+from trading_rule.schemas import TradingRule, TradingRulePreset
 from trading_signal.schemas import (
     FactorConfig,
-    FactorPresetInbound,
+    FactorPreset,
     SignalMeta,
-    SignalMetaPresetInbound,
+    SignalMetaPreset,
 )
 
 RunStatus = Literal["active", "completed", "failed"]
@@ -72,16 +72,18 @@ class MissionInbound(BaseModel):
     is_finished: bool
 
     # config
-    indicator_field_presets: list[IndicatorFieldPresetInbound]
-    indicator_meta_presets: list[IndicatorMetaPresetInbound]
-    trading_signal_factor_presets: list[FactorPresetInbound]
-    trading_signal_meta_presets: list[SignalMetaPresetInbound]
-    trading_rule_preset: TradingRulePresetInbound
-    candidate_ranking_preset: RankingPresetInbound
-    manager_preset: ManagerPresetInbound
-    venue_preset: VenuePresetInbound
-    catalog_preset: CatalogPresetInbound
-    backtesting_preset: BacktestingPresetInbound
+    actor_name: str = "consolidation_and_breakout"
+    strategy_name: str = "consolidation_and_breakout"
+    indicator_field_presets: list[IndicatorFieldPreset]
+    indicator_meta_presets: list[IndicatorMetaPreset]
+    trading_signal_factor_presets: list[FactorPreset]
+    trading_signal_meta_presets: list[SignalMetaPreset]
+    trading_rule_preset: TradingRulePreset
+    candidate_ranking_preset: RankingPreset
+    manager_preset: ManagerPreset
+    venue_preset: VenuePreset
+    catalog_preset: CatalogPreset
+    backtesting_preset: BacktestingPreset
 
 
 class MissionRecord(BaseModel):
@@ -95,7 +97,7 @@ class MissionRecord(BaseModel):
     preset_index: int | None = None
     data_start_datetime: datetime.datetime
     data_end_datetime: datetime.datetime
-    config: PresetInbound | None = None
+    config: Preset | None = None
     status: MissionStatus = "pending"
     ending_balance: Decimal | None = None
     error_message: str | None = None
@@ -114,7 +116,7 @@ class MissionRecord(BaseModel):
     def to_mission_inbound(self) -> MissionInbound:
         if self.config is None or self.preset_index is None:
             raise ValueError(
-                f"Mission '{self.mission_id}' (kind={self.kind}) has no executable PresetInbound config."
+                f"Mission '{self.mission_id}' (kind={self.kind}) has no executable Preset config."
             )
         return MissionInbound(
             name=self.name,
@@ -125,6 +127,8 @@ class MissionRecord(BaseModel):
             data_start_datetime=self.data_start_datetime,
             data_end_datetime=self.data_end_datetime,
             is_finished=self.status == "completed",
+            actor_name=self.config.actor_name,
+            strategy_name=self.config.strategy_name,
             indicator_field_presets=self.config.indicator_field_presets,
             indicator_meta_presets=self.config.indicator_meta_presets,
             trading_signal_factor_presets=self.config.trading_signal_factor_presets,
@@ -148,6 +152,8 @@ class MissionOutbound(BaseModel):
     is_finished: bool
 
     # config
+    actor_name: str = "consolidation_and_breakout"
+    strategy_name: str = "consolidation_and_breakout"
     indicator_fields: list[IndicatorFieldConfig]
     indicator_metas: list[IndicatorMeta]
     trading_signal_factors: list[FactorConfig]

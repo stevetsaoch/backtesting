@@ -12,13 +12,13 @@ from nautilus_trader.model.enums import BarAggregation
 
 from candidate.schemas import (
     AggregationMethod,
-    FactorRankingPresetOutbound,
-    PercentileRankingPresetOutbound,
-    RankingPresetOutbound,
+    FactorRankingPreset,
+    PercentileRankingPreset,
+    RankingPreset,
     TieBreakingMethod,
-    ZScoreRankingPresetOutbound,
+    ZScoreRankingPreset,
 )
-from indicator.schemas import IndicatorFieldPresetOutbound, IndicatorMetaPresetOutbound
+from indicator.schemas import IndicatorFieldPreset, IndicatorMetaPreset
 from market_data.provider import (
     CatalogBarLoader,
     StaticUniverseProvider,
@@ -34,19 +34,19 @@ from market_data.transformer.transformer import (
 from mission.builder import MissionConfigBuilder
 from mission.manager import MissionManager
 from mission.store import InMemoryMissionStore
-from preset.schemas import PresetOutbound
+from preset.schemas import Preset
 from schemas import (
-    BacktestingPresetOutbound,
-    BarPresetOutbound,
-    CatalogPresetOutbound,
-    ManagerPresetOutbound,
+    BacktestingPreset,
+    BarPreset,
+    CatalogPreset,
+    ManagerPreset,
     SweepConfig,
-    VenuePresetOutbound,
-    WarmupDataDatetimeDeltaPresetOutbound,
+    VenuePreset,
+    WarmupDataDatetimeDeltaPreset,
     build_bar_type_str,
 )
-from trading_rule.schemas import TradingRulePresetOutbound
-from trading_signal.schemas import FactorPresetOutbound, SignalMetaPresetOutbound
+from trading_rule.schemas import TradingRulePreset
+from trading_signal.schemas import FactorPreset, SignalMetaPreset
 
 
 class _FakeCalendarRepo:
@@ -71,9 +71,9 @@ class _FakeCalendarRepo:
 
 def make_test_preset(
     catalog_path: Path, *, with_sweep: bool = False
-) -> PresetOutbound:
+) -> Preset:
     fields = [
-        IndicatorFieldPresetOutbound(
+        IndicatorFieldPreset(
             name="intraday_high",
             field_name="intraday_high",
             field_type="float",
@@ -87,34 +87,34 @@ def make_test_preset(
             ),
         )
     ]
-    return PresetOutbound(
+    return Preset(
         indicator_field_presets=fields,
         indicator_meta_presets=[
-            IndicatorMetaPresetOutbound(
+            IndicatorMetaPreset(
                 name="ind_meta",
                 indicator_name="intraday_short_period",
                 field_configs=["intraday_high"],
             )
         ],
         trading_signal_factor_presets=[
-            FactorPresetOutbound(
+            FactorPreset(
                 name="clv",
                 operator="gt",
                 threshold=0.5,
                 bar_spec_requirement=f"1-{BarAggregation.MINUTE}",
                 ascending=True,
                 bar_buffer_size=1,
-                ranking_config=FactorRankingPresetOutbound(
-                    percentile=PercentileRankingPresetOutbound(
+                ranking_config=FactorRankingPreset(
+                    percentile=PercentileRankingPreset(
                         tie_breaking_method=TieBreakingMethod.MINIMUM, ascending=True
                     ),
-                    zscore=ZScoreRankingPresetOutbound(ascending=True),
+                    zscore=ZScoreRankingPreset(ascending=True),
                 ),
                 sweep=None,
             )
         ],
         trading_signal_meta_presets=[
-            SignalMetaPresetOutbound(
+            SignalMetaPreset(
                 name="entry_sig",
                 factor_configs=["clv"],
                 internal_aggregation_method=AggregationMethod.MINIMUM,
@@ -122,11 +122,11 @@ def make_test_preset(
                 is_exit_signal=False,
             )
         ],
-        candidate_ranking_preset=RankingPresetOutbound(
+        candidate_ranking_preset=RankingPreset(
             ranking_method="percentile",
             signal_aggregation_method=AggregationMethod.MINIMUM,
         ),
-        venue_preset=VenuePresetOutbound(
+        venue_preset=VenuePreset(
             name="SIM",
             oms_type="NETTING",
             account_type="MARGIN",
@@ -139,7 +139,7 @@ def make_test_preset(
             fee_model_config_path="fee.fee:IbkrTieredFeeConfig",
             base_latency_nanos=0,
         ),
-        trading_rule_preset=TradingRulePresetOutbound(
+        trading_rule_preset=TradingRulePreset(
             venue="SIM",
             currency="USD",
             balance="100000",
@@ -163,13 +163,13 @@ def make_test_preset(
             remaining_trade="2",
             sweep=None,
         ),
-        catalog_preset=CatalogPresetOutbound(
-            warmup_data_delta_preset=WarmupDataDatetimeDeltaPresetOutbound(
+        catalog_preset=CatalogPreset(
+            warmup_data_delta_preset=WarmupDataDatetimeDeltaPreset(
                 unit="day", value=-1
             ),
             catalog_path=str(catalog_path),
             bar_presets=[
-                BarPresetOutbound(
+                BarPreset(
                     external_bar_unit="minute",
                     external_bar_size=1,
                     l1_type="trade",
@@ -178,7 +178,7 @@ def make_test_preset(
                 )
             ],
         ),
-        manager_preset=ManagerPresetOutbound(
+        manager_preset=ManagerPreset(
             trading_rule_manager="orb_trading_rule_manager",
             candidate_manager="orb_candidate_manager",
             order_validator="orb_long_order_validator",
@@ -187,7 +187,7 @@ def make_test_preset(
             watchlist_manager="orb_watchlist_manager",
             signal_manager="orb_signal_manager",
         ),
-        backtesting_preset=BacktestingPresetOutbound(
+        backtesting_preset=BacktestingPreset(
             snapshot_time=datetime.time(10, 30)
         ),
     )

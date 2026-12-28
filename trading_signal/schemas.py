@@ -1,13 +1,11 @@
-from pydantic import BaseModel
 from dataclasses import dataclass
+from pydantic import BaseModel, field_validator
 from candidate.schemas import (
-    FactorRankingConfigs,
     AggregationMethod,
-    FactorRankingPresetOutbound,
+    FactorRankingConfigs,
+    FactorRankingPreset,
 )
-
-
-from schemas import Operator, SweepConfig
+from schemas import Operator, SweepConfig, normalize_bar_spec_requirement
 
 
 # factor
@@ -23,27 +21,21 @@ class FactorConfig:
     bar_buffer_size: int
 
 
-class FactorPresetInbound(BaseModel):
+class FactorPreset(BaseModel):
     name: str
     operator: str
     threshold: float
     bar_spec_requirement: str
     # for ranking,
     ascending: bool
-    ranking_config: dict
+    ranking_config: FactorRankingPreset
     bar_buffer_size: int
+    sweep: SweepConfig | list[SweepConfig] | None = None
 
-
-class FactorPresetOutbound(BaseModel):
-    name: str
-    operator: str
-    threshold: float
-    bar_spec_requirement: str
-    # for ranking,
-    ascending: bool
-    ranking_config: FactorRankingPresetOutbound
-    bar_buffer_size: int
-    sweep: SweepConfig | None
+    @field_validator("bar_spec_requirement")
+    @classmethod
+    def _normalize_bar_spec(cls, v: str) -> str:
+        return normalize_bar_spec_requirement(v)
 
 
 # signal
@@ -56,15 +48,7 @@ class SignalMeta:
     is_exit_signal: bool
 
 
-class SignalMetaPresetInbound(BaseModel):
-    name: str
-    factor_configs: list[str]
-    internal_aggregation_method: str
-    is_entry_signal: bool
-    is_exit_signal: bool
-
-
-class SignalMetaPresetOutbound(BaseModel):
+class SignalMetaPreset(BaseModel):
     name: str
     factor_configs: list[str]
     internal_aggregation_method: str

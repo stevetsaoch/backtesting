@@ -17,7 +17,7 @@ from mission.schemas import (
     RunRecord,
     RunStatus,
 )
-from preset.schemas import PresetInbound, PresetOutbound
+from preset.schemas import Preset
 
 INIT_SQL_PATH = Path(__file__).resolve().parent / "sql" / "init.sql"
 
@@ -38,7 +38,7 @@ class MissionStore(Protocol):
     def create_run_with_missions(
         self,
         run: RunRecord,
-        presets: list[tuple[int, PresetOutbound]],
+        presets: list[tuple[int, Preset]],
         missions: list[MissionRecord],
     ) -> None: ...
 
@@ -49,10 +49,10 @@ class MissionStore(Protocol):
     def get_latest_active_run(self, preset_name: str) -> RunRecord | None: ...
 
     def save_presets(
-        self, run_id: UUID, presets: list[tuple[int, PresetOutbound]]
+        self, run_id: UUID, presets: list[tuple[int, Preset]]
     ) -> None: ...
 
-    def load_presets(self, run_id: UUID) -> dict[int, PresetOutbound]: ...
+    def load_presets(self, run_id: UUID) -> dict[int, Preset]: ...
 
     def save_missions(self, run_id: UUID, missions: list[MissionRecord]) -> None: ...
 
@@ -110,7 +110,7 @@ class PostgresMissionStore:
     def create_run_with_missions(
         self,
         run: RunRecord,
-        presets: list[tuple[int, PresetOutbound]],
+        presets: list[tuple[int, Preset]],
         missions: list[MissionRecord],
     ) -> None:
         with self._pool.transaction() as conn:
@@ -196,7 +196,7 @@ class PostgresMissionStore:
         return self._row_to_run(row) if row is not None else None
 
     def save_presets(
-        self, run_id: UUID, presets: list[tuple[int, PresetOutbound]]
+        self, run_id: UUID, presets: list[tuple[int, Preset]]
     ) -> None:
         if not presets:
             return
@@ -216,7 +216,7 @@ class PostgresMissionStore:
                     rows,
                 )
 
-    def load_presets(self, run_id: UUID) -> dict[int, PresetOutbound]:
+    def load_presets(self, run_id: UUID) -> dict[int, Preset]:
         with self._pool.connection() as conn:
             rows = conn.execute(
                 """
@@ -228,7 +228,7 @@ class PostgresMissionStore:
                 (run_id,),
             ).fetchall()
         return {
-            int(row["preset_index"]): PresetOutbound.model_validate(row["config_json"])
+            int(row["preset_index"]): Preset.model_validate(row["config_json"])
             for row in rows
         }
 
@@ -482,7 +482,7 @@ class PostgresMissionStore:
             data_start_datetime=row["data_start_datetime"],
             data_end_datetime=row["data_end_datetime"],
             config=(
-                PresetInbound.model_validate(config_raw)
+                Preset.model_validate(config_raw)
                 if config_raw is not None
                 else None
             ),
@@ -499,7 +499,7 @@ class InMemoryMissionStore:
 
     def __init__(self) -> None:
         self._runs: dict[UUID, RunRecord] = {}
-        self._presets: dict[UUID, dict[int, PresetOutbound]] = {}
+        self._presets: dict[UUID, dict[int, Preset]] = {}
         self._missions: dict[UUID, dict[str, MissionRecord]] = {}
 
     def init_schema(self) -> None:
@@ -508,7 +508,7 @@ class InMemoryMissionStore:
     def create_run_with_missions(
         self,
         run: RunRecord,
-        presets: list[tuple[int, PresetOutbound]],
+        presets: list[tuple[int, Preset]],
         missions: list[MissionRecord],
     ) -> None:
         self.create_run(run)
@@ -534,13 +534,13 @@ class InMemoryMissionStore:
         return max(candidates, key=lambda r: r.created_at)
 
     def save_presets(
-        self, run_id: UUID, presets: list[tuple[int, PresetOutbound]]
+        self, run_id: UUID, presets: list[tuple[int, Preset]]
     ) -> None:
         bucket = self._presets.setdefault(run_id, {})
         for idx, preset in presets:
             bucket[idx] = preset.model_copy(deep=True)
 
-    def load_presets(self, run_id: UUID) -> dict[int, PresetOutbound]:
+    def load_presets(self, run_id: UUID) -> dict[int, Preset]:
         return {
             idx: preset.model_copy(deep=True)
             for idx, preset in sorted(self._presets.get(run_id, {}).items())

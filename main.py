@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preset",
         default="consolidation_and_breakout_v1",
-        help="Preset name registered under preset/presets.",
+        help="Preset name under preset/presets/*.toml or direct path to a .toml preset file.",
     )
     run_mode = parser.add_mutually_exclusive_group()
     run_mode.add_argument(
@@ -86,8 +86,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run cycle_run() across all symbols/rounds instead of debug_cycle_run().",
     )
-    parser.add_argument("--actor-name", default="consolidation_and_breakout")
-    parser.add_argument("--strategy-name", default="consolidation_and_breakout")
+    parser.add_argument(
+        "--actor-name",
+        default=None,
+        help="Optional override for preset.actor_name.",
+    )
+    parser.add_argument(
+        "--strategy-name",
+        default=None,
+        help="Optional override for preset.strategy_name.",
+    )
     parser.add_argument("--trader-id", default="trader-nobody")
     parser.add_argument("--log-level", choices=("INFO", "DEBUG"), default="INFO")
     parser.add_argument(
@@ -131,7 +139,7 @@ def run_backtest(args: argparse.Namespace) -> None:
     from mission.builder import MissionConfigBuilder
     from mission.manager import MissionManager
     from mission.store import PostgresMissionStore
-    from preset.registry import PresetRegistry
+    from preset.loader import load_preset
     from runner import BacktestingRunner
 
     record_dir = Path(args.record_dir or NAUTILUS_CONFIG.record_path)
@@ -140,15 +148,17 @@ def run_backtest(args: argparse.Namespace) -> None:
     start_date = datetime.date.fromisoformat(args.start_date)
     parsed_run_id = UUID(args.run_id) if args.run_id else None
 
-    preset_registry = PresetRegistry(presets_path=DEFAULT_PRESETS_DIR)
-    preset_registry.load_all()
-    selected_preset = preset_registry.get(args.preset)
-
     pool = DatabasePool(POSTGRES_CONFIG)
     pool.open()
     try:
         mission_store = PostgresMissionStore(pool)
         mission_store.init_schema()
+
+        preset_name = Path(args.preset).stem
+        if parsed_run_id is not None:
+            existing_run = mission_store.get_run(parsed_run_id)
+            if existing_run is not None:
+                preset_name = existing_run.preset_name
 
         calendar_service = TradingCalendarService(MarketCalendarRepository(pool))
         nautilus_index_repo = NautilusBarIndexRepository(pool)
@@ -185,7 +195,7 @@ def run_backtest(args: argparse.Namespace) -> None:
         mission_manager = MissionManager(
             store=mission_store,
             builder=builder,
-            preset_name=args.preset,
+            preset_name=preset_name,
             window_size=args.window_size,
             window_unit=window_unit,
             is_window_size=args.is_window_size,
@@ -196,11 +206,16 @@ def run_backtest(args: argparse.Namespace) -> None:
             calendar_service=calendar_service,
         )
         run_id = mission_manager.prepare_run(
-            selected_preset,
+            lambda: load_preset(
+                args.preset,
+                presets_dir=DEFAULT_PRESETS_DIR,
+                venue_defaults=VENUE_ENV_CONFIG,
+                nautilus_defaults=NAUTILUS_CONFIG,
+            ),
             run_id=parsed_run_id,
             new_run=args.new_run,
         )
-        run_output_dir = record_dir / args.preset / str(run_id)
+        run_output_dir = record_dir / preset_name / str(run_id)
 
         runner = BacktestingRunner(
             run_id=run_id,
@@ -214,7 +229,7 @@ def run_backtest(args: argparse.Namespace) -> None:
             actor_name=args.actor_name,
             strategy_name=args.strategy_name,
             calendar_service=calendar_service,
-            event_store=ParquetEventStore(record_dir / args.preset),
+            event_store=ParquetEventStore(record_dir / preset_name),
             event_record_level=EventRecordLevel(args.event_record_level),
         )
         if args.full_run:

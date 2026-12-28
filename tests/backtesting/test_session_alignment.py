@@ -410,7 +410,7 @@ class TestSessionAlignment(unittest.TestCase):
 
     def test_session_rule_daily_reset_default_and_builder_propagation(self) -> None:
         from mission.builder import MissionConfigBuilder
-        from trading_rule.schemas import TradingRulePresetInbound
+        from trading_rule.schemas import TradingRulePreset
 
         default_rule = SessionRule(
             market_open_at=datetime.time(9, 30),
@@ -420,7 +420,7 @@ class TestSessionAlignment(unittest.TestCase):
         )
         self.assertEqual(default_rule.daily_reset_at, datetime.time(23, 59, 59))
 
-        preset = TradingRulePresetInbound(
+        preset = TradingRulePreset(
             venue="SIM",
             currency="USD",
             balance="100000",

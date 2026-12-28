@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import datetime
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,14 +15,13 @@ from market_data.provider import StaticUniverseProvider
 from mission.builder import MissionConfigBuilder
 from mission.manager import MissionManager
 from mission.store import InMemoryMissionStore
-from preset.registry import PresetRegistry
-from preset.repository import expand_preset
+from preset.expander import expand_preset
 from runner import BacktestingRunner
 from schemas import SweepConfig
 from tests.backtesting.test_mission_refactor import make_test_preset
 
 
-class TestPresetRegistryAndExpander(unittest.TestCase):
+class TestPresetExpanderAndLazyResume(unittest.TestCase):
     def test_expand_preset_cartesian_and_invalid_field(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             preset = make_test_preset(Path(tmp), with_sweep=True)
@@ -51,43 +49,40 @@ class TestPresetRegistryAndExpander(unittest.TestCase):
             with self.assertRaises(ValueError):
                 expand_preset(empty_sweep)
 
-    def test_registry_cleans_sys_modules_on_import_error(self) -> None:
+    def test_prepare_run_skips_lazy_loader_on_resume(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            presets_dir = Path(tmp)
-            broken = presets_dir / "broken_preset.py"
-            broken.write_text("raise RuntimeError('boom')\n", encoding="utf-8")
-
-            registry = PresetRegistry(presets_path=presets_dir)
-            with self.assertRaises(ImportError):
-                registry.load_all()
-
-            self.assertNotIn("_preset_registry_dynamic.broken_preset", sys.modules)
-
-    def test_registry_ignores_imported_preset_reexports(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            presets_dir = Path(tmp)
-            helper = presets_dir / "_helper.py"
-            helper.write_text(
-                "from pathlib import Path\n"
-                "from tests.backtesting.test_mission_refactor import make_test_preset\n"
-                "imported_preset = make_test_preset(Path('/tmp'))\n",
-                encoding="utf-8",
+            store = InMemoryMissionStore()
+            mm = MissionManager(
+                store=store,
+                builder=MissionConfigBuilder(),
+                preset_name="p1",
+                window_size=1,
+                window_unit="day",
+                is_window_size=1,
+                oos_window_size=1,
+                cycle=1,
+                start_date=datetime.date(2025, 1, 6),
+                universe_provider=StaticUniverseProvider(["AAPL"]),
             )
-            consumer = presets_dir / "consumer_preset.py"
-            consumer.write_text(
-                "import sys\n"
-                f"sys.path.insert(0, {str(presets_dir)!r})\n"
-                "from _helper import imported_preset\n"
-                "local_preset = imported_preset.model_copy(deep=True)\n",
-                encoding="utf-8",
-            )
+            load_calls = 0
 
-            registry = PresetRegistry(presets_path=presets_dir)
-            registry.load_all()
-            # Only local_preset is registered, not imported_preset
-            self.assertEqual(registry.list_names(), ["consumer_preset"])
-            with self.assertRaises(KeyError):
-                registry.get("missing")
+            def _loader():
+                nonlocal load_calls
+                load_calls += 1
+                return make_test_preset(Path(tmp))
+
+            run_id = mm.prepare_run(_loader, new_run=True)
+            self.assertEqual(load_calls, 1)
+
+            # Resuming latest active run does NOT invoke the preset loader
+            resumed_active = mm.prepare_run(_loader)
+            self.assertEqual(resumed_active, run_id)
+            self.assertEqual(load_calls, 1)
+
+            # Resuming explicit run_id does NOT invoke the preset loader
+            resumed_explicit = mm.prepare_run(_loader, run_id=run_id)
+            self.assertEqual(resumed_explicit, run_id)
+            self.assertEqual(load_calls, 1)
 
 
 class _StubEngine:
@@ -224,6 +219,8 @@ class TestBacktestingRunnerAndCli(unittest.TestCase):
         args_new = parser.parse_args(["--new-run"])
         self.assertTrue(args_new.new_run)
         self.assertIsNone(args_new.run_id)
+        self.assertIsNone(args_new.actor_name)
+        self.assertIsNone(args_new.strategy_name)
 
 
 if __name__ == "__main__":
