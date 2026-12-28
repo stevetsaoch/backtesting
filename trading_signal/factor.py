@@ -1,10 +1,20 @@
-import datetime
-from collections import deque
-from abc import ABC, abstractmethod
+from __future__ import annotations
 
-from nautilus_trader.model import Bar
+import datetime
+from abc import ABC, abstractmethod
+from collections import deque
+from typing import Any
+
 from nautilus_trader.core.datetime import unix_nanos_to_dt
+from nautilus_trader.model import Bar
+
 from schemas import Operator
+
+
+def _to_naive_utc(dt: datetime.datetime) -> datetime.datetime:
+    if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
+        return dt
+    return dt.astimezone(datetime.UTC).replace(tzinfo=None)
 
 
 class Factor(ABC):
@@ -16,16 +26,16 @@ class Factor(ABC):
         bar_buffer_size: int,
         bar_spec_requirement: str,
         established_at: datetime.datetime,
-    ):
+    ) -> None:
         self.name = name
         self.operator = operator
         self.threshold = threshold
         self.bar_buffer_size = bar_buffer_size
         self.bar_spec_requirement = bar_spec_requirement
-        self._established_at = established_at
+        self._established_at = _to_naive_utc(established_at)
 
     @abstractmethod
-    def update(self, *args, **kwargs): ...
+    def update(self, *args: Any, **kwargs: Any) -> None: ...
 
     @property
     @abstractmethod
@@ -33,157 +43,126 @@ class Factor(ABC):
 
     @property
     @abstractmethod
-    def value(self) -> float | int | dict: ...
+    def value(self) -> float | int | dict[str, Any]: ...
 
     def _check_bar_spec(self, bar: Bar) -> bool:
-        if (
+        return (
             f"{bar.bar_type.spec.step}-{bar.bar_type.spec.aggregation}"
-            != self.bar_spec_requirement
-        ):
-            return False
-        else:
-            return True
+            == self.bar_spec_requirement
+        )
 
 
 class CLVFactor(Factor):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.clv = 0.0
-        self.stage = 0
-        self.bars = deque(maxlen=self.bar_buffer_size)
+        self.clv: float = 0.0
+        self.stage: int = 0
+        self.bars: deque[Bar] = deque(maxlen=max(1, self.bar_buffer_size))
 
     @property
-    def signal(self):
-        exceed: bool = False
+    def signal(self) -> bool:
         if len(self.bars) < self.bar_buffer_size:
-            pass
-        elif self.stage == 0:
-            pass
-        elif self.stage == 1:
-            exceed = True
-        return exceed
+            return False
+        return self.stage == 1
 
     @property
-    def value(self):
+    def value(self) -> float:
         return self.clv
 
-    def update(self, bar: Bar):
+    def update(self, bar: Bar) -> None:
         if not self._check_bar_spec(bar):
             return
 
         self.bars.append(bar)
-        if len(self.bars) == 2:
-            high = self.bars[0].high.as_double()
-            low = self.bars[0].low.as_double()
-            close = self.bars[0].close.as_double()
-            try:
-                clv = ((close - low) - (high - close)) / (high - low)
-            except:
+        if len(self.bars) >= self.bar_buffer_size:
+            latest = self.bars[-1]
+            high = latest.high.as_double()
+            low = latest.low.as_double()
+            close = latest.close.as_double()
+            if high == low:
                 clv = 0.0
+            else:
+                clv = ((close - low) - (high - close)) / (high - low)
 
             self.clv = clv
-            if self.operator.to_operator()(clv, self.threshold):
-                self.stage = 1
-
-            else:
-                self.stage = 0
-
-    def _check_bar_spec(self, bar: Bar) -> bool:
-        if (
-            f"{bar.bar_type.spec.step}-{bar.bar_type.spec.aggregation}"
-            != self.bar_spec_requirement
-        ):
-            return False
-        else:
-            return True
+            op = self.operator.to_operator()
+            if op is None:
+                raise ValueError(f"Unsupported operator: {self.operator!r}")
+            self.stage = 1 if op(clv, self.threshold) else 0
 
 
 class TwoBarHigherCloseFactor(Factor):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.stage = 0
-        self.bars = deque(maxlen=self.bar_buffer_size)
-        self.spread = float("-inf")
+        self.stage: int = 0
+        self.bars: deque[Bar] = deque(maxlen=max(2, self.bar_buffer_size))
+        self.spread: float = float("-inf")
 
     @property
-    def signal(self):
-        exceed: bool = False
-        if len(self.bars) < self.bar_buffer_size:
-            pass
-        if self.stage == 0:
-            pass
-        if self.stage == 1:
-            exceed = True
-        return exceed
+    def signal(self) -> bool:
+        if len(self.bars) < max(2, self.bar_buffer_size):
+            return False
+        return self.stage == 1
 
     @property
-    def value(self):
+    def value(self) -> float:
         return self.spread
 
-    def update(self, bar: Bar):
+    def update(self, bar: Bar) -> None:
         if not self._check_bar_spec(bar):
             return
 
         self.bars.append(bar)
-        if len(self.bars) == 2:
-            v = self.bars[1].close.as_double() - self.bars[0].close.as_double()
+        if len(self.bars) >= 2:
+            v = self.bars[-1].close.as_double() - self.bars[-2].close.as_double()
             self.spread = v
-
-            if self.operator.to_operator()(v, self.threshold):
-                self.stage = 1
-
-            else:
-                self.stage = 0
-
-    def _check_bar_spec(self, bar: Bar) -> bool:
-        if (
-            f"{bar.bar_type.spec.step}-{bar.bar_type.spec.aggregation}"
-            != self.bar_spec_requirement
-        ):
-            return False
-        else:
-            return True
+            op = self.operator.to_operator()
+            if op is None:
+                raise ValueError(f"Unsupported operator: {self.operator!r}")
+            self.stage = 1 if op(v, self.threshold) else 0
 
 
 class OneHourNoNewHigh(Factor):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.stage = 0
-        self.bars = deque(maxlen=self.bar_buffer_size)
+        self.stage: int = 0
+        self.bars: deque[Bar] = deque(maxlen=max(1, self.bar_buffer_size))
         self._highest_price: float = float("-inf")
         self._updated_at: datetime.datetime = self._established_at
         self._current_datetime: datetime.datetime | None = None
 
     @property
-    def signal(self):
+    def signal(self) -> bool:
         if self._current_datetime is None:
             return False
-
-        exceed = (self._current_datetime - self._updated_at) > datetime.timedelta(
+        return (self._current_datetime - self._updated_at) > datetime.timedelta(
             hours=1
         )
-        return exceed
 
     @property
-    def value(self):
+    def value(self) -> dict[str, str | None]:
         return {
-            "updated_at": f"{self._updated_at.replace(tzinfo=None)}",
-            "current_datetime": f"{self._current_datetime.replace(tzinfo=None)}",
+            "updated_at": str(self._updated_at),
+            "current_datetime": (
+                str(self._current_datetime)
+                if self._current_datetime is not None
+                else None
+            ),
         }
 
-    def update(self, bar: Bar):
+    def update(self, bar: Bar) -> None:
         if not self._check_bar_spec(bar):
             return
 
         self.bars.append(bar)
-        self._current_datetime = unix_nanos_to_dt(bar.ts_event)
+        bar_dt = _to_naive_utc(unix_nanos_to_dt(bar.ts_event))
+        self._current_datetime = bar_dt
         if bar.high.as_double() > self._highest_price:
             self._highest_price = bar.high.as_double()
-            ts = unix_nanos_to_dt(bar.ts_event)
-            self._updated_at = ts
+            self._updated_at = bar_dt
 
 
-FACTOR_REGISTRY: dict[str, type] = {
+FACTOR_REGISTRY: dict[str, type[Factor]] = {
     "clv": CLVFactor,
     "two_bar_higher_close": TwoBarHigherCloseFactor,
     "one_hour_no_new_high": OneHourNoNewHigh,

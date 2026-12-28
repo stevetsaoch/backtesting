@@ -63,7 +63,7 @@ class OrderTicket(BaseModel):
     order_risk_price: Decimal | None = None
     order_child_order_id: ClientOrderId | None = None
     order_parent_order_id: ClientOrderId | None = None
-    order_filled_price_qty: list[tuple[Decimal, Decimal]] = []
+    order_filled_price_qty: list[tuple[Decimal, Decimal]] = Field(default_factory=list)
     order: Order | None = None
     # position
     position_id: PositionId | None = None
@@ -155,85 +155,59 @@ class OrderTicket(BaseModel):
 
 # event
 class UpdateOnPostValidationFailedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_POST_VALIDATION_FAILED] = (
-        EventType.UPDATE_ON_POST_VALIDATION_FAILED
-    )
+    event_type: EventType = EventType.UPDATE_ON_POST_VALIDATION_FAILED
 
 
 class UpdateOnPostValidationSucceedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_POST_VALIDATION_SUCCEED] = (
-        EventType.UPDATE_ON_POST_VALIDATION_SUCCEED
-    )
+    event_type: EventType = EventType.UPDATE_ON_POST_VALIDATION_SUCCEED
 
 
 class RegisterOrderTicketEvent(Event):
-    event_type: Literal[EventType.REGISTER_ORDER_TICKET] = (
-        EventType.REGISTER_ORDER_TICKET
-    )
+    event_type: EventType = EventType.REGISTER_ORDER_TICKET
 
 
 class UpdateOnOrderSubmittedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_SUBMITTED] = (
-        EventType.UPDATE_ON_ORDER_SUBMITTED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_SUBMITTED
 
 
 class UpdateOnOrderAcceptedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_ACCEPTED] = (
-        EventType.UPDATE_ON_ORDER_ACCEPTED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_ACCEPTED
 
 
 class UpdateOnOrderFilledEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_FILLED] = (
-        EventType.UPDATE_ON_ORDER_FILLED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_FILLED
 
 
 class UpdateOnOrderPartiallyFilledEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_PARTIALLY_FILLED] = (
-        EventType.UPDATE_ON_ORDER_PARTIALLY_FILLED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_PARTIALLY_FILLED
 
 
 class UpdateOnOrderModifiedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_MODIFIED] = (
-        EventType.UPDATE_ON_ORDER_MODIFIED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_MODIFIED
 
 
 class UpdateOnOrderCanceledEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_CANCELED] = (
-        EventType.UPDATE_ON_ORDER_CANCELED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_CANCELED
 
 
 class UpdateOnOrderRejectedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_REJECTED] = (
-        EventType.UPDATE_ON_ORDER_REJECTED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_REJECTED
 
 
 class UpdateOnOrderExpiredEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_ORDER_EXPIRED] = (
-        EventType.UPDATE_ON_ORDER_EXPIRED
-    )
+    event_type: EventType = EventType.UPDATE_ON_ORDER_EXPIRED
 
 
 class UpdateOnPositionOpenedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_POSITION_OPENED] = (
-        EventType.UPDATE_ON_POSITION_OPENED
-    )
+    event_type: EventType = EventType.UPDATE_ON_POSITION_OPENED
 
 
 class UpdateOnPositionClosedEvent(Event):
-    event_type: Literal[EventType.UPDATE_ON_POSITION_CLOSED] = (
-        EventType.UPDATE_ON_POSITION_CLOSED
-    )
+    event_type: EventType = EventType.UPDATE_ON_POSITION_CLOSED
 
 
 class RecordOrderTicketEvent(Event):
-    event_type: Literal[EventType.RECORD_ORDER_TICKET] = EventType.RECORD_ORDER_TICKET
+    event_type: EventType = EventType.RECORD_ORDER_TICKET
 
 
 class OrderTicketManager:
@@ -268,9 +242,9 @@ class OrderTicketManager:
         )
         self._event_manager.add(event)
 
-        # reset
-        self._books: dict[ClientOrderId, OrderTicket] = defaultdict()
-        self._instrument_ids: set[InstrumentId] = set()
+        # reset (preserve shared dict reference)
+        self._books.clear()
+        self._instrument_ids.clear()
 
     def get_tickets(self) -> dict[ClientOrderId, OrderTicket]:
         return self._books
@@ -297,12 +271,15 @@ class OrderTicketManager:
                 ots.append(ot)
         return ots
 
-    def get_child_order_ticket(self, client_order_id: ClientOrderId):
+    def get_child_order_ticket(
+        self, client_order_id: ClientOrderId
+    ) -> OrderTicket | None:
         ot = self._books.get(client_order_id)
-        if not ot.order_role == OrderRole.PARENT:
-            return
-        cot = self._books.get(ot.order_child_order_id)
-        return cot
+        if ot is None or ot.order_role != OrderRole.PARENT:
+            return None
+        if ot.order_child_order_id is None:
+            return None
+        return self._books.get(ot.order_child_order_id)
 
     def register_ticket(
         self, client_order_id: ClientOrderId, order_ticket: OrderTicket
@@ -463,26 +440,31 @@ class OrderTicketManager:
             (price.as_decimal(), qty.as_decimal())
         )
 
-    def update_cost(self, client_order_id: ClientOrderId, cost: Money):
+    def update_cost(self, client_order_id: ClientOrderId, cost: Money) -> None:
+        cost_dec = cost.as_decimal()
         if self._books[client_order_id].cost is None:
-            self._books[client_order_id].cost = cost
+            self._books[client_order_id].cost = cost_dec
         else:
-            self._books[client_order_id].cost += cost
+            current_cost = self._books[client_order_id].cost
+            assert current_cost is not None
+            self._books[client_order_id].cost = current_cost + cost_dec
 
     def update_position_realized_profit_and_loss(
         self, client_order_id: ClientOrderId, realized_profit_and_loss: Money
-    ):
-
+    ) -> None:
         self._books[client_order_id].position_realized_profit_and_loss = (
-            realized_profit_and_loss
+            realized_profit_and_loss.as_decimal()
         )
 
-    def update_mae_mfe(self, bars: list[Bar]):
+    def update_mae_mfe(self, bars: list[Bar]) -> None:
+        zero = Decimal("0")
         for bar in bars:
-            if not bar.bar_type.instrument_id in self._instrument_ids:
-                return
+            if bar.bar_type.instrument_id not in self._instrument_ids:
+                continue
+            bar_low = bar.low.as_decimal()
+            bar_high = bar.high.as_decimal()
             for v in self._books.values():
-                if not v.instrument_id == bar.bar_type.instrument_id:
+                if v.instrument_id != bar.bar_type.instrument_id:
                     continue
                 if v.position_id is None:
                     continue
@@ -493,36 +475,33 @@ class OrderTicketManager:
 
                 if v.order_side == OrderSide.BUY:
                     tmp_mae = sum(
-                        [
-                            (bar.low - fpq[0]) * fpq[1]
-                            for fpq in v.order_filled_price_qty
-                        ]
+                        ((bar_low - fpq[0]) * fpq[1] for fpq in v.order_filled_price_qty),
+                        start=zero,
                     )
                     tmp_mfe = sum(
-                        [
-                            (bar.high - fpq[0]) * fpq[1]
-                            for fpq in v.order_filled_price_qty
-                        ]
+                        ((bar_high - fpq[0]) * fpq[1] for fpq in v.order_filled_price_qty),
+                        start=zero,
                     )
                 elif v.order_side == OrderSide.SELL:
                     tmp_mfe = sum(
-                        [
-                            (bar.low - fpq[0]) * fpq[1]
-                            for fpq in v.order_filled_price_qty
-                        ]
-                    ) * Decimal(-1.0)
+                        ((bar_low - fpq[0]) * fpq[1] for fpq in v.order_filled_price_qty),
+                        start=zero,
+                    ) * Decimal("-1")
                     tmp_mae = sum(
-                        [
-                            (bar.high - fpq[0]) * fpq[1]
-                            for fpq in v.order_filled_price_qty
-                        ]
-                    ) * Decimal(-1.0)
+                        ((bar_high - fpq[0]) * fpq[1] for fpq in v.order_filled_price_qty),
+                        start=zero,
+                    ) * Decimal("-1")
+                else:
+                    continue
 
-                if tmp_mfe > 0.0 and v.position_maximum_favorable_excursion is None:
+                if tmp_mfe > zero and (
+                    v.position_maximum_favorable_excursion is None
+                    or tmp_mfe > v.position_maximum_favorable_excursion
+                ):
                     v.position_maximum_favorable_excursion = tmp_mfe
-                elif tmp_mfe > 0.0 and tmp_mfe > v.position_maximum_favorable_excursion:
-                    v.position_maximum_favorable_excursion = tmp_mfe
-                elif tmp_mae < 0.0 and v.position_maximum_adverse_excursion is None:
-                    v.position_maximum_adverse_excursion = tmp_mae
-                elif tmp_mae < 0.0 and tmp_mae < v.position_maximum_adverse_excursion:
+
+                if tmp_mae < zero and (
+                    v.position_maximum_adverse_excursion is None
+                    or tmp_mae < v.position_maximum_adverse_excursion
+                ):
                     v.position_maximum_adverse_excursion = tmp_mae

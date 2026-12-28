@@ -31,7 +31,7 @@ from event.schemas import Event, EventType, EventPayload
 
 # event
 class ComposeOrderTickEvent(Event):
-    event_type: Literal[EventType.COMPOSE_ORDER_TICKET] = EventType.COMPOSE_ORDER_TICKET
+    event_type: EventType = EventType.COMPOSE_ORDER_TICKET
 
 
 class OrderTicketGroup(BaseModel):
@@ -218,10 +218,13 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         elif theo_cost <= budget:
             qty = theo_qty
 
-        if self._is_down_sizing_trigger(instrument_id=InstrumentId):
+        if self._is_down_sizing_trigger(instrument_id=instrument_id):
             qty = qty * self._trading_rule.order_rule.order_size_multiplier_ratio
 
-        return self._cache_info_provider.instrument(instrument_id).make_qty(int(qty))
+        instrument = self._cache_info_provider.instrument(instrument_id)
+        if instrument is None:
+            return None
+        return instrument.make_qty(int(qty))
 
     def _is_down_sizing_trigger(self, instrument_id: InstrumentId) -> bool:
         current_pnl = (
@@ -239,14 +242,14 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         else:
             return False
 
-    def _calculate_budget(self, instrument_id: InstrumentId):
+    def _calculate_budget(self, instrument_id: InstrumentId) -> Decimal:
         deployed_balance = self._get_deployed_balance(instrument_id)
         budget = (
             Decimal(self._trading_rule.risk_rule.tradable_balance) - deployed_balance
         )
         if budget > self._trading_rule.order_rule.order_value_maximum:
             budget = self._trading_rule.order_rule.order_value_maximum
-        return budget
+        return max(budget, Decimal("0"))
 
     def _calculate_tp_price(self, instrument_id: InstrumentId) -> Decimal:
         bar = self._get_last_bar(instrument_id)
@@ -331,8 +334,8 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
             side=self._position_side
         )
         for p in open_positions:
-            if unix_nanos_to_dt(p.ts_opened) == date:
-                latest_bar = self._get_last_bar(instrument_id)
+            if unix_nanos_to_dt(p.ts_opened).date() == date:
+                latest_bar = self._get_last_bar(p.instrument_id)
                 pnl = p.unrealized_pnl(latest_bar.low)
                 total += pnl.as_decimal()
         return total

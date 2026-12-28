@@ -25,7 +25,7 @@ from trading_rule.registry import TRADING_RULE_MANAGER_REGISTRY
 from candidate.ranking import CandidateRankingMethod
 from candidate.registry import RANKING_METHOD_REGISTRY, CANDIDATE_MANAGER_REGISTRY
 from order.registry import ORDER_VALIDATOR_REGISTRY, ORDER_COMPOSER_REGISTRY
-from order.order import OrderTicketManager, OrderTicket
+from order.order import OrderState, OrderTicket, OrderTicketManager
 from order.composer import OrderTicketComposer
 from position.registry import POSITION_EVALUATOR_REGISTRY
 from market_data.provider.calendar import TradingCalendarService
@@ -259,9 +259,9 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         )
         self._order_ticket_manager.update_cost(event.client_order_id, event.commission)
 
-        # submit child order
+        # submit child order once (avoid duplicates on partial fills)
         cot = self._order_ticket_manager.get_child_order_ticket(event.client_order_id)
-        if cot is not None:
+        if cot is not None and cot.order_state == OrderState.CREATED:
             self.submit_order(cot.order)
 
     def on_position_opened(self, event: PositionOpened):

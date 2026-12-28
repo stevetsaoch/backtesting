@@ -1,17 +1,23 @@
+from __future__ import annotations
+
 import datetime
-from typing import Any
 from abc import ABC, abstractmethod
+from typing import Any
 
 from nautilus_trader.model import Bar
 
+from trading_signal.factor import FACTOR_REGISTRY, Factor
 from trading_signal.schemas import FactorConfig
-from trading_signal.factor import FACTOR_REGISTRY
 
 
-def build_factor(factor_configs: list[FactorConfig], established_at: datetime.datetime):
-    factors = []
+def build_factor(
+    factor_configs: list[FactorConfig], established_at: datetime.datetime
+) -> list[Factor]:
+    factors: list[Factor] = []
     for c in factor_configs:
         fc = FACTOR_REGISTRY.get(c.name)
+        if fc is None:
+            raise ValueError(f"Unknown factor {c.name!r} in FACTOR_REGISTRY.")
         f = fc(
             c.name,
             operator=c.operator,
@@ -32,7 +38,7 @@ class BaseSignal(ABC):
         is_entry_signal: bool,
         is_exit_signal: bool,
         established_at: datetime.datetime,
-    ):
+    ) -> None:
         self.name = name
         self.factor_configs = factor_configs
         self.factors = build_factor(
@@ -42,7 +48,7 @@ class BaseSignal(ABC):
         self.is_exit_signal = is_exit_signal
 
     @abstractmethod
-    def update(self, *args, **kwargs): ...
+    def update(self, *args: Any, **kwargs: Any) -> None: ...
 
     @property
     @abstractmethod
@@ -58,67 +64,50 @@ class BaseSignal(ABC):
 
 
 class ORBEntrySignal(BaseSignal):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    def update(self, bar: Bar):
+    def update(self, bar: Bar) -> None:
         for f in self.factors:
             f.update(bar)
 
     @property
-    def signal(self):
-        tradeable = True
+    def signal(self) -> bool:
         for f in self.factors:
             if not f.signal:
                 return False
-        return tradeable
+        return True
 
     @property
-    def metric(self):
-        metric = {}
-        for f in self.factors:
-            metric[f.name] = f.value
-        return metric
+    def metric(self) -> dict[str, Any]:
+        return {f.name: f.value for f in self.factors}
 
     @property
-    def condition(self):
-        condition = {}
-        {
+    def condition(self) -> dict[str, dict[str, Any]]:
+        return {
             cfg.name: {"operator": cfg.operator, "threshold": cfg.threshold}
             for cfg in self.factor_configs
             if cfg.operator is not None and cfg.threshold is not None
         }
-        return condition
 
 
 class ORBExitSignal(BaseSignal):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-    def update(self, bar: Bar):
+    def update(self, bar: Bar) -> None:
         for f in self.factors:
             f.update(bar)
 
     @property
-    def signal(self):
-        tradeable = True
+    def signal(self) -> bool:
         for f in self.factors:
             if not f.signal:
                 return False
-        return tradeable
+        return True
 
     @property
-    def metric(self):
-        metric = {}
-        for f in self.factors:
-            metric[f.name] = f.value
-        return metric
+    def metric(self) -> dict[str, Any]:
+        return {f.name: f.value for f in self.factors}
 
     @property
-    def condition(self):
-        condition = {
+    def condition(self) -> dict[str, dict[str, Any]]:
+        return {
             cfg.name: {"operator": cfg.operator, "threshold": cfg.threshold}
             for cfg in self.factor_configs
-            if (cfg.operator is not None and cfg.threshold is not None)
+            if cfg.operator is not None and cfg.threshold is not None
         }
-        return condition

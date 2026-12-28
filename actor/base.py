@@ -108,9 +108,9 @@ class BaseCustomActor(Actor, ABC, Generic[T_WL_CO]):
                 [bs.bar_spec_requirement for bs in indm.field_configs]
             )
             for iid, bts in self._bar_types.items():
-                bts_spec = [f"{b.spec.step}-{b.spec.aggregation}" for b in bts]
-                if set(bts_spec) in bar_spec_requirement_from_fields:
-                    raise Exception(
+                bts_spec = {f"{b.spec.step}-{b.spec.aggregation}" for b in bts}
+                if not bar_spec_requirement_from_fields.issubset(bts_spec):
+                    raise ValueError(
                         "Bar type requirement not match, please add correct bar type"
                     )
                 # too much loop, might have better work around

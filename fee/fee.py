@@ -1,34 +1,39 @@
+from __future__ import annotations
+
 from decimal import Decimal
-from nautilus_trader.config import StrategyConfig
+from typing import Any
+
 from nautilus_trader.backtest.models import FeeModel
+from nautilus_trader.config import StrategyConfig
 from nautilus_trader.model.objects import Money
 
 
 class IbkrTieredFeeConfig(StrategyConfig, frozen=True):
-    fee_rate: Decimal = Decimal(str(0.001))
-    fixed_fee: Decimal = Decimal(str(1.0))
+    fee_per_share: Decimal = Decimal("0.005")
+    fixed_fee: Decimal = Decimal("1.0")
+    max_fee_ratio: Decimal = Decimal("0.01")
 
 
 class IbkrTieredFeeModel(FeeModel):
-    def __init__(self, config: IbkrTieredFeeConfig):
+    def __init__(self, config: IbkrTieredFeeConfig) -> None:
         super().__init__()
-        self.fee_rate = config.fee_rate
-        self.fixed_fee = config.fixed_fee
-        self.fee_per_share: Decimal = Decimal(str(0.005))
+        self.fee_per_share: Decimal = config.fee_per_share
+        self.fixed_fee: Decimal = config.fixed_fee
+        self.max_fee_ratio: Decimal = config.max_fee_ratio
 
     def get_commission(
-        self, instrument, quantity, price, Instrument_instrument, *args, **kwargs
-    ):
-        fee: Decimal = Decimal(str(0.0))
-        max_fee_ratio: Decimal = Decimal(str(0.01))
+        self,
+        order: Any,
+        fill_qty: Any,
+        fill_px: Any,
+        instrument: Any,
+    ) -> Money:
+        qty = fill_qty.as_decimal() if hasattr(fill_qty, "as_decimal") else Decimal(str(fill_qty))
+        px = fill_px.as_decimal() if hasattr(fill_px, "as_decimal") else Decimal(str(fill_px))
 
-        trade_value = quantity * price
-        init_fee = quantity * self.fee_per_share
-        if init_fee >= trade_value * max_fee_ratio:
-            fee = trade_value * max_fee_ratio
-        elif init_fee <= self.fixed_fee:
-            fee = self.fixed_fee
-        else:
-            fee = init_fee
+        trade_value = qty * px
+        init_fee = qty * self.fee_per_share
+        max_fee = trade_value * self.max_fee_ratio
+        fee = min(max(init_fee, self.fixed_fee), max_fee)
 
-        return Money(fee, Instrument_instrument.quote_currency)
+        return Money(fee, instrument.quote_currency)

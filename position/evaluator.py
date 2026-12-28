@@ -1,4 +1,3 @@
-from typing import Literal
 from abc import ABC, abstractmethod
 
 from nautilus_trader.model.enums import PositionSide, OrderSide
@@ -15,19 +14,15 @@ from event.schemas import Event, EventType, EventPayload
 
 
 class RecordConditionEvent(Event):
-    event_type: Literal[EventType.RECORD_CONDITION] = EventType.RECORD_CONDITION
+    event_type: EventType = EventType.RECORD_CONDITION
 
 
 class ForcedCloseTriggeredEvent(Event):
-    event_type: Literal[EventType.FORCED_CLOSE_TRIGGERED] = (
-        EventType.FORCED_CLOSE_TRIGGERED
-    )
+    event_type: EventType = EventType.FORCED_CLOSE_TRIGGERED
 
 
 class ExitSignalTriggeredEvent(Event):
-    event_type: Literal[EventType.EXIT_SIGNAL_TRIGGERED] = (
-        EventType.EXIT_SIGNAL_TRIGGERED
-    )
+    event_type: EventType = EventType.EXIT_SIGNAL_TRIGGERED
 
 
 class PositionEvaluator(ABC):
@@ -143,10 +138,9 @@ class ORBPositionEvaluator(PositionEvaluator):
     def evaluate_forced_close_triggered(self) -> bool:
         if self._check_forced_close_time_trigger():
             self._is_forced_close_triggered = True
-            open_position_client_order_ids = [
-                oop.opening_order_id for oop in self._get_open_positions()
-            ]
-            self._client_order_ids += open_position_client_order_ids
+            for oop in self._get_open_positions():
+                if oop.opening_order_id not in self._client_order_ids:
+                    self._client_order_ids.append(oop.opening_order_id)
         # event
         if self._is_forced_close_triggered:
             event = ForcedCloseTriggeredEvent(
@@ -158,13 +152,13 @@ class ORBPositionEvaluator(PositionEvaluator):
             self._event_mannger.add(event)
         return self._is_forced_close_triggered
 
-    def evaluate_exit_signal_triggered(self):
+    def evaluate_exit_signal_triggered(self) -> bool:
         open_positions = self._get_open_positions()
 
         for p in open_positions:
             sigs = self._get_exit_signals(p.opening_order_id)
             if sigs is None:
-                return False
+                continue
 
             for s in sigs:
                 if not s.is_exit_signal:
@@ -177,7 +171,8 @@ class ORBPositionEvaluator(PositionEvaluator):
                         ),
                     )
                     self._event_mannger.add(event)
-                    self._client_order_ids.append(p.opening_order_id)
+                    if p.opening_order_id not in self._client_order_ids:
+                        self._client_order_ids.append(p.opening_order_id)
 
         if len(self._client_order_ids) > 0:
             self._is_exit_signal_triggered = True

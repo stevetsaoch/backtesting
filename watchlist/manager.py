@@ -1,23 +1,24 @@
+from __future__ import annotations
+
 import datetime
-import pandas as pd
-from typing import Literal
-from dataclasses import dataclass
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
 
-from nautilus_trader.model import InstrumentId
+import pandas as pd
 from nautilus_trader.indicators.base import Indicator
+from nautilus_trader.model import InstrumentId
 
-from protocols.provider import ClockProvider
-from indicator.schemas import IndicatorMeta, IndicatorFieldConfig
-from indicator.field import TYPE_REGISTRY
 from event.manager import EventManager
-from event.schemas import Event, EventType, EventPayload
+from event.schemas import Event, EventPayload, EventType
+from indicator.field import TYPE_REGISTRY
+from indicator.schemas import IndicatorFieldConfig, IndicatorMeta
+from protocols.provider import ClockProvider
 
 
-# event
 class WatchlistCreatedEvent(Event):
-    event_type: Literal[EventType.CREATE_WATCHLIST] = EventType.CREATE_WATCHLIST
+    event_type: EventType = EventType.CREATE_WATCHLIST
 
 
 @dataclass(frozen=True)
@@ -33,11 +34,11 @@ class WatchListManager(ABC):
     def __init__(
         self,
         indicator_meta_set: list[IndicatorMeta],
-        snapshot_time: datetime.time,
+        snapshot_time: datetime.time | None,
         indicator_instrument_map: dict[str, dict[InstrumentId, Indicator]],
         clock_provider: ClockProvider,
         event_manager: EventManager,
-    ):
+    ) -> None:
         self._field_configs: dict[str, IndicatorFieldConfig] = {
             f.name: f
             for indicator_meta in indicator_meta_set
@@ -71,10 +72,10 @@ class WatchListManager(ABC):
     def watchlist(self) -> list[InstrumentId]: ...
 
     @abstractmethod
-    def update(self, time: datetime.time): ...
+    def update(self, time: datetime.time) -> None: ...
 
     @abstractmethod
-    def reset(self): ...
+    def reset(self) -> None: ...
 
     @abstractmethod
     def _build_watchlist(self) -> list[InstrumentId]: ...
@@ -87,132 +88,129 @@ class WatchListManager(ABC):
 
 
 class ORBWatchListManager(WatchListManager):
-
     @property
-    def data(self):
+    def data(self) -> pd.DataFrame:
         self._data = self._build_dataframe()
         return self._data
 
     @property
-    def snapshot_data(self):
+    def snapshot_data(self) -> pd.DataFrame:
         return self._snapshot_data
 
     @property
-    def is_watchlist_ready(self):
+    def is_watchlist_ready(self) -> bool:
         return self._is_watchlist_ready
 
     @property
-    def watchlist(self):
+    def watchlist(self) -> list[InstrumentId]:
         return self._watchlist
 
-    def update(self, time: datetime.time):
+    def update(self, time: datetime.time) -> None:
         if not self._snapshot_data.empty or self._snapshot_time is None:
             return
 
         if time >= self._snapshot_time:
-            # build watchlist
             self._watchlist = self._build_watchlist()
             self._snapshot_data = self._build_dataframe()
             self._is_watchlist_ready = True
-            # event
             event = self._create_watchlist_event(
                 self._snapshot_data, is_snapshot=True, result=self._watchlist
             )
             self._event_manager.add(event)
 
-    def reset(self):
-        self._snapshot_data: pd.DataFrame = pd.DataFrame()
-        self._is_watchlist_ready: bool = False
-        self._data: pd.DataFrame = pd.DataFrame()
-        self._watchlist: list[InstrumentId] = []
+    def reset(self) -> None:
+        self._snapshot_data = pd.DataFrame()
+        self._is_watchlist_ready = False
+        self._data = pd.DataFrame()
+        self._watchlist = []
 
     def _create_watchlist_event(
         self, data: pd.DataFrame, is_snapshot: bool, result: list[InstrumentId]
-    ):
+    ) -> WatchlistCreatedEvent:
         condition = {
             cfg.name: {"operator": cfg.operator, "threshold": cfg.threshold}
             for cfg in self._field_configs.values()
-            if (cfg.operator is not None and cfg.threshold is not None)
+            if cfg.operator is not None and cfg.threshold is not None
         }
         file_name = (
             "snapshot_indicator_data" if is_snapshot else "latest_indicator_data"
         )
-        result = [str(r) for r in result]
+        result_strs = [str(r) for r in result]
         payload = EventPayload(
             condition=condition,
-            result=result,
+            result=result_strs,
             reference_file_name=file_name,
             reference_data=data,
         )
-
-        event = WatchlistCreatedEvent(
+        return WatchlistCreatedEvent(
             created_at=self._clock_provider.utc_now().replace(tzinfo=None),
             payload=payload,
         )
-        return event
 
     def _build_watchlist(self) -> list[InstrumentId]:
-        wld = defaultdict(list)
+        wld: dict[InstrumentId, list[bool]] = defaultdict(list)
         for ind_pair in self._indicator_instrument_map.values():
             for iid, ind in ind_pair.items():
-                result = []
-                for name, value in ind.get().items():
+                result: list[bool] = []
+                ind_any: Any = ind
+                for name, value in ind_any.get().items():
                     cfg: IndicatorFieldConfig = self._field_configs[name]
-                    if cfg.threshold is None:
+                    if cfg.threshold is None or cfg.operator is None:
                         continue
-                    result.append(cfg.operator.to_operator()(value, cfg.threshold))
+                    op = cfg.operator.to_operator()
+                    if op is None:
+                        raise ValueError(f"Unsupported operator: {cfg.operator!r}")
+                    result.append(bool(op(value, cfg.threshold)))
                 wld[iid].extend(result)
 
-        wl = []
-        for iid, results in wld.items():
-            if all(results):
-                wl.append(iid)
-        return wl
+        return [iid for iid, results in wld.items() if results and all(results)]
 
     def _build_dataframe(self) -> pd.DataFrame:
         edf = self._build_empty_dataframe()
         for v in self._indicator_instrument_map.values():
             for iid, ind in v.items():
-                data = ind.get()
-                if str(iid) in edf[self.COL_INSTRUMENT_ID].values:
-                    edf.loc[df[self.COL_INSTRUMENT_ID] == str(iid), data.keys()] = (
-                        data.values()
-                    )
-                else:
-                    edf.loc[len(edf), "instrument_id"] = str(iid)
-                    edf.loc[edf[self.COL_INSTRUMENT_ID] == str(iid), data.keys()] = (
-                        data.values()
-                    )
+                ind_any: Any = ind
+                data: dict[str, Any] = ind_any.get()
+                iid_str = str(iid)
+                if iid_str not in edf[self.COL_INSTRUMENT_ID].values:
+                    edf.loc[len(edf), self.COL_INSTRUMENT_ID] = iid_str
+                edf.loc[edf[self.COL_INSTRUMENT_ID] == iid_str, list(data.keys())] = (
+                    list(data.values())
+                )
         return edf
 
     def _build_empty_dataframe(self) -> pd.DataFrame:
-        fields = {self.COL_INSTRUMENT_ID: pd.Series(dtype="string")}
+        fields: dict[str, pd.Series] = {
+            self.COL_INSTRUMENT_ID: pd.Series(dtype="string")
+        }
         for cfg in self._field_configs.values():
-            field_type = TYPE_REGISTRY[cfg.field_type]
+            field_type = TYPE_REGISTRY.get(cfg.field_type)
             if field_type in (int, float, bool, str):
-                dtype = field_type
+                dtype: Any = field_type
             elif field_type is datetime.datetime:
                 dtype = "datetime64[ns]"
-            elif field_type in (
-                datetime.time,
-                datetime.date,
-            ):
+            elif field_type in (datetime.time, datetime.date):
                 dtype = "object"
-
+            else:
+                raise ValueError(
+                    f"Unsupported indicator field_type {cfg.field_type!r} for field {cfg.name!r}."
+                )
             fields[cfg.name] = pd.Series(dtype=dtype)
 
         return pd.DataFrame(fields)
 
     def get_snapshot_intraday_high(self, instrument_id: InstrumentId) -> float:
-        v = self.snapshot_data.loc[
-            self.snapshot_data[self.COL_INSTRUMENT_ID] == str(instrument_id),
-            "intraday_high",
-        ].item()
-        return v
+        return float(
+            self.snapshot_data.loc[
+                self.snapshot_data[self.COL_INSTRUMENT_ID] == str(instrument_id),
+                "intraday_high",
+            ].item()
+        )
 
     def get_snapshot_intraday_low(self, instrument_id: InstrumentId) -> float:
-        v = self.snapshot_data.loc[
-            self.snapshot_data[self.COL_INSTRUMENT_ID] == str(instrument_id),
-            "intraday_low",
-        ].item()
-        return v
+        return float(
+            self.snapshot_data.loc[
+                self.snapshot_data[self.COL_INSTRUMENT_ID] == str(instrument_id),
+                "intraday_low",
+            ].item()
+        )

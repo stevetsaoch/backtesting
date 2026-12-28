@@ -11,7 +11,7 @@ from nautilus_trader.model import InstrumentId, ClientOrderId, Bar, BarType
 
 
 from trading_rule.schemas import TradingRule
-from market_data.provider.calendar import TradingCalendarService, utc_to_ny_time
+from market_data.provider.calendar import NY_TZ, TradingCalendarService, utc_to_ny_time
 from protocols.provider import ClockProvider, CacheInfoProvider
 from order.order import OrderTicket
 from event.manager import EventManager
@@ -19,13 +19,11 @@ from event.schemas import EventType, EventPayload, Event
 
 
 class PreOrderValidationEvent(Event):
-    event_type: Literal[EventType.PRE_ORDER_VALIDATION] = EventType.PRE_ORDER_VALIDATION
+    event_type: EventType = EventType.PRE_ORDER_VALIDATION
 
 
 class PostOrderValidationEvent(Event):
-    event_type: Literal[EventType.POST_ORDER_VALIDATION] = (
-        EventType.POST_ORDER_VALIDATION
-    )
+    event_type: EventType = EventType.POST_ORDER_VALIDATION
 
 
 class OrderValidator(ABC):
@@ -108,7 +106,7 @@ class OrderValidator(ABC):
             )
         else:
             f_look_up_key = lambda args, kwargs: (
-                args[0].instrument_id
+                args[0].order_client_order_id
                 if args
                 else kwargs["order_ticket"].order_client_order_id
             )
@@ -168,9 +166,7 @@ class ORBLongOrderValidator(OrderValidator):
     def _effective_close_time(self, configured_close):
         if self._calendar_service is None:
             return configured_close
-        ny_date = self._clock_provider.utc_now().astimezone(
-            __import__("market_data.provider.calendar", fromlist=["NY_TZ"]).NY_TZ
-        ).date()
+        ny_date = self._clock_provider.utc_now().astimezone(NY_TZ).date()
         session = self._calendar_service.get_session_bounds_utc(ny_date)
         if session is not None and session.close_et.time() < configured_close:
             return session.close_et.time()
@@ -204,7 +200,7 @@ class ORBLongOrderValidator(OrderValidator):
 
     @OrderValidator.validation_result(target_attr="_pre_order_validation_result")
     def _validate_remaining_trade(self, instrument_id: InstrumentId):
-        if self._trading_rule.risk_rule.remaining_trade == Decimal(str(0)):
+        if self._trading_rule.risk_rule.remaining_trade <= Decimal("0"):
             return False
         else:
             return True
@@ -250,15 +246,21 @@ class ORBLongOrderValidator(OrderValidator):
     def _validate_intraday_profit_and_loss(self, instrument_id: InstrumentId):
         unr_pnl = self._get_intraday_unrealized_profit(instrument_id)
         r_pnl = self._get_intraday_realized_profit()
-        c_pnl = abs(unr_pnl + r_pnl)
-        if c_pnl >= self._trading_rule.risk_rule.intraday_loss_maximum:
+        total_pnl = unr_pnl + r_pnl
+        if total_pnl <= -self._trading_rule.risk_rule.intraday_loss_maximum:
             return False
         else:
             return True
 
     @OrderValidator.validation_result(target_attr="_post_order_validation_result")
     def _validate_cost_minimum_and_risk_value_minimum(self, order_ticket: OrderTicket):
-        order_risk_value = order_ticket.quantity * (
+        if (
+            order_ticket.quantity is None
+            or order_ticket.order_reference_price is None
+            or order_ticket.order_risk_price is None
+        ):
+            return False
+        order_risk_value = order_ticket.quantity.as_decimal() * (
             order_ticket.order_reference_price - order_ticket.order_risk_price
         )
 
@@ -285,24 +287,27 @@ class ORBLongOrderValidator(OrderValidator):
         total = Decimal("0")
         date = self._clock_provider.utc_now().date()
         open_positions = self._cache_info_provider.positions_open(
-            side=self._position_side, instrument_id=instrument_id
+            side=self._position_side
         )
         for p in open_positions:
             if unix_nanos_to_dt(p.ts_opened).date() == date:
-                latest_bar = self._get_last_bar(instrument_id)
+                latest_bar = self._get_last_bar(p.instrument_id)
+                if latest_bar is None:
+                    continue
                 pnl = p.unrealized_pnl(latest_bar.low)
                 total += pnl.as_decimal()
         return total
 
-    def _get_last_bar(self, instrument_id: InstrumentId) -> Bar:
+    def _get_last_bar(self, instrument_id: InstrumentId) -> Bar | None:
         bar_type = BarType.from_str(
             f"{str(instrument_id)}-{self._trading_rule.order_rule.trading_bar_type}"
         )
-        bar = self._cache_info_provider.bars(bar_type)[0]
-        return bar
+        bars = self._cache_info_provider.bars(bar_type)
+        if not bars:
+            return None
+        return bars[0]
 
     def pre_order_validate(self, instrument_ids: list[InstrumentId]):
-        instrument_id = instrument_ids[0]
         for instrument_id in instrument_ids:
             self._validate_trading_session(instrument_id)
             self._validate_kill_switch(instrument_id)
