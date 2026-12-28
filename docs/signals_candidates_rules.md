@@ -37,7 +37,7 @@ flowchart TD
 | `trading_signal/factor.py` | Rolling bar-buffer factors producing both numeric `.value` (for ranking) and boolean `.signal` (for trigger checks) | `Factor`, `CLVFactor`, `TwoBarHigherCloseFactor`, `OneHourNoNewHigh`, `FACTOR_REGISTRY` |
 | `trading_signal/signal.py` | Bundles a list of `Factor` instances built from `FactorConfig`; fires when every factor's `.signal` is `True` | `build_factor()`, `BaseSignal`, `ORBEntrySignal`, `ORBExitSignal` |
 | `trading_signal/manager.py` | Tracks active entry signals (per watchlist instrument) and exit signals (per open order ticket) and updates them as bars arrive | `InstrumentSignal`, `OrderTicketSignal`, `SignalManager`, `ORBSignalManager` |
-| `trading_signal/schemas.py` | Pydantic V2 configs and preset inbound/outbound schemas | `FactorConfig`, `SignalMeta`, `*PresetInbound`, `*PresetOutbound` |
+| `trading_signal/schemas.py` | Pydantic V2 configs and unified preset schemas | `FactorConfig`, `FactorPreset`, `SignalMeta`, `SignalMetaPreset` |
 | `trading_signal/signal_registry.py` | Maps `"orb_entry_signal"` / `"orb_exit_signal"` to signal classes | `SIGNAL_REGISTRY` |
 | `trading_signal/manager_registry.py` | Maps `"orb_signal_manager"` to `ORBSignalManager` | `SIGNAL_MANAGER_REGISTRY` |
 
@@ -46,14 +46,14 @@ flowchart TD
 |---|---|---|
 | `candidate/manager.py` | Collects triggered entry signals from `SignalManager`, delegates scoring to `CandidateRankingMethod`, and emits telemetry | `CandidateManager`, `ORBCandidateManager` |
 | `candidate/ranking.py` | Flattens signal metrics into rankable tables and computes cross-sectional percentile ranks with configurable tie-breaking and aggregation | `FieldNameMeta`, `SignalResultFlat`, `RankingMetric`, `CandidateRankingMethod`, `PercentileRanking` |
-| `candidate/schemas.py` | Ranking config DTOs, tie-breaking and aggregation enums, and preset inbound/outbound models | `TieBreakingMethod`, `AggregationMethod`, `PercentileRankingConfig`, `ZScoreRankingConfig`, `FactorRankingConfigs`, `RankingConfig` |
+| `candidate/schemas.py` | Ranking config DTOs, tie-breaking and aggregation enums, and unified preset models | `TieBreakingMethod`, `AggregationMethod`, `PercentileRankingConfig`, `ZScoreRankingConfig`, `FactorRankingConfigs`, `RankingConfig`, `*Preset` |
 | `candidate/registry.py` | Maps `"orb_candidate_manager"` and `"percentile"` | `CANDIDATE_MANAGER_REGISTRY`, `RANKING_METHOD_REGISTRY` |
 
 ### `trading_rule/`
 | File | Responsibility | Key Symbols |
 |---|---|---|
 | `trading_rule/manager.py` | Recomputes session-level risk, position, and order limits from current account balance | `compute_estimated_trade_cost()`, `TradingRuleManager`, `ORBTradingRuleManager` |
-| `trading_rule/schemas.py` | Typed rule container and preset inbound/outbound schemas | `PortfolioInfo`, `FeeModelInfo`, `OrderRule`, `PositionRule`, `RiskRule`, `SessionRule`, `TradingRule`, `*PresetInbound`, `*PresetOutbound` |
+| `trading_rule/schemas.py` | Typed rule container (including `SessionRule.daily_reset_at`) and unified preset schema | `PortfolioInfo`, `FeeModelInfo`, `OrderRule`, `PositionRule`, `RiskRule`, `SessionRule`, `TradingRule`, `TradingRulePreset` |
 | `trading_rule/registry.py` | Maps `"orb_trading_rule_manager"` to `ORBTradingRuleManager` | `TRADING_RULE_MANAGER_REGISTRY` |
 
 > **Formula (`ORBTradingRuleManager.update`):**

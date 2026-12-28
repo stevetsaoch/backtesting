@@ -8,7 +8,7 @@ The `strategy/` module owns the NautilusTrader `Strategy` layer executed inside 
 
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
-| `strategy/base.py` | 435 | Abstract generic strategy wiring all registries, session lifecycle, order/position event callbacks, and daily reset | `UTC_TZ`, `BaseCustomStrategyConfig`, `BaseCustomStrategy` |
+| `strategy/base.py` | 443 | Abstract generic strategy wiring all registries, session lifecycle, order/position event callbacks, and DST-aware ET daily reset | `UTC_TZ`, `BaseCustomStrategyConfig`, `BaseCustomStrategy` |
 | `strategy/intraday.py` | 166 | Concrete intraday strategy implementing `_post_on_bar()` and `_forced_close()` | `ConsolidationAndBreakoutConfig`, `ConsolidationAndBreakout` |
 | `strategy/registry.py` | 8 | Registry dicts mapping preset keys to concrete strategy & config classes | `STRATEGY_REGISTRY`, `STRATEGY_CONFIG_REGISTRY` |
 
@@ -64,11 +64,11 @@ flowchart LR
 
 ## Per-File Documentation & Connections
 
-### 1. `strategy/base.py` (435 lines)
+### 1. `strategy/base.py` (443 lines)
 
-**Purpose:** Abstract generic NautilusTrader `Strategy` (`BaseCustomStrategy[T_WL_CO]`) that constructs all runtime managers from registries in `on_start()`, manages session start/end accounting, delegates order/position event hooks to `OrderTicketManager`, and flushes `EventManager` on daily reset.
+**Purpose:** Abstract generic NautilusTrader `Strategy` (`BaseCustomStrategy[T_WL_CO]`) that constructs all runtime managers from registries in `on_start()`, schedules DST-aware ET daily resets via `_schedule_next_daily_reset()` (using `SessionRule.daily_reset_at` and `next_et_time_utc`), manages session start/end accounting, delegates order/position event hooks to `OrderTicketManager`, and flushes `EventManager` on daily reset.
 
-**Symbols:** `UTC_TZ`, `BaseCustomStrategyConfig`, `BaseCustomStrategy` (`__init__`, `on_start`, `_et_time_to_naive_utc`, `_ensure_session_started`, `_emit_account_state`, `on_bar`, `on_order_initialized`, `on_order_submitted`, `on_order_accepted`, `on_order_rejected`, `on_order_canceled`, `on_order_expired`, `on_order_filled`, `on_position_opened`, `on_position_closed`, `on_stop`, `_daily_reset`, `_register_daily_reset`, `_post_on_bar`, `_forced_close`).
+**Symbols:** `UTC_TZ`, `BaseCustomStrategyConfig`, `BaseCustomStrategy` (`__init__`, `on_start`, `_schedule_next_daily_reset`, `_et_time_to_naive_utc`, `_ensure_session_started`, `_emit_account_state`, `on_bar`, `on_order_initialized`, `on_order_submitted`, `on_order_accepted`, `on_order_rejected`, `on_order_canceled`, `on_order_expired`, `on_order_filled`, `on_position_opened`, `on_position_closed`, `on_stop`, `_daily_reset`, `_register_daily_reset`, `_post_on_bar`, `_forced_close`).
 
 #### Imports From This Repo
 | Target | Imported Symbols | Reason |
@@ -85,7 +85,7 @@ flowchart LR
 | `order.order` | `OrderState`, `OrderTicket`, `OrderTicketManager` | Creates `OrderTicketManager` over the shared `order_ticket_book`. |
 | `order.composer` | `OrderTicketComposer` | Type annotation for `self._order_composer`. |
 | `position.registry` | `POSITION_EVALUATOR_REGISTRY` | Instantiates position evaluator in `on_start()`. |
-| `market_data.provider.calendar` | `NY_TZ`, `TradingCalendarService` | Converts ET session times to UTC and handles early-close clamping. |
+| `market_data.provider.calendar` | `NY_TZ`, `TradingCalendarService`, `next_et_time_utc` | Converts ET session times to UTC, schedules DST-aware `daily_reset_at` alerts, and handles early-close clamping. |
 | `event.manager` | `EventManager` | Records lifecycle/account events and flushes via `_register_daily_reset`. |
 | `event.schemas` | `AccountStateUpdatedPayload`, `EventType`, `SessionEndedPayload`, `SessionStartedPayload` | Typed payloads for session and account events. |
 

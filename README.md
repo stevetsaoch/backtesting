@@ -113,5 +113,5 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 
 ```bash
 source .venv/bin/activate
-python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/gui/test_gui_core.py -v
+python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/backtesting/test_entry_point_and_runner.py tests/backtesting/test_preset_loader_and_expander.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/gui/test_gui_core.py tests/gui/test_events_gui.py -v
 ```

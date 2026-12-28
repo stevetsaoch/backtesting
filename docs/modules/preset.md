@@ -2,15 +2,17 @@
 
 ## Purpose
 
-The `preset/` module loads Python preset files from disk, defines the top-level `PresetInbound` / `PresetOutbound` schemas combining every subsystem's preset config, and expands `SweepConfig` parameter axes into a Cartesian product of concrete preset configurations.
+The `preset/` module loads declarative `.toml` preset files on demand (merging environment defaults from `env/config.toml`), defines the unified top-level `Preset` schema combining every subsystem's preset config, and expands `SweepConfig` parameter axes into a Cartesian product of concrete preset copies.
+
+See [docs/examples/consolidation_and_breakout_example.toml](../examples/consolidation_and_breakout_example.toml) for a complete declarative preset example.
 
 ## Files Inventory
 
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
-| `preset/registry.py` | 132 | Discovers & loads preset `.py` files into `RegisteredPreset` entries | `RegisteredPreset`, `_imported_names()`, `PresetRegistry` |
-| `preset/repository.py` | 122 | Expands `SweepConfig` axes into concrete presets + legacy Parquet preset repository | `_find_sweeps()`, `_get_at()`, `expand_preset()`, `PresetRepository` |
-| `preset/schemas.py` | 47 | Top-level composite Pydantic V2 preset models | `PresetInbound`, `PresetOutbound` |
+| `preset/loader.py` | 87 | Resolves and lazily loads `.toml` presets via `tomllib`, applying `VenueEnvConfig` & `NautilusConfig` defaults | `list_preset_names()`, `resolve_preset_path()`, `_apply_env_defaults()`, `load_preset()` |
+| `preset/expander.py` | 105 | Recursively discovers `SweepConfig` axes and expands them into concrete `Preset` copies | `FieldPath`, `SweepEntry`, `_find_sweeps()`, `_get_at()`, `expand_preset()` |
+| `preset/schemas.py` | 27 | Unified top-level composite Pydantic V2 `Preset` model | `Preset` |
 
 ---
 
@@ -23,12 +25,12 @@ flowchart LR
         MIS_M["mission/manager.py"]
         MIS_S["mission/schemas.py"]
         MIS_ST["mission/store.py"]
-        TST["tests/backtesting/\ntest_entry_point_and_runner.py\ntest_mission_refactor.py"]
+        TST["tests/backtesting/\ntest_preset_loader_and_expander.py\ntest_entry_point_and_runner.py\ntest_mission_refactor.py"]
     end
 
     subgraph Pre["preset/"]
-        REG["registry.py"]
-        REPO["repository.py"]
+        LDR["loader.py"]
+        EXP["expander.py"]
         SCH["schemas.py"]
     end
 
@@ -38,32 +40,32 @@ flowchart LR
         CAN["candidate/schemas.py"]
         TR["trading_rule/schemas.py"]
         RSCH["schemas.py"]
-        MIX["mixin/mixin.py"]
     end
 
     subgraph Ext["External Libraries"]
-        PYD["pydantic / pandas / stdlib"]
+        PYD["pydantic / tomllib / stdlib"]
     end
 
-    MAIN --> REG
-    MIS_M --> REPO
+    MAIN --> LDR
+    MIS_M --> EXP
     MIS_M --> SCH
     MIS_S --> SCH
     MIS_ST --> SCH
-    TST --> REG
-    TST --> REPO
+    TST --> LDR
+    TST --> EXP
     TST --> SCH
 
-    REG --> SCH
-    REPO --> SCH
-    REPO --> RSCH
-    REPO --> MIX
+    LDR --> SCH
+    LDR --> RSCH
+    EXP --> SCH
+    EXP --> RSCH
     SCH --> IND
     SCH --> TS
     SCH --> CAN
     SCH --> TR
     SCH --> RSCH
-    REPO --> PYD
+    LDR --> PYD
+    EXP --> PYD
     SCH --> PYD
 ```
 
@@ -71,23 +73,23 @@ flowchart LR
 
 ## Per-File Documentation & Connections
 
-### 1. `preset/registry.py` (132 lines)
-**Purpose:** Scans a presets directory via AST/importlib inspection (`_imported_names()`) and loads `PresetOutbound` objects into `PresetRegistry`.
-- **Imports From This Repo:** `preset.schemas.PresetOutbound`.
-- **External Libraries:** `ast`, `importlib.util`, `sys`, `collections.abc.Iterator`, `dataclasses.dataclass`, `pathlib.Path`, `types.ModuleType`.
-- **Used By (Callers):** `main.py` (line 134), `tests/backtesting/test_entry_point_and_runner.py` (line 19).
+### 1. `preset/loader.py` (87 lines)
+**Purpose:** Lazily resolves a preset name (in `preset/presets/<name>.toml`, skipping `_*.toml`) or explicit `.toml` file path, parses it with `tomllib`, merges omitted `venue_preset`, `catalog_preset.catalog_path`, and `trading_rule_preset.{venue,currency,balance}` defaults from `env/config.toml`, and validates into `Preset`.
+- **Imports From This Repo:** `preset.schemas.Preset`, `schemas.{NautilusConfig, VenueEnvConfig}`.
+- **External Libraries:** `tomllib`, `pathlib.Path`, `typing.Any`.
+- **Used By (Callers):** `main.py`, `tests/backtesting/{test_preset_loader_and_expander,test_entry_point_and_runner}.py`.
 
-### 2. `preset/repository.py` (122 lines)
-**Purpose:** `expand_preset()` recursively discovers `SweepConfig` fields (`_find_sweeps()`) and generates their Cartesian product (`itertools.product`); `PresetRepository` persists/loads legacy Parquet preset tables.
-- **Imports From This Repo:** `mixin.mixin.FileNameMixin`, `preset.schemas.PresetOutbound`, `schemas.SweepConfig`.
-- **External Libraries:** `itertools.product`, `pathlib.Path`, `typing.Any`, `pandas`, `pydantic.BaseModel`.
-- **Used By (Callers):** `mission/manager.py` (line 23), `tests/backtesting/test_entry_point_and_runner.py` (line 20).
+### 2. `preset/expander.py` (105 lines)
+**Purpose:** `expand_preset()` recursively discovers `SweepConfig` fields (`_find_sweeps()`, supporting both single `SweepConfig` and `list[SweepConfig]`), validates target fields and non-empty values, generates their Cartesian product (`itertools.product`), and clears `sweep = None` on each concrete `Preset` copy.
+- **Imports From This Repo:** `preset.schemas.Preset`, `schemas.SweepConfig`.
+- **External Libraries:** `itertools.product`, `typing.Any`, `pydantic.BaseModel`.
+- **Used By (Callers):** `mission/manager.py`, `tests/backtesting/{test_preset_loader_and_expander,test_entry_point_and_runner}.py`.
 
-### 3. `preset/schemas.py` (47 lines)
-**Purpose:** Composite `PresetInbound` (post-expansion, concrete values) and `PresetOutbound` (pre-expansion, allows `SweepConfig` axes) models aggregating every subsystem's preset schema.
+### 3. `preset/schemas.py` (27 lines)
+**Purpose:** Unified composite `Preset` model aggregating every subsystem's preset schema (indicators, trading signals, candidate ranking, trading rules, catalog, managers, venue, backtesting).
 - **Imports From This Repo:** `indicator.schemas`, `trading_signal.schemas`, `candidate.schemas`, `trading_rule.schemas`, `schemas`.
 - **External Libraries:** `pydantic.BaseModel`.
-- **Used By (Callers):** `preset/{registry,repository}.py`, `mission/{manager,schemas,store}.py`, `tests/backtesting/test_mission_refactor.py` (line 37).
+- **Used By (Callers):** `preset/{loader,expander}.py`, `mission/{manager,schemas,store}.py`, `tests/backtesting/{test_preset_loader_and_expander,test_mission_refactor}.py`.
 
 ---
 

@@ -45,7 +45,7 @@ sequenceDiagram
         STR->>STR: reset per-bar managers & clear _current_session_bars
     end
 
-    Note over ACT,STR: Daily rollover timer fires at 23:59:59 UTC
+    Note over ACT,STR: Daily rollover alert fires at daily_reset_at (ET, default 23:59:59, DST-aware)
     ACT->>IND: reset()
     ACT->>WL: reset()
     STR->>EVT: save_and_reset() [atomic Parquet flush]
@@ -81,7 +81,7 @@ Detailed file-by-file connection doc: [modules/actor.md](modules/actor.md)
 
 | File | Responsibility | Key Symbols |
 |---|---|---|
-| `actor/base.py` | Abstract Nautilus `Actor` managing bar subscriptions, indicator registration, daily reset timer (`23:59:59`), and `post_on_bar` time alert (`+2s`) | `BaseCustomActorConfig`, `BaseCustomActor` |
+| `actor/base.py` | Abstract Nautilus `Actor` managing bar subscriptions, indicator registration, DST-aware ET daily reset alert (`daily_reset_at`, default `23:59:59`), and `post_on_bar` time alert (`+2s`) | `BaseCustomActorConfig`, `BaseCustomActor` |
 | `actor/intraday.py` | Concrete actor converting UTC session time to US/Eastern (`utc_to_ny_time`) before updating `ORBWatchListManager` | `ConsolidationAndBreakoutIndicatorManageActorConfig`, `ConsolidationAndBreakoutIndicatorManageActor` |
 | `actor/registry.py` | Maps actor name keys (`"consolidation_and_breakout"`) to actor & config classes | `ACTOR_REGISTRY`, `ACTOR_CONFIG_REGISTRY` |
 
@@ -101,7 +101,7 @@ Detailed file-by-file connection doc: [modules/actor.md](modules/actor.md)
 | `indicator/field.py` | Stateful intraday indicator fields (OHLC, high/low timestamps, trading value, amplitude, ATR) + `TYPE_REGISTRY` | `IndicatorField`, `IntradayOpenField`, `IntradayHighField`, `IntradayLowField`, `IntradayHighUpdatedAtField`, `IntradayLowUpdatedAtField`, `IntradayTradingValueField`, `IntradayAmplitudeField`, `IntradayATRField` |
 | `indicator/field_registry.py` | Maps field names to `IndicatorField` classes | `FIELD_REGISTRY` |
 | `indicator/indicator_registry.py` | Maps indicator names to `CustomIndicator` classes | `INDICATOR_REGISTRY` |
-| `indicator/schemas.py` | Pydantic V2 configs & preset inbound/outbound schemas | `IndicatorFieldConfig`, `IndicatorMeta`, `*PresetInbound`, `*PresetOutbound` |
+| `indicator/schemas.py` | Pydantic V2 configs & unified preset schemas | `IndicatorFieldConfig`, `IndicatorFieldPreset`, `IndicatorMeta`, `IndicatorMetaPreset` |
 | `indicator/util.py` | Factory building field instances from `IndicatorFieldConfig` list | `build_fields()` |
 
 ### `watchlist/`

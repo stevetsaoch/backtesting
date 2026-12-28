@@ -13,7 +13,7 @@ The `trading_signal/` module evaluates rolling bar-buffer **factors** (`CLVFacto
 | `trading_signal/signal_registry.py` | 7 | Maps signal names to `BaseSignal` subclasses | `SIGNAL_REGISTRY` |
 | `trading_signal/manager.py` | 183 | Tracks active entry/exit signals and updates them on each bar batch | `InstrumentSignal`, `OrderTicketSignal`, `SignalManager`, `SIGNAL_MANAGER`, `ORBSignalManager` |
 | `trading_signal/manager_registry.py` | 3 | Maps `"orb_signal_manager"` to `ORBSignalManager` | `SIGNAL_MANAGER_REGISTRY` |
-| `trading_signal/schemas.py` | 72 | Factor/signal config & preset inbound/outbound schemas | `FactorConfig`, `FactorPresetInbound`, `FactorPresetOutbound`, `SignalMeta`, `SignalMetaPresetInbound`, `SignalMetaPresetOutbound` |
+| `trading_signal/schemas.py` | 56 | Factor/signal config & unified preset schemas | `FactorConfig`, `FactorPreset`, `SignalMeta`, `SignalMetaPreset` |
 
 ---
 
@@ -115,9 +115,9 @@ flowchart LR
 - **Imports From This Repo:** `trading_signal.manager.ORBSignalManager`.
 - **Used By (Callers):** `strategy/base.py` (line 24).
 
-### 6. `trading_signal/schemas.py` (72 lines)
-**Purpose:** Runtime and preset sweep schemas for factors and signals.
-- **Imports From This Repo:** `candidate.schemas.{FactorRankingConfigs, AggregationMethod, FactorRankingPresetOutbound}`, `schemas.{Operator, SweepConfig}`.
+### 6. `trading_signal/schemas.py` (56 lines)
+**Purpose:** Runtime and unified preset/sweep schemas for factors and signals (`FactorConfig`, `FactorPreset`, `SignalMeta`, `SignalMetaPreset`).
+- **Imports From This Repo:** `candidate.schemas.{FactorRankingConfigs, AggregationMethod, FactorRankingPreset}`, `schemas.{Operator, SweepConfig}`.
 - **External Libraries:** `pydantic.BaseModel`, `dataclasses.dataclass`.
 - **Used By (Callers):** `trading_signal/{manager,signal}.py`, `candidate/ranking.py`, `strategy/base.py`, `mission/{builder,manager,schemas}.py`, `preset/schemas.py`, `tests/backtesting/{test_mission_refactor,test_trading_engine_fixes}.py`.
 

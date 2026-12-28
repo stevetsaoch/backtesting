@@ -7,14 +7,14 @@ The `actor/` module owns the NautilusTrader `Actor` layer that runs alongside th
 - Subscribes to market bars for every instrument/bar type in the mission catalog.
 - Instantiates and registers intraday indicators from mission metadata (`IndicatorMeta`).
 - Creates and owns the session's watchlist manager via `WATCHLIST_MANAGER_REGISTRY`.
-- Schedules two clock-driven hooks: a per-timestamp `+2s` `post_on_bar` alert (so all instruments' bars at a timestamp update indicators before evaluating the watchlist) and a `daily_reset` timer at `23:59:59`.
+- Schedules two clock-driven hooks: a per-timestamp `+2s` `post_on_bar` alert (so all instruments' bars at a timestamp update indicators before evaluating the watchlist) and a DST-aware `daily_reset` time alert at `daily_reset_at` (ET, default `23:59:59`).
 - Exposes `get_watchlist_manager()` so `strategy/` can consume the watchlist without coupling to actor internals.
 
 ## Files Inventory
 
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
-| `actor/base.py` | 142 | Abstract base actor & frozen config handling subscriptions, indicator registration, watchlist initialization, and clock scheduling | `BaseCustomActorConfig`, `BaseCustomActor` |
+| `actor/base.py` | 149 | Abstract base actor & frozen config handling subscriptions, indicator registration, watchlist initialization, and DST-aware clock scheduling | `BaseCustomActorConfig`, `BaseCustomActor` |
 | `actor/intraday.py` | 37 | Concrete intraday actor implementing UTC→ET snapshot updates and reset callback execution | `ConsolidationAndBreakoutIndicatorManageActorConfig`, `ConsolidationAndBreakoutIndicatorManageActor` |
 | `actor/registry.py` | 12 | Registry dicts mapping preset string keys to actor & config classes | `ACTOR_REGISTRY`, `ACTOR_CONFIG_REGISTRY` |
 
@@ -41,7 +41,7 @@ flowchart LR
         WL_I["watchlist/interfaces.py\nT_WL_CO\nORBWatchlistManagerInterface"]
         WL_R["watchlist/registry.py\nWATCHLIST_MANAGER_REGISTRY"]
         EVT["event/manager.py\nEventManager"]
-        CAL["market_data/provider/calendar.py\nutc_to_ny_time"]
+        CAL["market_data/provider/calendar.py\nutc_to_ny_time\nnext_et_time_utc"]
     end
 
     subgraph External["External Libraries (nautilus_trader)"]
@@ -61,6 +61,7 @@ flowchart LR
     BASE --> WL_I
     BASE --> WL_R
     BASE --> EVT
+    BASE --> CAL
     BASE --> NT
     INT --> CAL
     INT --> WL_I
@@ -82,7 +83,7 @@ sequenceDiagram
     ENG->>ACT: on_start()
     ACT->>ENG: subscribe_bars(bt) [for all bar_types]
     ACT->>WL: instantiate via WATCHLIST_MANAGER_REGISTRY
-    ACT->>CLK: set_timer("daily_reset", 23:59:59, 1d, fire_immediately=True)
+    ACT->>CLK: _schedule_next_daily_reset(data_start_datetime) -> set_time_alert("daily_reset", next_et_time_utc)
     ACT->>ACT: _register_daily_reset(watchlist_manager.reset)
     ACT->>ACT: _register_indicator() [validate bar specs + register_indicator_for_bars]
 
@@ -99,9 +100,10 @@ sequenceDiagram
         end
     end
 
-    CLK->>ACT: _daily_reset(event)
+    CLK->>ACT: _on_daily_reset(event) -> _daily_reset(event)
     ACT->>ACT: invoke all _reset_callbacks (watchlist + indicators)
     ACT->>ACT: _current_session_datetime = None
+    ACT->>CLK: _schedule_next_daily_reset(clock.utc_now())
 
     ENG->>ACT: on_stop()
 ```
@@ -117,8 +119,10 @@ sequenceDiagram
 **Symbols:**
 - `BaseCustomActorConfig(ActorConfig, frozen=True)` — marker config class (currently no extra fields).
 - `BaseCustomActor(Actor, ABC, Generic[T_WL_CO])`
-  - `__init__(config, event_manager, warmup_data_start_datetime, data_start_datetime, bar_types, indicator_meta_set, snapshot_time, watchlist_manager_name)` — stores runtime references, initializes `_reset_callbacks`, `_current_session_datetime = None`, and `_indicator_instrument_map`.
-  - `on_start()` — subscribes to all `bar_types`, builds `self._watchlist_manager` from `WATCHLIST_MANAGER_REGISTRY`, registers the `daily_reset` timer, registers `watchlist_manager.reset`, and calls `_register_indicator()`.
+  - `__init__(config, event_manager, warmup_data_start_datetime, data_start_datetime, bar_types, indicator_meta_set, snapshot_time, watchlist_manager_name, daily_reset_at=datetime.time(23, 59, 59))` — stores runtime references, initializes `_reset_callbacks`, `_current_session_datetime = None`, `_daily_reset_at`, and `_indicator_instrument_map`.
+  - `on_start()` — subscribes to all `bar_types`, builds `self._watchlist_manager` from `WATCHLIST_MANAGER_REGISTRY`, schedules the first `daily_reset` alert via `_schedule_next_daily_reset(self._data_start_datetime)`, registers `watchlist_manager.reset`, and calls `_register_indicator()`.
+  - `_schedule_next_daily_reset(reference_utc)` — computes `next_et_time_utc(reference_utc, self._daily_reset_at)` and calls `self.clock.set_time_alert("daily_reset", ...)`.
+  - `_on_daily_reset(event)` — calls `self._daily_reset(event)` and re-schedules the next day's alert from `self.clock.utc_now()`.
   - `on_bar(bar)` — advances `_current_session_datetime` and schedules a `+2s` `post_on_bar` alert whenever `current_datetime` moves forward.
   - `get_watchlist_manager() -> T_WL_CO` — accessor used by `BaseCustomStrategy` via `WatchlistManagerProvider`.
   - `_register_indicator()` — resolves each `IndicatorMeta` via `INDICATOR_REGISTRY`, verifies required bar specs are subscribed for every instrument, instantiates one indicator per `(meta.name, instrument_id)`, registers its `reset` callback, and calls `self.register_indicator_for_bars(bt, t_ind)`.
@@ -131,6 +135,7 @@ sequenceDiagram
 | `indicator.schemas.IndicatorMeta` | Repo schema | Describes each indicator's `name`, `indicator_name` registry key, and `field_configs` (including `bar_spec_requirement`). |
 | `indicator.indicator_registry.INDICATOR_REGISTRY` | Repo registry | Resolves `indm.indicator_name` string keys to concrete `Indicator` classes inside `_register_indicator()`. |
 | `event.manager.EventManager` | Repo service | Forwarded to the constructed watchlist manager so `WATCHLIST_CREATED` events are recorded under the active run/mission. |
+| `market_data.provider.calendar.next_et_time_utc` | Repo helper | Computes the next DST-aware naive UTC timestamp matching `daily_reset_at` in `America/New_York`. |
 | `watchlist.interfaces.T_WL_CO` | Repo protocol | Covariant generic type variable binding `BaseCustomActor` and `get_watchlist_manager()` to the concrete watchlist protocol. |
 | `watchlist.registry.WATCHLIST_MANAGER_REGISTRY` | Repo registry | Resolves `self._watchlist_manager_name` to a concrete watchlist manager class during `on_start()`. |
 | `nautilus_trader.common.actor.Actor` | External | Base event-loop component providing `self.clock`, `subscribe_bars()`, and `register_indicator_for_bars()`. |
@@ -148,7 +153,7 @@ sequenceDiagram
 
 #### Invariants & Gotchas
 - **Strict bar-spec check:** `_register_indicator()` computes `bar_spec_requirement_from_fields` across all `field_configs` and checks `.issubset(bts_spec)` using `"{step}-{aggregation}"`. Missing bar specs fail fast with `ValueError`.
-- **Daily reset timing:** `daily_reset` starts at `data_start_datetime.replace(hour=23, minute=59, second=59, microsecond=0)` with `interval=timedelta(days=1)` and `fire_immediately=True`.
+- **Daily reset timing:** `_schedule_next_daily_reset()` schedules a one-shot `set_time_alert("daily_reset", ...)` via `next_et_time_utc(reference_utc, self._daily_reset_at)` and `_on_daily_reset()` re-schedules the next day's alert after each reset so EST/EDT transitions stay aligned to `America/New_York` wall-clock time.
 - **Alert batching:** Scheduling `post_on_bar` at `current_datetime + 2s` ensures all instruments sharing a bar timestamp have finished updating their indicators before `_post_on_bar()` evaluates the watchlist.
 - **Registry lookup failure:** An unknown `indm.indicator_name` raises `Exception("Not valid indicator")` rather than `KeyError`.
 

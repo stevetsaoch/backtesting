@@ -10,7 +10,7 @@ The `trading_rule/` module stores all session/portfolio/risk/position/order/fee 
 |---|---|---|---|
 | `trading_rule/manager.py` | 97 | Computes derived session risk & cost budgets from account balance | `compute_estimated_trade_cost()`, `TradingRuleManager`, `ORBTradingRuleManager` |
 | `trading_rule/registry.py` | 3 | Maps `"orb_trading_rule_manager"` to `ORBTradingRuleManager` | `TRADING_RULE_MANAGER_REGISTRY` |
-| `trading_rule/schemas.py` | 149 | Pydantic V2 container for all rule groups + preset inbound/outbound schemas | `PortfolioInfo`, `FeeModelInfo`, `OrderRule`, `PositionRule`, `RiskRule`, `SessionRule`, `TradingRule`, `TradingRulePresetInbound`, `TradingRulePresetOutbound` |
+| `trading_rule/schemas.py` | 116 | Pydantic V2 container for all rule groups (incl. `SessionRule.daily_reset_at`) + unified preset schema | `PortfolioInfo`, `FeeModelInfo`, `OrderRule`, `PositionRule`, `RiskRule`, `SessionRule`, `TradingRule`, `TradingRulePreset` |
 
 ---
 
@@ -79,8 +79,8 @@ flowchart LR
 - **Imports From This Repo:** `trading_rule.manager.ORBTradingRuleManager`.
 - **Used By (Callers):** `strategy/base.py` (line 26).
 
-### 3. `trading_rule/schemas.py` (149 lines)
-**Purpose:** Defines the structured `TradingRule` hierarchy (`PortfolioInfo`, `FeeModelInfo`, `OrderRule`, `PositionRule`, `RiskRule`, `SessionRule`) and preset sweep inbound/outbound DTOs.
+### 3. `trading_rule/schemas.py` (116 lines)
+**Purpose:** Defines the structured `TradingRule` hierarchy (`PortfolioInfo`, `FeeModelInfo`, `OrderRule`, `PositionRule`, `RiskRule`, `SessionRule` with `daily_reset_at`) and unified `TradingRulePreset` DTO.
 - **Imports From This Repo:** `schemas.SweepConfig`.
 - **External Libraries:** `datetime`, `decimal.Decimal`, `pydantic.{BaseModel, ConfigDict}`, `nautilus_trader.model.{Venue, Currency}`.
 - **Used By (Callers):** `trading_rule/manager.py`, `strategy/base.py`, `runner.py`, `order/{composer,validator}.py`, `position/evaluator.py`, `mission/{builder,manager,schemas}.py`, `preset/schemas.py`, `tests/backtesting/{test_mission_refactor,test_session_alignment,test_trading_engine_fixes}.py`.

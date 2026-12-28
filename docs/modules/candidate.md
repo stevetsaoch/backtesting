@@ -11,7 +11,7 @@ The `candidate/` module takes instruments whose entry signals have triggered, fl
 | `candidate/manager.py` | 169 | Selects triggered instruments, invokes ranking method, emits telemetry | `CandidateManager`, `ORBCandidateManager` |
 | `candidate/ranking.py` | 185 | Flattens signal metrics and computes percentile ranks & aggregations | `FieldNameMeta`, `SignalResultFlat`, `RankingMetric`, `CandidateRankingMethod`, `CANDIDATE_RANKING_METHOD`, `PercentileRanking` |
 | `candidate/registry.py` | 5 | Maps `"orb_candidate_manager"` and `"percentile"` | `CANDIDATE_MANAGER_REGISTRY`, `RANKING_METHOD_REGISTRY` |
-| `candidate/schemas.py` | 84 | Tie-breaking/aggregation enums, ranking configs, preset inbound/outbound schemas | `TieBreakingMethod`, `AggregationMethod`, `PercentileRankingConfig`, `ZScoreRankingConfig`, `FactorRankingConfigs`, `RankingConfig`, `*PresetInbound`, `*PresetOutbound` |
+| `candidate/schemas.py` | 65 | Tie-breaking/aggregation enums, ranking configs, unified preset schemas | `TieBreakingMethod`, `AggregationMethod`, `PercentileRankingConfig`, `ZScoreRankingConfig`, `FactorRankingConfigs`, `RankingConfig`, `PercentileRankingPreset`, `ZScoreRankingPreset`, `FactorRankingPreset`, `RankingPreset` |
 
 ---
 
@@ -90,8 +90,8 @@ flowchart LR
 - **Imports From This Repo:** `candidate.manager.ORBCandidateManager`, `candidate.ranking.PercentileRanking`.
 - **Used By (Callers):** `strategy/base.py` (line 28).
 
-### 4. `candidate/schemas.py` (84 lines)
-**Purpose:** Defines ranking enums (`TieBreakingMethod`, `AggregationMethod`), runtime configs, and preset inbound/outbound schemas.
+### 4. `candidate/schemas.py` (65 lines)
+**Purpose:** Defines ranking enums (`TieBreakingMethod`, `AggregationMethod`), runtime configs, and unified preset schemas (`PercentileRankingPreset`, `ZScoreRankingPreset`, `FactorRankingPreset`, `RankingPreset`).
 - **Imports From This Repo:** `util.enum_value_factory` (unwraps enum values when converting dataclasses to dicts).
 - **External Libraries:** `enum`, `pydantic.BaseModel`, `dataclasses.{dataclass, asdict}`.
 - **Used By (Callers):** `trading_signal/schemas.py` (line 3), `mission/{builder,manager,schemas}.py`, `preset/schemas.py`, `tests/backtesting/{test_mission_refactor,test_trading_engine_fixes}.py`.

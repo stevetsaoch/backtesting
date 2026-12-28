@@ -12,7 +12,7 @@ The `indicator/` module defines stateful intraday indicator fields (OHLC, high/l
 | `indicator/field_registry.py` | 21 | Maps field names to `IndicatorField` subclasses | `FIELD_REGISTRY` |
 | `indicator/indicator.py` | 52 | Wraps a dict of `IndicatorField` objects in a Nautilus `Indicator` | `CustomIndicator`, `IntradayShortPeriodIndicator` |
 | `indicator/indicator_registry.py` | 5 | Maps indicator names to `CustomIndicator` subclasses | `INDICATOR_REGISTRY` |
-| `indicator/schemas.py` | 65 | Field & indicator metadata + preset inbound/outbound schemas | `IndicatorFieldConfig`, `IndicatorFieldPresetInbound`, `IndicatorFieldPresetOutbound`, `IndicatorMeta`, `IndicatorMetaPresetInbound`, `IndicatorMetaPresetOutbound` |
+| `indicator/schemas.py` | 52 | Field & indicator metadata + unified preset schemas | `IndicatorFieldConfig`, `IndicatorFieldPreset`, `IndicatorMeta`, `IndicatorMetaPreset` |
 | `indicator/util.py` | 29 | Topologically builds fields from `IndicatorFieldConfig` list | `build_fields()` |
 
 ---
@@ -99,8 +99,8 @@ flowchart LR
 - **Imports From This Repo:** `indicator.indicator.IntradayShortPeriodIndicator`.
 - **Used By (Callers):** `actor/base.py` (line 15) — resolves indicator class in `_register_indicator()`.
 
-### 5. `indicator/schemas.py` (65 lines)
-**Purpose:** Defines runtime (`IndicatorFieldConfig`, `IndicatorMeta`) and preset sweep inbound/outbound models.
+### 5. `indicator/schemas.py` (52 lines)
+**Purpose:** Defines runtime (`IndicatorFieldConfig`, `IndicatorMeta`) and unified preset/sweep models (`IndicatorFieldPreset`, `IndicatorMetaPreset`).
 - **Imports From This Repo:** `schemas.{Operator, SweepConfig}` — operator enum for watchlist filters and sweep-axis configs.
 - **External Libraries:** `dataclasses.{dataclass, field}`, `pydantic.BaseModel`.
 - **Used By (Callers):**

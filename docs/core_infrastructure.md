@@ -58,7 +58,7 @@ Central Pydantic V2 schema library shared by config, legacy IB/Alpaca historical
 | **IBKR (Legacy / Historical)** | `IBInfo`, `IBConnectionPoolInfo`, `IBConnectionInfo`, `IBHistoricalBarRequest`, `HistoricalBarBase`, `HistoricalBarTask`, `HistoricalBarRequest`, `HistoricalBar`, `IbkrBar`, `USStockDefault` |
 | **Watchlist / Filter DSL** | `Field`, `Operator`, `UniversalStockPoolCondition` |
 | **Nautilus Identifiers** | `NautilusEquityTask`, `NautilusInstrumentId`, `NautilusBarType`, `build_bar_type_str()` |
-| **Backtesting & Presets** | `DataConfig`, `VenueConfig`, `SessionConfig`, `ManagerConfig`, `CatalogConfig`, `BacktestingConfig`, `SweepConfig`, plus paired `*PresetInbound` / `*PresetOutbound` models |
+| **Backtesting & Presets** | `DataConfig`, `VenueConfig`, `SessionConfig`, `ManagerConfig`, `CatalogConfig`, `BacktestingConfig`, `SweepConfig`, plus unified `*Preset` models (`VenuePreset`, `ManagerPreset`, `BarPreset`, `CatalogPreset`, `WarmupDataDatetimeDeltaPreset`, `BacktestingPreset`) |
 
 ### `util.py`
 General-purpose helpers used across ingestion, orchestration, and analysis:
@@ -81,4 +81,3 @@ General-purpose helpers used across ingestion, orchestration, and analysis:
 
 ### `mixin/mixin.py`
 - `DailyResetMixin`: callback registration pattern (`_init_daily_reset()`, `_register_daily_reset(cb)`) so actors and strategies can reset intraday managers at session rollover.
-- `FileNameMixin`: shared Parquet filename constants (`PRESETS_PARQUET`, `MISSIONS_PARQUET`).
