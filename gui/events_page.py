@@ -18,6 +18,7 @@ from gui.components.event_funnel import build_event_funnel_figure
 from gui.components.nav import apply_viewer_theme, render_top_nav
 from gui.components.order_lifetime import build_order_lifetime_figure
 from gui.event_loader import (
+    build_connected_lifecycle_steps,
     discover_missions,
     filter_event_rows,
     filter_order_summaries,
@@ -133,6 +134,13 @@ ORDER_TABLE_COLUMNS: list[dict[str, Any]] = [
         "name": "terminal_status",
         "label": "Status",
         "field": "terminal_status",
+        "align": "left",
+        "sortable": True,
+    },
+    {
+        "name": "position_display",
+        "label": "Position",
+        "field": "position_display",
         "align": "left",
         "sortable": True,
     },
@@ -350,6 +358,26 @@ def _orders_to_table_dicts(orders: Sequence[OrderSummary]) -> list[dict[str, Any
             px_disp = o.order_price
         else:
             px_disp = "MKT"
+
+        pos_disp = "—"
+        pos_tone = "none"
+        if o.position_status == "OPEN":
+            pos_disp = f"OPEN ({o.position_role})"
+            pos_tone = "open"
+        elif o.position_status == "CLOSED":
+            if o.position_pnl is not None:
+                try:
+                    pnl_val = float(o.position_pnl)
+                    sign = "+" if pnl_val > 0 else ""
+                    pos_disp = f"CLOSED {sign}{o.position_pnl}"
+                    pos_tone = "win" if pnl_val >= 0 else "loss"
+                except ValueError:
+                    pos_disp = f"CLOSED {o.position_pnl}"
+                    pos_tone = "open"
+            else:
+                pos_disp = f"CLOSED ({o.position_role})"
+                pos_tone = "open"
+
         rows.append(
             {
                 "client_order_id": o.client_order_id,
@@ -362,6 +390,8 @@ def _orders_to_table_dicts(orders: Sequence[OrderSummary]) -> list[dict[str, Any
                 "quantity": o.quantity,
                 "price_display": px_disp,
                 "terminal_status": o.terminal_status,
+                "position_display": pos_disp,
+                "position_tone": pos_tone,
                 "lifetime_label": o.lifetime_label,
                 "lifetime_s": o.lifetime_s,
             }
@@ -369,7 +399,11 @@ def _orders_to_table_dicts(orders: Sequence[OrderSummary]) -> list[dict[str, Any
     return rows
 
 
-def _order_steps_to_table_dicts(order: OrderSummary) -> list[dict[str, Any]]:
+def _order_steps_to_table_dicts(
+    order: OrderSummary,
+    position_spans: Sequence[TradePositionSpan] = (),
+) -> list[dict[str, Any]]:
+    steps = build_connected_lifecycle_steps(order, position_spans)
     return [
         {
             "seq": s.seq,
@@ -380,7 +414,7 @@ def _order_steps_to_table_dicts(order: OrderSummary) -> list[dict[str, Any]]:
             "elapsed_label": f"+{format_duration(s.elapsed_s)}",
             "summary": s.summary,
         }
-        for s in order.steps
+        for s in steps
     ]
 
 
@@ -625,7 +659,9 @@ def register_events_page(settings: GuiSettings) -> None:
                 else None
             )
             lifetime_header.clear()
+            lifetime_position_card.clear()
             if order is None:
+                lifetime_position_card.set_visibility(False)
                 with lifetime_header:
                     ui.label("Order Lifetime").classes(
                         "text-caption font-semibold text-grey-3 uppercase tracking-wide"
@@ -648,6 +684,13 @@ def register_events_page(settings: GuiSettings) -> None:
                 if order.trade_id
                 else []
             )
+            linked_spans = [
+                p
+                for p in pos_spans
+                if p.opening_order_id == order.client_order_id
+                or p.closing_order_id == order.client_order_id
+                or order.position_role == "protects"
+            ]
             has_group = len(siblings) > 1 or bool(pos_spans)
             if not has_group and state.show_trade_group:
                 state.show_trade_group = False
@@ -713,6 +756,91 @@ def register_events_page(settings: GuiSettings) -> None:
                                 on_click=_trace_this_trade,
                             ).props("dense outline no-caps size=sm color=teal-5")
 
+            # Linked Position summary card (visible whenever order connects to a position)
+            if linked_spans:
+                pos = linked_spans[0]
+                lifetime_position_card.set_visibility(True)
+                role_label = {
+                    "opens": "Opened Position",
+                    "closes": "Closed Position",
+                    "protects": "Protected Position",
+                }.get(order.position_role, "Linked Position")
+                pnl_cls = "text-grey-3"
+                pnl_disp = "OPEN"
+                if pos.realized_pnl is not None:
+                    try:
+                        pnl_f = float(pos.realized_pnl)
+                        pnl_cls = "text-teal-4" if pnl_f >= 0 else "text-red-4"
+                        pnl_disp = f"{'+' if pnl_f > 0 else ''}{pos.realized_pnl}"
+                    except ValueError:
+                        pnl_disp = pos.realized_pnl
+                dur_disp = (
+                    format_duration(pos.duration_s)
+                    if pos.duration_s is not None
+                    else "open"
+                )
+                with lifetime_position_card:
+                    with ui.row().classes("w-full items-center justify-between gap-2 wrap"):
+                        with ui.row().classes("items-center gap-2 wrap"):
+                            ui.badge(role_label, color="purple-7").props("outline")
+                            ui.badge(
+                                f"{pos.side} · {pos.status}",
+                                color="teal-7" if pos.status == "CLOSED" else "amber-8",
+                            ).props("outline")
+                            ui.label(pos.position_id).classes(
+                                "text-caption font-mono text-grey-3"
+                            )
+                            ui.label(
+                                f"Qty {pos.quantity or '—'} · {pos.entry_px or '—'} → {pos.exit_px or '—'}"
+                            ).classes("text-caption font-mono text-grey-2")
+                            ui.label(f"PnL {pnl_disp}").classes(
+                                f"text-caption font-mono font-bold {pnl_cls}"
+                            )
+                            ui.label(
+                                f"MAE {pos.mae or '—'} · MFE {pos.mfe or '—'} · Stop {pos.initial_stop_px or '—'} · Held {dur_disp}"
+                            ).classes("text-caption font-mono text-grey-4")
+
+                        with ui.row().classes("items-center gap-2 wrap"):
+                            if (
+                                pos.opening_order_id != order.client_order_id
+                                and pos.opening_order_id in state.orders_by_id
+                            ):
+                                def _jump_open(target_id: str = pos.opening_order_id) -> None:
+                                    state.selected_order_id = target_id
+                                    _render_order_lifetime()
+
+                                ui.button(
+                                    "View Opening Order",
+                                    icon="login",
+                                    on_click=_jump_open,
+                                ).props("dense outline no-caps size=sm color=teal-5")
+
+                            if (
+                                pos.closing_order_id
+                                and pos.closing_order_id != order.client_order_id
+                                and pos.closing_order_id in state.orders_by_id
+                            ):
+                                def _jump_close(target_id: str = pos.closing_order_id) -> None:
+                                    state.selected_order_id = target_id
+                                    _render_order_lifetime()
+
+                                ui.button(
+                                    "View Closing Order",
+                                    icon="logout",
+                                    on_click=_jump_close,
+                                ).props("dense outline no-caps size=sm color=orange-5")
+
+                            def _trace_pos(pid: str = pos.position_id) -> None:
+                                _apply_trace(TraceFilter(field="position_id", value=pid))
+
+                            ui.button(
+                                "Trace Position in Events",
+                                icon="timeline",
+                                on_click=_trace_pos,
+                            ).props("dense outline no-caps size=sm color=purple-4")
+            else:
+                lifetime_position_card.set_visibility(False)
+
             lifetime_plot.update_figure(
                 build_order_lifetime_figure(
                     order,
@@ -721,7 +849,7 @@ def register_events_page(settings: GuiSettings) -> None:
                     show_trade_group=state.show_trade_group,
                 )
             )
-            lifetime_steps_table.rows = _order_steps_to_table_dicts(order)
+            lifetime_steps_table.rows = _order_steps_to_table_dicts(order, pos_spans)
             lifetime_steps_table.update()
 
         def _clear_order_filters() -> None:
@@ -1346,11 +1474,33 @@ def register_events_page(settings: GuiSettings) -> None:
                             </q-td>
                             """,
                         )
+                        orders_table.add_slot(
+                            "body-cell-position_display",
+                            """
+                            <q-td :props="props">
+                              <q-badge
+                                v-if="props.row.position_tone !== 'none'"
+                                :color="props.row.position_tone === 'win' ? 'teal-7' : (props.row.position_tone === 'loss' ? 'red-7' : 'purple-6')"
+                                outline
+                                class="font-mono"
+                              >
+                                {{ props.value }}
+                              </q-badge>
+                              <span v-else class="text-grey-6">—</span>
+                            </q-td>
+                            """,
+                        )
                         orders_table.on("rowClick", _on_order_row_click)
 
                     # Inline Order Lifetime Visualizer
                     with ui.card().classes("viewer-card w-full p-3 gap-2"):
                         lifetime_header = ui.column().classes("w-full gap-1")
+                        lifetime_position_card = (
+                            ui.column()
+                            .classes("w-full rounded px-3 py-2 gap-1")
+                            .style("background-color: #131722; border: 1px solid #303647;")
+                        )
+                        lifetime_position_card.set_visibility(False)
                         lifetime_plot = ui.plotly(
                             build_order_lifetime_figure(None)
                         ).classes("w-full")
@@ -1363,6 +1513,20 @@ def register_events_page(settings: GuiSettings) -> None:
                             )
                             .props("dense flat dark hide-bottom")
                             .classes("w-full cursor-pointer")
+                        )
+                        lifetime_steps_table.add_slot(
+                            "body-cell-status_label",
+                            """
+                            <q-td :props="props">
+                              <q-badge
+                                :color="props.row.event_type === 'position_opened' ? 'purple-6' : (props.row.event_type === 'position_closed' ? 'teal-6' : (props.row.event_type === 'order_filled' ? 'teal-8' : 'blue-grey-6'))"
+                                outline
+                                class="font-mono"
+                              >
+                                {{ props.value }}
+                              </q-badge>
+                            </q-td>
+                            """,
                         )
                         lifetime_steps_table.on("rowClick", _on_lifetime_step_click)
 

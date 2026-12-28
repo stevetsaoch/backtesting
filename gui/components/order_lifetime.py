@@ -22,6 +22,8 @@ STEP_COLORS: dict[str, str] = {
     "order_canceled": "#ff7043",
     "order_rejected": "#ef5350",
     "order_expired": "#ef5350",
+    "position_opened": "#ab47bc",
+    "position_closed": "#26a69a",
 }
 
 STATUS_LINE_COLORS: dict[str, str] = {
@@ -36,6 +38,18 @@ STATUS_LINE_COLORS: dict[str, str] = {
 }
 
 POSITION_COLOR = "#ab47bc"
+POSITION_WIN_COLOR = "#26a69a"
+POSITION_LOSS_COLOR = "#ef5350"
+CONNECTOR_COLOR = "#90a4ae"
+
+
+def _position_bar_color(pos: TradePositionSpan) -> str:
+    if pos.status == "OPEN" or pos.realized_pnl is None:
+        return POSITION_COLOR
+    try:
+        return POSITION_WIN_COLOR if float(pos.realized_pnl) >= 0.0 else POSITION_LOSS_COLOR
+    except ValueError:
+        return POSITION_COLOR
 
 
 def _epoch_ms_to_et_dt(epoch_ms: int) -> datetime.datetime:
@@ -106,10 +120,27 @@ def build_order_lifetime_figure(
         lanes.append(
             (_lane_label(o, is_selected=(o.client_order_id == order.client_order_id)), o, None)
         )
+
+    # Include Position lanes:
+    # - In Full Trade Group mode: all position spans for the trade
+    # - In Single Order mode: auto-connect directly linked position when this order filled
+    positions_to_plot: list[TradePositionSpan] = []
     if show_trade_group:
-        for pos in position_spans:
-            pos_label = f"Position {pos.side} ({pos.symbol})"
-            lanes.append((pos_label, None, pos))
+        positions_to_plot = list(position_spans)
+    elif (
+        order.terminal_status in ("FILLED", "PARTIALLY_FILLED")
+        and order.position_role in ("opens", "closes")
+    ):
+        positions_to_plot = [
+            pos
+            for pos in position_spans
+            if pos.opening_order_id == order.client_order_id
+            or pos.closing_order_id == order.client_order_id
+        ]
+
+    for pos in positions_to_plot:
+        pos_label = f"Position {pos.side} ({pos.symbol})"
+        lanes.append((pos_label, None, pos))
 
     # Reverse so the first order appears at the top
     lanes.reverse()
@@ -143,6 +174,10 @@ def build_order_lifetime_figure(
 
     fig = go.Figure()
     lane_names = [lane[0] for lane in lanes]
+    order_fill_anchor: dict[str, tuple[datetime.datetime, str]] = {}
+    position_anchors: list[
+        tuple[TradePositionSpan, str, datetime.datetime, datetime.datetime | None]
+    ] = []
 
     for lane_name, o, pos in lanes:
         if o is not None and o.steps:
@@ -171,7 +206,6 @@ def build_order_lifetime_figure(
             step_texts: list[str] = []
             step_hovers: list[str] = []
 
-            # Count identical timestamps within this lane to gently offset markers for readability
             n_steps = len(o.steps)
             same_ts = last_ms == first_ms and n_steps > 1
             for idx, step in enumerate(o.steps):
@@ -181,6 +215,9 @@ def build_order_lifetime_figure(
                     plot_dt = _epoch_ms_to_et_dt(step.timestamp_epoch_ms + offset_ms)
                 else:
                     plot_dt = _epoch_ms_to_et_dt(step.timestamp_epoch_ms)
+
+                if step.event_type in ("order_filled", "order_partially_filled"):
+                    order_fill_anchor[o.client_order_id] = (plot_dt, lane_name)
 
                 step_xs.append(plot_dt)
                 step_ys.append(lane_name)
@@ -221,35 +258,82 @@ def build_order_lifetime_figure(
             close_dt = (
                 _epoch_ms_to_et_dt(pos.closed_epoch_ms)
                 if pos.closed_epoch_ms is not None
-                else x_end
+                else None
             )
+            bar_color = _position_bar_color(pos)
             pnl_str = f"PnL={pos.realized_pnl}" if pos.realized_pnl is not None else "OPEN"
             dur_str = format_duration(pos.duration_s) if pos.duration_s is not None else "open"
+            qty_str = f"qty={pos.quantity} | " if pos.quantity else ""
             hover = (
                 f"<b>Position {pos.side}</b> ({pos.position_id})<br>"
-                f"Entry: {pos.entry_px or '—'} → Exit: {pos.exit_px or '—'}<br>"
+                f"{qty_str}Entry: {pos.entry_px or '—'} → Exit: {pos.exit_px or '—'}<br>"
                 f"{pnl_str} | MAE={pos.mae or '—'} | MFE={pos.mfe or '—'}<br>"
                 f"Opened (ET): {pos.opened_at_et}<br>"
                 f"Closed (ET): {pos.closed_at_et or '—'} ({dur_str})"
             )
+            end_dt = close_dt if close_dt is not None else x_end
+            end_label = (
+                f"Closed ({pos.realized_pnl})"
+                if pos.status == "CLOSED" and pos.realized_pnl is not None
+                else ("Closed" if pos.status == "CLOSED" else "Open")
+            )
             fig.add_trace(
                 go.Scatter(
-                    x=[open_dt, close_dt],
+                    x=[open_dt, end_dt],
                     y=[lane_name, lane_name],
-                    mode="lines+markers",
-                    line=dict(color=POSITION_COLOR, width=8),
-                    marker=dict(size=10, color=POSITION_COLOR, symbol="diamond"),
+                    mode="lines+markers+text",
+                    line=dict(color=bar_color, width=8),
+                    marker=dict(size=11, color=bar_color, symbol="diamond"),
+                    text=["Opened", end_label],
+                    textposition="top center",
+                    textfont=dict(size=10, color=TEXT_COLOR),
                     hovertext=[hover, hover],
                     hovertemplate="%{hovertext}<extra></extra>",
                     showlegend=False,
                 )
             )
+            position_anchors.append((pos, lane_name, open_dt, close_dt))
 
-    computed_height = (
-        height
-        if not show_trade_group
-        else min(420, max(height, 140 + len(lanes) * 52))
-    )
+    # Draw dashed handoff connectors linking Filled Order -> Position Opened / Closed
+    for pos, pos_lane, open_dt, close_dt in position_anchors:
+        if pos.opening_order_id in order_fill_anchor:
+            fill_dt, ord_lane = order_fill_anchor[pos.opening_order_id]
+            fig.add_trace(
+                go.Scatter(
+                    x=[fill_dt, open_dt],
+                    y=[ord_lane, pos_lane],
+                    mode="lines",
+                    line=dict(color=POSITION_WIN_COLOR, width=2, dash="dot"),
+                    hovertext=[
+                        f"Order Filled ({pos.opening_order_id}) → Position Opened ({pos.position_id})",
+                        f"Order Filled ({pos.opening_order_id}) → Position Opened ({pos.position_id})",
+                    ],
+                    hovertemplate="%{hovertext}<extra></extra>",
+                    showlegend=False,
+                )
+            )
+        if (
+            pos.closing_order_id is not None
+            and close_dt is not None
+            and pos.closing_order_id in order_fill_anchor
+        ):
+            close_fill_dt, close_ord_lane = order_fill_anchor[pos.closing_order_id]
+            fig.add_trace(
+                go.Scatter(
+                    x=[close_fill_dt, close_dt],
+                    y=[close_ord_lane, pos_lane],
+                    mode="lines",
+                    line=dict(color=CONNECTOR_COLOR, width=2, dash="dot"),
+                    hovertext=[
+                        f"Closing Order Filled ({pos.closing_order_id}) → Position Closed ({pos.position_id})",
+                        f"Closing Order Filled ({pos.closing_order_id}) → Position Closed ({pos.position_id})",
+                    ],
+                    hovertemplate="%{hovertext}<extra></extra>",
+                    showlegend=False,
+                )
+            )
+
+    computed_height = min(420, max(height, 140 + len(lanes) * 52))
 
     fig.update_layout(
         template="plotly_dark",

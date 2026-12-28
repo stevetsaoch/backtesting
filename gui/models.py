@@ -213,6 +213,8 @@ OrderTerminalStatus = Literal[
     "REJECTED",
     "EXPIRED",
 ]
+OrderPositionRole = Literal["opens", "closes", "protects", "none"]
+PositionStatus = Literal["OPEN", "CLOSED"]
 
 
 class OrderLifecycleStep(BaseModel):
@@ -236,6 +238,9 @@ class OrderSummary(BaseModel):
     trade_id: str | None = None
     venue_order_id: str | None = None
     position_id: str | None = None
+    position_role: OrderPositionRole = "none"
+    position_status: PositionStatus | None = None
+    position_pnl: str | None = None
     symbol: str
     order_role: str = "unknown"
     order_side: str = "—"
@@ -265,13 +270,21 @@ class TradePositionSpan(BaseModel):
 
     trade_id: str
     position_id: str
+    opening_order_id: str
+    closing_order_id: str | None = None
+    status: PositionStatus = "OPEN"
     symbol: str
     side: str = "—"
+    quantity: str | None = None
+    initial_stop_px: str | None = None
     entry_px: str | None = None
     exit_px: str | None = None
     realized_pnl: str | None = None
+    commission_total: str | None = None
     mae: str | None = None
     mfe: str | None = None
+    exit_reason: str | None = None
+    holding_days: int | None = None
     opened_at_et: str
     closed_at_et: str | None = None
     opened_epoch_ms: int

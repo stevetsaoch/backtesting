@@ -33,6 +33,7 @@ from event.store import ParquetEventStore
 from gui.components.event_funnel import build_event_funnel_figure
 from gui.components.order_lifetime import build_order_lifetime_figure
 from gui.event_loader import (
+    build_connected_lifecycle_steps,
     build_order_summaries,
     discover_missions,
     filter_event_rows,
@@ -487,6 +488,7 @@ def _sample_bracket_envelopes() -> list[EventEnvelope]:
                 closing_order_id="O-close",
                 entry_px=Decimal("84.41"),
                 exit_px=Decimal("85.13"),
+                quantity=Decimal("0"),
                 realized_pnl=Decimal("4.48"),
                 mae=Decimal("-0.18"),
                 mfe=Decimal("7.47"),
@@ -541,6 +543,10 @@ class TestOrderSummariesAndLifetime(unittest.TestCase):
         pos = positions_by_trade["O-parent"][0]
         self.assertEqual(pos.realized_pnl, "4.48")
         self.assertEqual(pos.position_id, "POS-001")
+        self.assertEqual(pos.quantity, "9")
+        self.assertEqual(pos.status, "CLOSED")
+        self.assertEqual(pos.opening_order_id, "O-parent")
+        self.assertEqual(pos.closing_order_id, "O-close")
 
         by_id = {o.client_order_id: o for o in orders}
         parent = by_id["O-parent"]
@@ -551,6 +557,9 @@ class TestOrderSummariesAndLifetime(unittest.TestCase):
         self.assertEqual(parent.lifetime_label, "0.0s")
         self.assertEqual(parent.event_count, 4)
         self.assertEqual(parent.position_id, "POS-001")
+        self.assertEqual(parent.position_role, "opens")
+        self.assertEqual(parent.position_status, "CLOSED")
+        self.assertEqual(parent.position_pnl, "4.48")
 
         child = by_id["O-child"]
         self.assertEqual(child.terminal_status, "CANCELED")
@@ -558,10 +567,37 @@ class TestOrderSummariesAndLifetime(unittest.TestCase):
         self.assertEqual(child.reason, "forced_close")
         self.assertEqual(child.lifetime_s, 9962.0)
         self.assertEqual(child.lifetime_label, "2h 46m 02s")
+        self.assertEqual(child.position_role, "protects")
+
+        closer = by_id["O-close"]
+        self.assertEqual(closer.position_role, "closes")
+        self.assertEqual(closer.position_status, "CLOSED")
+        self.assertEqual(closer.position_pnl, "4.48")
 
         rejected = by_id["O-rej"]
         self.assertEqual(rejected.terminal_status, "REJECTED")
         self.assertEqual(rejected.reason, "insufficient_funds")
+        self.assertEqual(rejected.position_role, "none")
+        self.assertIsNone(rejected.position_status)
+
+        # Connected lifecycle steps include Position Opened/Closed for filled opening order
+        connected = build_connected_lifecycle_steps(parent, positions_by_trade["O-parent"])
+        self.assertEqual(
+            [s.event_type for s in connected],
+            [
+                "order_created",
+                "order_submitted",
+                "order_partially_filled",
+                "order_filled",
+                "position_opened",
+                "position_closed",
+            ],
+        )
+        # Unfilled/rejected order stays untouched
+        self.assertEqual(
+            len(build_connected_lifecycle_steps(rejected, positions_by_trade["O-parent"])),
+            2,
+        )
 
         # Filters
         self.assertEqual(
@@ -584,12 +620,22 @@ class TestOrderSummariesAndLifetime(unittest.TestCase):
         by_id = {o.client_order_id: o for o in orders}
         siblings = [o for o in orders if o.trade_id == "O-parent"]
 
-        # Single-order instant-fill mode (4 steps at same timestamp -> spread visually)
+        # Single-order mode without position_spans (4 steps at same timestamp)
         single_fig = build_order_lifetime_figure(by_id["O-parent"]).to_dict()
         self.assertEqual(len(single_fig["data"]), 1)
         self.assertEqual(len(single_fig["data"][0]["x"]), 4)
 
-        # Full trade group mode (3 orders + 1 position lane = 4 y categories)
+        # Single-order mode WITH position_spans auto-connects Order + Position + handoff connector
+        connected_fig = build_order_lifetime_figure(
+            by_id["O-parent"],
+            position_spans=positions_by_trade["O-parent"],
+            show_trade_group=False,
+        ).to_dict()
+        self.assertEqual(len(connected_fig["layout"]["yaxis"]["categoryarray"]), 2)
+        # 1 order trace + 1 position trace + 1 dotted handoff connector trace = 3
+        self.assertEqual(len(connected_fig["data"]), 3)
+
+        # Full trade group mode (3 orders + 1 position lane = 4 y categories, plus 2 handoff connectors)
         group_fig = build_order_lifetime_figure(
             by_id["O-child"],
             sibling_orders=siblings,
@@ -598,4 +644,4 @@ class TestOrderSummariesAndLifetime(unittest.TestCase):
         ).to_dict()
         y_cats = group_fig["layout"]["yaxis"]["categoryarray"]
         self.assertEqual(len(y_cats), 4)
-        self.assertGreaterEqual(len(group_fig["data"]), 4)
+        self.assertGreaterEqual(len(group_fig["data"]), 7)
