@@ -396,6 +396,52 @@ class TestMissionRefactor(unittest.TestCase):
                 external=False,
             )
 
+    def test_run_and_mission_audit_timestamps_use_naive_local_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cat_path = Path(tmpdir) / "catalog"
+            cat_path.mkdir(parents=True, exist_ok=True)
+            store = InMemoryMissionStore()
+            builder = MissionConfigBuilder()
+            mm = MissionManager(
+                store=store,
+                builder=builder,
+                preset_name="tz_test",
+                window_size=1,
+                window_unit="day",
+                is_window_size=1,
+                oos_window_size=1,
+                cycle=1,
+                start_date=datetime.date(2025, 1, 6),
+                universe_provider=StaticUniverseProvider(["AAPL"]),
+            )
+
+            before = datetime.datetime.now()
+            run_id = mm.prepare_run(make_test_preset(cat_path))
+            mission_id = store.list_missions(run_id, kind="is")[0].mission_id
+            mm.mark_running(run_id, mission_id)
+            mm.mark_completed(run_id, mission_id)
+            mm.finalize_run_if_done(run_id)
+            after = datetime.datetime.now()
+
+            run_record = store.get_run(run_id)
+            self.assertIsNotNone(run_record)
+            assert run_record is not None
+            mission_record = store.list_missions(run_id, kind="is")[0]
+            self.assertIsNotNone(mission_record.started_at)
+            self.assertIsNotNone(mission_record.finished_at)
+            assert mission_record.started_at is not None
+            assert mission_record.finished_at is not None
+
+            for label, ts in (
+                ("runs.created_at", run_record.created_at),
+                ("runs.updated_at", run_record.updated_at),
+                ("missions.started_at", mission_record.started_at),
+                ("missions.finished_at", mission_record.finished_at),
+            ):
+                self.assertIsNone(ts.tzinfo, f"{label} must be naive")
+                self.assertGreaterEqual(ts, before, f"{label} should match local wall-clock time")
+                self.assertLessEqual(ts, after, f"{label} should match local wall-clock time")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,8 +36,8 @@ from trading_signal.schemas import FactorPresetInbound, SignalMetaPresetInbound
 Window = tuple[datetime.datetime, datetime.datetime]
 
 
-def _utc_now_naive() -> datetime.datetime:
-    return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+def _local_now_naive() -> datetime.datetime:
+    return datetime.datetime.now()
 
 
 class MissionManager:
@@ -137,7 +137,7 @@ class MissionManager:
         return self._create_and_populate_run(preset)
 
     def _create_and_populate_run(self, preset: PresetOutbound) -> UUID:
-        now = _utc_now_naive()
+        now = _local_now_naive()
         run_id = uuid4()
         run_record = RunRecord(
             run_id=run_id,

@@ -22,8 +22,8 @@ from preset.schemas import PresetInbound, PresetOutbound
 INIT_SQL_PATH = Path(__file__).resolve().parent / "sql" / "init.sql"
 
 
-def _utc_now_naive() -> datetime.datetime:
-    return datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+def _local_now_naive() -> datetime.datetime:
+    return datetime.datetime.now()
 
 
 def _mission_sort_key(mission_id: str) -> tuple[int, int | str]:
@@ -361,7 +361,7 @@ class PostgresMissionStore:
             )
 
     def mark_mission_running(self, run_id: UUID, mission_id: str) -> None:
-        now = _utc_now_naive()
+        now = _local_now_naive()
         with self._pool.transaction() as conn:
             conn.execute(
                 """
@@ -379,7 +379,7 @@ class PostgresMissionStore:
         *,
         ending_balance: Decimal | None = None,
     ) -> None:
-        now = _utc_now_naive()
+        now = _local_now_naive()
         with self._pool.transaction() as conn:
             conn.execute(
                 """
@@ -396,7 +396,7 @@ class PostgresMissionStore:
     def mark_mission_failed(
         self, run_id: UUID, mission_id: str, error_message: str
     ) -> None:
-        now = _utc_now_naive()
+        now = _local_now_naive()
         with self._pool.transaction() as conn:
             conn.execute(
                 """
@@ -446,7 +446,7 @@ class PostgresMissionStore:
         return row is not None
 
     def update_run_status(self, run_id: UUID, status: RunStatus) -> None:
-        now = _utc_now_naive()
+        now = _local_now_naive()
         with self._pool.transaction() as conn:
             conn.execute(
                 """
@@ -595,7 +595,7 @@ class InMemoryMissionStore:
             run_id,
             mission_id,
             status="running",
-            started_at=_utc_now_naive(),
+            started_at=_local_now_naive(),
             error_message=None,
         )
 
@@ -611,7 +611,7 @@ class InMemoryMissionStore:
             mission_id,
             status="completed",
             ending_balance=ending_balance,
-            finished_at=_utc_now_naive(),
+            finished_at=_local_now_naive(),
             error_message=None,
         )
 
@@ -622,7 +622,7 @@ class InMemoryMissionStore:
             run_id,
             mission_id,
             status="failed",
-            finished_at=_utc_now_naive(),
+            finished_at=_local_now_naive(),
             error_message=error_message,
         )
 
@@ -655,7 +655,7 @@ class InMemoryMissionStore:
         if run is None:
             raise KeyError(f"Run '{run_id}' not found.")
         self._runs[run_id] = run.model_copy(
-            update={"status": status, "updated_at": _utc_now_naive()}
+            update={"status": status, "updated_at": _local_now_naive()}
         )
 
     def _update_mission(
