@@ -30,7 +30,11 @@ from order.registry import ORDER_VALIDATOR_REGISTRY, ORDER_COMPOSER_REGISTRY
 from order.order import OrderState, OrderTicket, OrderTicketManager
 from order.composer import OrderTicketComposer
 from position.registry import POSITION_EVALUATOR_REGISTRY
-from market_data.provider.calendar import NY_TZ, TradingCalendarService
+from market_data.provider.calendar import (
+    NY_TZ,
+    TradingCalendarService,
+    next_et_time_utc,
+)
 from event.manager import EventManager
 from event.schemas import (
     AccountStateUpdatedPayload,
@@ -200,13 +204,15 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
                 self.subscribe_bars(bt)
 
         # reset
-        self.clock.set_timer(
+        self._schedule_next_daily_reset(self._data_start_datetime)
+
+    def _schedule_next_daily_reset(self, reference_utc: datetime.datetime) -> None:
+        next_reset_utc = next_et_time_utc(
+            reference_utc, self._trading_rule.session_rule.daily_reset_at
+        )
+        self.clock.set_time_alert(
             name="daily_reset",
-            start_time=self._data_start_datetime.replace(
-                hour=23, minute=59, second=59, microsecond=0
-            ),
-            interval=datetime.timedelta(days=1),
-            fire_immediately=True,
+            alert_time=next_reset_utc,
             callback=self._daily_reset,
         )
 
@@ -424,6 +430,8 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         self._active_session_date_et: datetime.date | None = None
         self._session_trades_executed: int = 0
         self._session_realized_pnl: Decimal = Decimal("0")
+
+        self._schedule_next_daily_reset(self.clock.utc_now())
 
     def _register_daily_reset(self, callback: Callable[[], None]) -> None:
         self._reset_callbacks.append(callback)

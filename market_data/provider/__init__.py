@@ -2,6 +2,7 @@ from market_data.provider.calendar import (
     MarketSessionWindow,
     TradingCalendarService,
     et_datetime_to_naive_utc,
+    next_et_time_utc,
     utc_to_ny_time,
 )
 from market_data.provider.catalog_loader import (
@@ -29,5 +30,6 @@ __all__ = [
     "TradingCalendarService",
     "UniverseProvider",
     "et_datetime_to_naive_utc",
+    "next_et_time_utc",
     "utc_to_ny_time",
 ]

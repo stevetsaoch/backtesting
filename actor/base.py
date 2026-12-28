@@ -1,5 +1,5 @@
 import datetime
-from typing import Callable, Generic
+from typing import Any, Callable, Generic
 from abc import ABC, abstractmethod
 from collections import defaultdict
 
@@ -10,6 +10,7 @@ from nautilus_trader.model import Bar, BarType, InstrumentId
 
 from indicator.schemas import IndicatorMeta
 from event.manager import EventManager
+from market_data.provider.calendar import next_et_time_utc
 from watchlist.interfaces import T_WL_CO
 from watchlist.registry import WATCHLIST_MANAGER_REGISTRY
 from indicator.indicator_registry import INDICATOR_REGISTRY
@@ -30,10 +31,12 @@ class BaseCustomActor(Actor, ABC, Generic[T_WL_CO]):
         indicator_meta_set: list[IndicatorMeta],
         snapshot_time: datetime.time | None,
         watchlist_manager_name: str,
+        daily_reset_at: datetime.time = datetime.time(23, 59, 59),
     ):
         super().__init__(config)
         self._reset_callbacks: list[Callable[[], None]] = []
         self._current_session_datetime: datetime.datetime | None = None
+        self._daily_reset_at: datetime.time = daily_reset_at
         # indicator
         self._indicator_instrument_map: dict[str, dict[InstrumentId, Indicator]] = (
             defaultdict(dict)
@@ -66,18 +69,22 @@ class BaseCustomActor(Actor, ABC, Generic[T_WL_CO]):
         )
 
         # event
-        self.clock.set_timer(
-            name="daily_reset",
-            start_time=self._data_start_datetime.replace(
-                hour=23, minute=59, second=59, microsecond=0
-            ),
-            interval=datetime.timedelta(days=1),
-            fire_immediately=True,
-            callback=self._daily_reset,
-        )
+        self._schedule_next_daily_reset(self._data_start_datetime)
         # reset
         self._register_daily_reset(self._watchlist_manager.reset)
         self._register_indicator()
+
+    def _schedule_next_daily_reset(self, reference_utc: datetime.datetime) -> None:
+        next_reset_utc = next_et_time_utc(reference_utc, self._daily_reset_at)
+        self.clock.set_time_alert(
+            name="daily_reset",
+            alert_time=next_reset_utc,
+            callback=self._on_daily_reset,
+        )
+
+    def _on_daily_reset(self, event: Any) -> None:
+        self._daily_reset(event)
+        self._schedule_next_daily_reset(self.clock.utc_now())
 
     def on_bar(self, bar: Bar):
         current_datetime = self.clock.utc_now()

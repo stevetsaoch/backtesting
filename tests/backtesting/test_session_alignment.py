@@ -4,10 +4,15 @@ import datetime
 import unittest
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import PropertyMock, patch
 
 from nautilus_trader.model import Currency, InstrumentId, Venue
 
-from market_data.provider import TradingCalendarService, et_datetime_to_naive_utc
+from market_data.provider import (
+    TradingCalendarService,
+    et_datetime_to_naive_utc,
+    next_et_time_utc,
+)
 from market_data.schemas import MarketCalendarFields
 from order.composer import ORBOrderTicketComposer
 from order.validator import ORBLongOrderValidator
@@ -258,6 +263,189 @@ class TestSessionAlignment(unittest.TestCase):
                 datetime.time(10, 30),
             ],
         )
+
+    def test_next_et_time_utc_dst_and_boundaries(self) -> None:
+        reset_et = datetime.time(23, 59, 59)
+
+        # EST (UTC-5): 2025-01-15 09:30 EST -> 2025-01-15 23:59:59 EST = 2025-01-16 04:59:59 UTC
+        self.assertEqual(
+            next_et_time_utc(datetime.datetime(2025, 1, 15, 14, 30), reset_et),
+            datetime.datetime(2025, 1, 16, 4, 59, 59),
+        )
+        # Aware UTC input returns naive UTC
+        self.assertEqual(
+            next_et_time_utc(
+                datetime.datetime(2025, 7, 15, 13, 30, tzinfo=datetime.timezone.utc),
+                reset_et,
+            ),
+            datetime.datetime(2025, 7, 16, 3, 59, 59),
+        )
+        # Exact boundary advances to next ET day
+        self.assertEqual(
+            next_et_time_utc(datetime.datetime(2025, 1, 16, 4, 59, 59), reset_et),
+            datetime.datetime(2025, 1, 17, 4, 59, 59),
+        )
+        # Spring-forward DST (2025-03-08 EST -> 2025-03-09 EDT, 23h later)
+        self.assertEqual(
+            next_et_time_utc(datetime.datetime(2025, 3, 9, 4, 59, 59), reset_et),
+            datetime.datetime(2025, 3, 10, 3, 59, 59),
+        )
+        # Fall-back DST (2025-11-01 EDT -> 2025-11-02 EST, 25h later)
+        self.assertEqual(
+            next_et_time_utc(datetime.datetime(2025, 11, 2, 3, 59, 59), reset_et),
+            datetime.datetime(2025, 11, 3, 4, 59, 59),
+        )
+        # Pre-market reset time (04:00:00 ET)
+        pre_market_et = datetime.time(4, 0, 0)
+        self.assertEqual(
+            next_et_time_utc(datetime.datetime(2025, 1, 15, 0, 0), pre_market_et),
+            datetime.datetime(2025, 1, 15, 9, 0, 0),
+        )
+        self.assertEqual(
+            next_et_time_utc(datetime.datetime(2025, 1, 15, 14, 30), pre_market_et),
+            datetime.datetime(2025, 1, 16, 9, 0, 0),
+        )
+
+    def test_actor_daily_reset_schedules_and_reschedules_in_utc(self) -> None:
+        from actor.intraday import ConsolidationAndBreakoutIndicatorManageActor
+
+        scheduled: list[tuple[str, datetime.datetime, object]] = []
+
+        class _RecordingClock(_FakeClock):
+            def set_time_alert(
+                self,
+                *,
+                name: str,
+                alert_time: datetime.datetime,
+                callback: object,
+            ) -> None:
+                scheduled.append((name, alert_time, callback))
+
+        clock = _RecordingClock(
+            datetime.datetime(2025, 3, 9, 4, 59, 59, tzinfo=datetime.timezone.utc)
+        )
+        callback_hits: list[str] = []
+        actor = ConsolidationAndBreakoutIndicatorManageActor.__new__(
+            ConsolidationAndBreakoutIndicatorManageActor
+        )
+        actor._daily_reset_at = datetime.time(23, 59, 59)
+        actor._reset_callbacks = [lambda: callback_hits.append("reset")]
+        actor._current_session_datetime = datetime.datetime(
+            2025, 3, 8, 15, 0, tzinfo=datetime.timezone.utc
+        )
+
+        with patch.object(
+            type(actor), "clock", new_callable=PropertyMock, return_value=clock
+        ):
+            # Initial schedule on 2025-03-08 (EST) -> 2025-03-09 04:59:59 UTC
+            actor._schedule_next_daily_reset(datetime.datetime(2025, 3, 8, 14, 30))
+            self.assertEqual(scheduled[-1][0], "daily_reset")
+            self.assertEqual(
+                scheduled[-1][1], datetime.datetime(2025, 3, 9, 4, 59, 59)
+            )
+
+            # Fire reset at 2025-03-09 04:59:59 UTC -> runs callbacks & reschedules across DST to EDT
+            actor._on_daily_reset(None)
+            self.assertEqual(callback_hits, ["reset"])
+            self.assertIsNone(actor._current_session_datetime)
+            self.assertEqual(
+                scheduled[-1][1], datetime.datetime(2025, 3, 10, 3, 59, 59)
+            )
+
+    def test_strategy_daily_reset_schedules_and_reschedules_in_utc(self) -> None:
+        from strategy.intraday import ConsolidationAndBreakout
+
+        scheduled: list[tuple[str, datetime.datetime, object]] = []
+
+        class _RecordingClock(_FakeClock):
+            def set_time_alert(
+                self,
+                *,
+                name: str,
+                alert_time: datetime.datetime,
+                callback: object,
+            ) -> None:
+                scheduled.append((name, alert_time, callback))
+
+        rule = _make_trading_rule()
+        rule.session_rule.daily_reset_at = datetime.time(20, 30, 0)
+        clock = _RecordingClock(
+            datetime.datetime(2025, 1, 16, 1, 30, 0, tzinfo=datetime.timezone.utc)
+        )
+        callback_hits: list[str] = []
+        rule_updates: list[str] = []
+
+        strategy = ConsolidationAndBreakout.__new__(ConsolidationAndBreakout)
+        strategy._trading_rule = rule
+        strategy._reset_callbacks = [lambda: callback_hits.append("reset")]
+        fake_trm: object = SimpleNamespace(
+            update=lambda: rule_updates.append("updated")
+        )
+        strategy._trading_rule_manager = fake_trm  # type: ignore[assignment]
+        strategy._event_manager = _FakeEventManager()  # type: ignore[assignment]
+        strategy._active_session_date_et = None
+        strategy._session_trades_executed = 0
+        strategy._session_realized_pnl = Decimal("0")
+        strategy._current_session_datetime = datetime.datetime(2025, 1, 15, 16, 0)
+        strategy._current_session_bars = []
+
+        with patch.object(
+            type(strategy), "clock", new_callable=PropertyMock, return_value=clock
+        ):
+            # 2025-01-15 14:30 UTC (09:30 EST) with daily_reset_at=20:30 ET -> 2025-01-16 01:30 UTC
+            strategy._schedule_next_daily_reset(datetime.datetime(2025, 1, 15, 14, 30))
+            self.assertEqual(scheduled[-1][0], "daily_reset")
+            self.assertEqual(
+                scheduled[-1][1], datetime.datetime(2025, 1, 16, 1, 30, 0)
+            )
+
+            # Fire reset at 2025-01-16 01:30 UTC -> runs callbacks, updates rule, reschedules next day
+            strategy._daily_reset(None)
+            self.assertEqual(callback_hits, ["reset"])
+            self.assertEqual(rule_updates, ["updated"])
+            self.assertIsNone(strategy._current_session_datetime)
+            self.assertEqual(
+                scheduled[-1][1], datetime.datetime(2025, 1, 17, 1, 30, 0)
+            )
+
+    def test_session_rule_daily_reset_default_and_builder_propagation(self) -> None:
+        from mission.builder import MissionConfigBuilder
+        from trading_rule.schemas import TradingRulePresetInbound
+
+        default_rule = SessionRule(
+            market_open_at=datetime.time(9, 30),
+            market_close_at=datetime.time(16, 0),
+            trading_start_at=datetime.time(10, 30),
+            forced_close_at=datetime.time(15, 30),
+        )
+        self.assertEqual(default_rule.daily_reset_at, datetime.time(23, 59, 59))
+
+        preset = TradingRulePresetInbound(
+            venue="SIM",
+            currency="USD",
+            balance="100000",
+            fee_per_share="0.005",
+            minimum_fee_per_order="1.0",
+            maximum_fee_ratio_per_order="0.01",
+            open_position_maximum="2",
+            trading_bar_type="1-MINUTE-LAST-EXTERNAL",
+            stop_price_buffer="0.02",
+            order_size_multiplier_ratio="0.5",
+            order_size_multiplier_trigger_loss_ratio="0.5",
+            tradable_balance_ratio="0.8",
+            remaining_trade="2",
+            intraday_risk_ratio="0.02",
+            target_profit_minimum="10",
+            cost_ratio_maximum="0.5",
+            risk_value_ratio_minimum="0.0005",
+            market_open_at=datetime.time(9, 30),
+            market_close_at=datetime.time(16, 0),
+            trading_start_at=datetime.time(10, 30),
+            forced_close_at=datetime.time(15, 30),
+            daily_reset_at=datetime.time(21, 0, 0),
+        )
+        built = MissionConfigBuilder()._build_trading_rule(preset)
+        self.assertEqual(built.session_rule.daily_reset_at, datetime.time(21, 0, 0))
 
 
 if __name__ == "__main__":
