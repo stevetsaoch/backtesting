@@ -634,6 +634,16 @@ class TestOrderSummariesAndLifetime(unittest.TestCase):
         self.assertEqual(len(connected_fig["layout"]["yaxis"]["categoryarray"]), 2)
         # 1 order trace + 1 position trace + 1 dotted handoff connector trace = 3
         self.assertEqual(len(connected_fig["data"]), 3)
+        # Generous height, vertical padding, and merged non-overlapping annotation for co-located steps
+        self.assertGreaterEqual(connected_fig["layout"]["height"], 300)
+        self.assertGreaterEqual(connected_fig["layout"]["margin"]["t"], 44)
+        ann_texts = [a["text"] for a in connected_fig["layout"]["annotations"]]
+        self.assertIn(
+            "Created → Submitted → Partially Filled → Filled",
+            ann_texts,
+        )
+        self.assertIn("Opened", ann_texts)
+        self.assertIn("Closed (4.48)", ann_texts)
 
         # Full trade group mode (3 orders + 1 position lane = 4 y categories, plus 2 handoff connectors)
         group_fig = build_order_lifetime_figure(

@@ -99,7 +99,7 @@ def build_order_lifetime_figure(
     sibling_orders: Sequence[OrderSummary] = (),
     position_spans: Sequence[TradePositionSpan] = (),
     show_trade_group: bool = False,
-    height: int = 240,
+    height: int = 300,
 ) -> go.Figure:
     """Build a dark-theme Plotly timeline for a single order or its correlated trade group."""
     if order is None:
@@ -178,6 +178,12 @@ def build_order_lifetime_figure(
     position_anchors: list[
         tuple[TradePositionSpan, str, datetime.datetime, datetime.datetime | None]
     ] = []
+    annotations: list[dict[str, object]] = []
+
+    # Threshold below which two events on the same lane would visually collide on the x-axis
+    total_plot_ms = max(1, (max_ms + pad_ms) - (min_ms - pad_ms))
+    cluster_tol_ms = max(1_000, int(total_plot_ms * 0.04))
+    label_close_tol_ms = max(2_000, int(total_plot_ms * 0.14))
 
     for lane_name, o, pos in lanes:
         if o is not None and o.steps:
@@ -199,18 +205,31 @@ def build_order_lifetime_figure(
                     )
                 )
 
-            # Plot milestone markers (slightly spread visual x if multiple steps share identical ms)
+            # Group visually co-located steps into clusters so labels never overlap
+            clusters: list[list[int]] = []
+            for idx, step in enumerate(o.steps):
+                if (
+                    clusters
+                    and (
+                        step.timestamp_epoch_ms
+                        - o.steps[clusters[-1][0]].timestamp_epoch_ms
+                    )
+                    <= cluster_tol_ms
+                ):
+                    clusters[-1].append(idx)
+                else:
+                    clusters.append([idx])
+
             step_xs: list[datetime.datetime] = []
             step_ys: list[str] = []
             step_colors: list[str] = []
-            step_texts: list[str] = []
             step_hovers: list[str] = []
 
             n_steps = len(o.steps)
-            same_ts = last_ms == first_ms and n_steps > 1
+            # Only spread markers horizontally when the entire figure is zero-span
+            same_ts_global = span_ms == 0 and n_steps > 1
             for idx, step in enumerate(o.steps):
-                if same_ts:
-                    # Spread within +/- 600ms visually while hover shows exact timestamp_et
+                if same_ts_global:
                     offset_ms = int(((idx / (n_steps - 1)) - 0.5) * 1_200)
                     plot_dt = _epoch_ms_to_et_dt(step.timestamp_epoch_ms + offset_ms)
                 else:
@@ -222,11 +241,6 @@ def build_order_lifetime_figure(
                 step_xs.append(plot_dt)
                 step_ys.append(lane_name)
                 step_colors.append(STEP_COLORS.get(step.event_type, "#90a4ae"))
-                # Show short text labels on milestones in single-order mode or on terminal steps
-                if not show_trade_group or idx in (0, n_steps - 1):
-                    step_texts.append(step.status_label)
-                else:
-                    step_texts.append("")
                 step_hovers.append(
                     f"<b>{step.status_label}</b> (seq #{step.seq})<br>"
                     f"Order: {o.client_order_id}<br>"
@@ -239,20 +253,71 @@ def build_order_lifetime_figure(
                 go.Scatter(
                     x=step_xs,
                     y=step_ys,
-                    mode="markers+text",
+                    mode="markers",
                     marker=dict(
                         size=12 if o.client_order_id == order.client_order_id else 10,
                         color=step_colors,
                         line=dict(color=BG_COLOR, width=1.5),
                     ),
-                    text=step_texts,
-                    textposition="top center",
-                    textfont=dict(size=10, color=TEXT_COLOR),
                     hovertext=step_hovers,
                     hovertemplate="%{hovertext}<extra></extra>",
                     showlegend=False,
                 )
             )
+
+            # Build non-overlapping pill annotations per cluster
+            if same_ts_global:
+                # Markers are visually spread across the padded axis; alternate above/below
+                for idx, step in enumerate(o.steps):
+                    yshift = 20 if idx % 2 == 0 else -22
+                    annotations.append(
+                        dict(
+                            x=step_xs[idx],
+                            y=lane_name,
+                            text=step.status_label,
+                            showarrow=False,
+                            yshift=yshift,
+                            font=dict(size=11, color="#e6edf3"),
+                            bgcolor="rgba(24, 28, 39, 0.85)",
+                            borderpad=3,
+                        )
+                    )
+            else:
+                prev_cluster_ms: int | None = None
+                prev_above = False
+                for c_idx, idxs in enumerate(clusters):
+                    # In trade-group mode, label first & last cluster to keep chart crisp
+                    if show_trade_group and c_idx not in (0, len(clusters) - 1):
+                        continue
+                    labels = [o.steps[i].status_label for i in idxs]
+                    # Deduplicate consecutive identical labels (e.g. multiple partial fills)
+                    deduped: list[str] = []
+                    for lbl in labels:
+                        if not deduped or deduped[-1] != lbl:
+                            deduped.append(lbl)
+                    merged_text = " → ".join(deduped)
+                    anchor_idx = idxs[-1]
+                    anchor_ms = o.steps[anchor_idx].timestamp_epoch_ms
+                    too_close = (
+                        prev_cluster_ms is not None
+                        and (anchor_ms - prev_cluster_ms) <= label_close_tol_ms
+                    )
+                    place_above = (not prev_above) if too_close else True
+                    yshift = 22 if place_above else -24
+                    annotations.append(
+                        dict(
+                            x=step_xs[anchor_idx],
+                            y=lane_name,
+                            text=merged_text,
+                            showarrow=False,
+                            yshift=yshift,
+                            font=dict(size=11, color="#e6edf3"),
+                            bgcolor="rgba(24, 28, 39, 0.88)",
+                            borderpad=3,
+                        )
+                    )
+                    prev_cluster_ms = anchor_ms
+                    prev_above = place_above
         elif pos is not None:
             open_dt = _epoch_ms_to_et_dt(pos.opened_epoch_ms)
             close_dt = (
@@ -281,17 +346,59 @@ def build_order_lifetime_figure(
                 go.Scatter(
                     x=[open_dt, end_dt],
                     y=[lane_name, lane_name],
-                    mode="lines+markers+text",
+                    mode="lines+markers",
                     line=dict(color=bar_color, width=8),
                     marker=dict(size=11, color=bar_color, symbol="diamond"),
-                    text=["Opened", end_label],
-                    textposition="top center",
-                    textfont=dict(size=10, color=TEXT_COLOR),
                     hovertext=[hover, hover],
                     hovertemplate="%{hovertext}<extra></extra>",
                     showlegend=False,
                 )
             )
+
+            end_ms = pos.closed_epoch_ms if pos.closed_epoch_ms is not None else (max_ms + pad_ms)
+            if (end_ms - pos.opened_epoch_ms) <= cluster_tol_ms:
+                annotations.append(
+                    dict(
+                        x=open_dt,
+                        y=lane_name,
+                        text=f"Opened → {end_label}",
+                        showarrow=False,
+                        yshift=-24,
+                        font=dict(size=11, color="#e6edf3"),
+                        bgcolor="rgba(24, 28, 39, 0.88)",
+                        borderpad=3,
+                    )
+                )
+            else:
+                close_yshift = (
+                    -24
+                    if (end_ms - pos.opened_epoch_ms) <= label_close_tol_ms
+                    else 22
+                )
+                annotations.append(
+                    dict(
+                        x=open_dt,
+                        y=lane_name,
+                        text="Opened",
+                        showarrow=False,
+                        yshift=22,
+                        font=dict(size=11, color="#e6edf3"),
+                        bgcolor="rgba(24, 28, 39, 0.88)",
+                        borderpad=3,
+                    )
+                )
+                annotations.append(
+                    dict(
+                        x=end_dt,
+                        y=lane_name,
+                        text=end_label,
+                        showarrow=False,
+                        yshift=close_yshift,
+                        font=dict(size=11, color="#e6edf3"),
+                        bgcolor="rgba(24, 28, 39, 0.88)",
+                        borderpad=3,
+                    )
+                )
             position_anchors.append((pos, lane_name, open_dt, close_dt))
 
     # Draw dashed handoff connectors linking Filled Order -> Position Opened / Closed
@@ -333,7 +440,7 @@ def build_order_lifetime_figure(
                 )
             )
 
-    computed_height = min(420, max(height, 140 + len(lanes) * 52))
+    computed_height = min(520, max(height, 180 + len(lanes) * 76))
 
     fig.update_layout(
         template="plotly_dark",
@@ -341,7 +448,8 @@ def build_order_lifetime_figure(
         plot_bgcolor=PANEL_BG_COLOR,
         font=dict(color=TEXT_COLOR, size=11),
         height=computed_height,
-        margin=dict(l=180 if show_trade_group else 160, r=28, t=24, b=36),
+        margin=dict(l=185 if show_trade_group else 165, r=40, t=48, b=48),
+        annotations=annotations,
         xaxis=dict(
             range=[x_start, x_end],
             gridcolor=GRID_COLOR,
@@ -351,6 +459,7 @@ def build_order_lifetime_figure(
         yaxis=dict(
             categoryorder="array",
             categoryarray=lane_names,
+            range=[-0.65, len(lanes) - 0.35],
             gridcolor="rgba(255,255,255,0.04)",
             automargin=True,
         ),
