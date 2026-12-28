@@ -229,6 +229,7 @@ class MissionConfigBuilder:
             market_close_at=preset.market_close_at,
             trading_start_at=preset.trading_start_at,
             forced_close_at=preset.forced_close_at,
+            daily_reset_at=preset.daily_reset_at,
         )
         fee = FeeModelInfo(
             fee_per_share=Decimal(preset.fee_per_share),

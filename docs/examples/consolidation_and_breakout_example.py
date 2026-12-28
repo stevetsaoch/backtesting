@@ -183,6 +183,7 @@ trading_rule_preset = TradingRulePresetOutbound(
     market_close_at=datetime.time(16, 0, 0),
     trading_start_at=datetime.time(10, 30, 0),
     forced_close_at=datetime.time(15, 30, 0),
+    daily_reset_at=datetime.time(23, 59, 59),
     remaining_trade="2.0",
     sweep=None,
 )

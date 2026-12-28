@@ -65,6 +65,7 @@ class SessionRule(BaseModel):
     market_close_at: datetime.time
     trading_start_at: datetime.time
     forced_close_at: datetime.time
+    daily_reset_at: datetime.time = datetime.time(23, 59, 59)
 
 
 class TradingRule(BaseModel):
@@ -109,6 +110,7 @@ class TradingRulePresetInbound(BaseModel):
     market_close_at: datetime.time
     trading_start_at: datetime.time
     forced_close_at: datetime.time
+    daily_reset_at: datetime.time = datetime.time(23, 59, 59)
 
 
 class TradingRulePresetOutbound(BaseModel):
@@ -144,6 +146,7 @@ class TradingRulePresetOutbound(BaseModel):
     market_close_at: datetime.time
     trading_start_at: datetime.time
     forced_close_at: datetime.time
+    daily_reset_at: datetime.time = datetime.time(23, 59, 59)
 
     # grid
     sweep: SweepConfig | None

@@ -61,6 +61,23 @@ def utc_to_ny_time(dt: datetime.datetime) -> datetime.time:
     return aware.astimezone(NY_TZ).time()
 
 
+def next_et_time_utc(
+    reference_utc: datetime.datetime,
+    et_time: datetime.time,
+) -> datetime.datetime:
+    """Return the next naive UTC datetime strictly after ``reference_utc``
+    whose America/New_York wall-clock time equals ``et_time`` (DST-aware).
+    """
+    ref_naive_utc = _ensure_naive_utc(reference_utc)
+    ref_et = ref_naive_utc.replace(tzinfo=UTC_TZ).astimezone(NY_TZ)
+    candidate_date = ref_et.date()
+    candidate_utc = et_datetime_to_naive_utc(candidate_date, et_time)
+    if candidate_utc <= ref_naive_utc:
+        candidate_date += datetime.timedelta(days=1)
+        candidate_utc = et_datetime_to_naive_utc(candidate_date, et_time)
+    return candidate_utc
+
+
 class TradingCalendarService:
     """Cached, read-only trading calendar service backed by MarketCalendarRepository."""
 

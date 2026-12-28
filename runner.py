@@ -345,6 +345,7 @@ class BacktestingRunner:
             indicator_meta_set=mission_config.indicator_metas,
             snapshot_time=mission_config.backtesting_config.snapshot_time,
             watchlist_manager_name=mission_config.managers.watchlist_manager,
+            daily_reset_at=mission_config.trading_rule.session_rule.daily_reset_at,
         )
         return actor
 
