@@ -1,6 +1,8 @@
 import datetime
 from abc import ABC, abstractmethod
+from decimal import Decimal
 from typing import Generic, Callable
+from zoneinfo import ZoneInfo
 
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.trading.strategy import Strategy
@@ -28,9 +30,16 @@ from order.registry import ORDER_VALIDATOR_REGISTRY, ORDER_COMPOSER_REGISTRY
 from order.order import OrderState, OrderTicket, OrderTicketManager
 from order.composer import OrderTicketComposer
 from position.registry import POSITION_EVALUATOR_REGISTRY
-from market_data.provider.calendar import TradingCalendarService
+from market_data.provider.calendar import NY_TZ, TradingCalendarService
 from event.manager import EventManager
-from event.schemas import Event
+from event.schemas import (
+    AccountStateUpdatedPayload,
+    EventType,
+    SessionEndedPayload,
+    SessionStartedPayload,
+)
+
+UTC_TZ = ZoneInfo("UTC")
 
 
 class BaseCustomStrategyConfig(StrategyConfig, frozen=True):
@@ -80,6 +89,9 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         # session
         self._current_session_datetime: datetime.datetime | None = None
         self._current_session_bars: list[Bar] = []
+        self._active_session_date_et: datetime.date | None = None
+        self._session_trades_executed: int = 0
+        self._session_realized_pnl: Decimal = Decimal("0")
 
         # watchlist
         self._watchlist_manager_provider = watchlist_manager_provider
@@ -109,9 +121,6 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         self._order_validator_name = order_validator_name
         self._order_composer_name = order_composer_name
         self._position_evaluator_name = position_evaluator_name
-
-        # event
-        self._events: list[Event] = []
 
     def on_start(self):
         # watchlist
@@ -201,9 +210,66 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             callback=self._daily_reset,
         )
 
+    def _et_time_to_naive_utc(
+        self, trading_date_et: datetime.date, t: datetime.time
+    ) -> datetime.datetime:
+        dt_et = datetime.datetime.combine(trading_date_et, t, tzinfo=NY_TZ)
+        return dt_et.astimezone(UTC_TZ).replace(tzinfo=None)
+
+    def _ensure_session_started(self, current_utc: datetime.datetime) -> None:
+        trading_date_et = (
+            current_utc.replace(tzinfo=UTC_TZ).astimezone(NY_TZ).date()
+        )
+        if self._active_session_date_et == trading_date_et:
+            return
+        self._active_session_date_et = trading_date_et
+        self._session_trades_executed = 0
+        self._session_realized_pnl = Decimal("0")
+        sr = self._trading_rule.session_rule
+        open_positions = len(self.cache.positions_open())
+        self._event_manager.emit(
+            event_type=EventType.SESSION_STARTED,
+            timestamp_utc=current_utc,
+            bar_timestamp_utc=current_utc,
+            payload=SessionStartedPayload(
+                trading_date_et=trading_date_et,
+                market_open_utc=self._et_time_to_naive_utc(
+                    trading_date_et, sr.market_open_at
+                ),
+                market_close_utc=self._et_time_to_naive_utc(
+                    trading_date_et, sr.market_close_at
+                ),
+                forced_close_utc=self._et_time_to_naive_utc(
+                    trading_date_et, sr.forced_close_at
+                ),
+                starting_balance=Decimal(
+                    str(self._trading_rule.portfolio_info.balance)
+                ),
+                remaining_trades=int(self._trading_rule.risk_rule.remaining_trade),
+                open_positions_count=open_positions,
+            ),
+        )
+
+    def _emit_account_state(self, timestamp_utc: datetime.datetime) -> None:
+        self._event_manager.emit(
+            event_type=EventType.ACCOUNT_STATE_UPDATED,
+            timestamp_utc=timestamp_utc,
+            payload=AccountStateUpdatedPayload(
+                balance=Decimal(str(self._trading_rule.portfolio_info.balance)),
+                intraday_pnl=self._session_realized_pnl,
+                remaining_trades=int(self._trading_rule.risk_rule.remaining_trade),
+                kill_switch_active=(
+                    self._session_realized_pnl
+                    <= -self._trading_rule.risk_rule.intraday_loss_maximum
+                ),
+                open_positions_count=len(self.cache.positions_open()),
+            ),
+        )
+
     def on_bar(self, bar: Bar):
         self._current_session_bars.append(bar)
         current_datetime = self.clock.utc_now().replace(tzinfo=None)
+        self._ensure_session_started(current_datetime)
         if (
             self._current_session_datetime == None
             or self._current_session_datetime < current_datetime
@@ -228,13 +294,17 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
     def on_order_accepted(self, event: OrderAccepted) -> None:
         datetime = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_order_accepted(
-            event.client_order_id, datetime
+            event.client_order_id,
+            datetime,
+            venue_order_id=str(event.venue_order_id),
         )
 
     def on_order_rejected(self, event: OrderRejected) -> None:
         datetime = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_order_rejected(
-            event.client_order_id, datetime
+            event.client_order_id,
+            datetime,
+            reason=str(event.reason) if event.reason is not None else None,
         )
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
@@ -251,13 +321,21 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
 
     def on_order_filled(self, event: OrderFilled) -> None:
         datetime = self.clock.utc_now().replace(tzinfo=None)
-        self._order_ticket_manager.update_on_order_filled(
-            event.client_order_id, datetime
-        )
         self._order_ticket_manager.update_order_filled_price_qty(
             event.client_order_id, event.last_qty, event.last_px
         )
         self._order_ticket_manager.update_cost(event.client_order_id, event.commission)
+        self._order_ticket_manager.update_on_order_filled(
+            event.client_order_id,
+            datetime,
+            last_px=event.last_px.as_decimal(),
+            last_qty=event.last_qty.as_decimal(),
+            commission=(
+                event.commission.as_decimal()
+                if event.commission is not None
+                else Decimal("0")
+            ),
+        )
 
         # submit child order once (avoid duplicates on partial fills)
         cot = self._order_ticket_manager.get_child_order_ticket(event.client_order_id)
@@ -270,6 +348,8 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             client_order_id=event.opening_order_id,
             datetime=datetime,
             position_id=event.position_id,
+            entry_px=Decimal(str(event.avg_px_open)),
+            quantity=event.quantity.as_decimal(),
         )
 
         # register exit signal when order filled
@@ -279,21 +359,61 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             established_at=self.clock.utc_now().replace(tzinfo=None),
         )
         self._trading_rule_manager.update_remaining_trade(size=1)
+        self._session_trades_executed += 1
+        self._emit_account_state(datetime)
 
     def on_position_closed(self, event: PositionClosed) -> None:
         datetime = self.clock.utc_now().replace(tzinfo=None)
-        self._order_ticket_manager.update_on_position_closed(
-            client_order_id=event.opening_order_id,
-            datetime=datetime,
-        )
         self._order_ticket_manager.update_position_realized_profit_and_loss(
             event.opening_order_id, event.realized_pnl
         )
+        realized_dec = (
+            event.realized_pnl.as_decimal() if event.realized_pnl is not None else None
+        )
+        self._order_ticket_manager.update_on_position_closed(
+            client_order_id=event.opening_order_id,
+            datetime=datetime,
+            closing_order_id=(
+                str(event.closing_order_id)
+                if event.closing_order_id is not None
+                else None
+            ),
+            entry_px=Decimal(str(event.avg_px_open)),
+            exit_px=(
+                Decimal(str(event.avg_px_close))
+                if event.avg_px_close is not None
+                else None
+            ),
+            quantity=event.quantity.as_decimal(),
+            realized_pnl=realized_dec,
+        )
+        if realized_dec is not None:
+            self._session_realized_pnl += realized_dec
+        self._emit_account_state(datetime)
 
     def on_stop(self):
         pass
 
     def _daily_reset(self, event):
+        if self._active_session_date_et is not None:
+            reset_ts = self.clock.utc_now().replace(tzinfo=None)
+            self._event_manager.emit(
+                event_type=EventType.SESSION_ENDED,
+                timestamp_utc=reset_ts,
+                payload=SessionEndedPayload(
+                    trading_date_et=self._active_session_date_et,
+                    ending_balance=Decimal(
+                        str(self._trading_rule.portfolio_info.balance)
+                    ),
+                    realized_pnl=self._session_realized_pnl,
+                    trades_executed=self._session_trades_executed,
+                    open_positions_count=len(self.cache.positions_open()),
+                ),
+            )
+            self._active_session_date_et = None
+            self._session_trades_executed = 0
+            self._session_realized_pnl = Decimal("0")
+
         for cb in self._reset_callbacks:
             cb()
         self._trading_rule_manager.update()
@@ -301,6 +421,9 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         # session
         self._current_session_datetime: datetime.datetime | None = None
         self._current_session_bars: list[Bar] = []
+        self._active_session_date_et: datetime.date | None = None
+        self._session_trades_executed: int = 0
+        self._session_realized_pnl: Decimal = Decimal("0")
 
     def _register_daily_reset(self, callback: Callable[[], None]) -> None:
         self._reset_callbacks.append(callback)

@@ -11,14 +11,10 @@ from nautilus_trader.indicators.base import Indicator
 from nautilus_trader.model import InstrumentId
 
 from event.manager import EventManager
-from event.schemas import Event, EventPayload, EventType
+from event.schemas import EventRecordLevel, EventType, WatchlistCreatedPayload
 from indicator.field import TYPE_REGISTRY
 from indicator.schemas import IndicatorFieldConfig, IndicatorMeta
 from protocols.provider import ClockProvider
-
-
-class WatchlistCreatedEvent(Event):
-    event_type: EventType = EventType.CREATE_WATCHLIST
 
 
 @dataclass(frozen=True)
@@ -113,10 +109,7 @@ class ORBWatchListManager(WatchListManager):
             self._watchlist = self._build_watchlist()
             self._snapshot_data = self._build_dataframe()
             self._is_watchlist_ready = True
-            event = self._create_watchlist_event(
-                self._snapshot_data, is_snapshot=True, result=self._watchlist
-            )
-            self._event_manager.add(event)
+            self._emit_watchlist_created_event(self._snapshot_data, self._watchlist)
 
     def reset(self) -> None:
         self._snapshot_data = pd.DataFrame()
@@ -124,27 +117,52 @@ class ORBWatchListManager(WatchListManager):
         self._data = pd.DataFrame()
         self._watchlist = []
 
-    def _create_watchlist_event(
-        self, data: pd.DataFrame, is_snapshot: bool, result: list[InstrumentId]
-    ) -> WatchlistCreatedEvent:
-        condition = {
-            cfg.name: {"operator": cfg.operator, "threshold": cfg.threshold}
+    def _emit_watchlist_created_event(
+        self, data: pd.DataFrame, passed: list[InstrumentId]
+    ) -> None:
+        ts = self._clock_provider.utc_now().replace(tzinfo=None)
+        universe_ids: set[InstrumentId] = set()
+        for ind_pair in self._indicator_instrument_map.values():
+            universe_ids.update(ind_pair.keys())
+
+        conditions: dict[str, dict[str, Any]] = {
+            cfg.name: {
+                "operator": cfg.operator.value if hasattr(cfg.operator, "value") else str(cfg.operator),
+                "threshold": cfg.threshold,
+            }
             for cfg in self._field_configs.values()
             if cfg.operator is not None and cfg.threshold is not None
         }
-        file_name = (
-            "snapshot_indicator_data" if is_snapshot else "latest_indicator_data"
-        )
-        result_strs = [str(r) for r in result]
-        payload = EventPayload(
-            condition=condition,
-            result=result_strs,
-            reference_file_name=file_name,
-            reference_data=data,
-        )
-        return WatchlistCreatedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=payload,
+        passed_strs = [str(r) for r in passed]
+
+        ref_data: pd.DataFrame | None = None
+        if not data.empty:
+            if self._event_manager.record_level == EventRecordLevel.FULL:
+                ref_data = data
+            elif self._event_manager.record_level == EventRecordLevel.STANDARD:
+                if self.COL_INSTRUMENT_ID in data.columns:
+                    mask = data[self.COL_INSTRUMENT_ID].astype(str).isin(passed_strs)
+                    ref_data = pd.DataFrame(data.loc[mask].copy())
+                else:
+                    ref_data = data
+
+        self._event_manager.emit(
+            event_type=EventType.WATCHLIST_CREATED,
+            timestamp_utc=ts,
+            bar_timestamp_utc=ts,
+            payload=WatchlistCreatedPayload(
+                universe_size=len(universe_ids),
+                passed_count=len(passed_strs),
+                snapshot_time_et=(
+                    self._snapshot_time.isoformat()
+                    if self._snapshot_time is not None
+                    else None
+                ),
+                conditions=conditions,
+                passed_symbols_preview=passed_strs[:50],
+            ),
+            reference_name=f"{ts.date().isoformat()}_watchlist",
+            reference_data=ref_data,
         )
 
     def _build_watchlist(self) -> list[InstrumentId]:

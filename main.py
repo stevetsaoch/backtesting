@@ -91,6 +91,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--trader-id", default="trader-nobody")
     parser.add_argument("--log-level", choices=("INFO", "DEBUG"), default="INFO")
     parser.add_argument(
+        "--event-record-level",
+        choices=("summary", "standard", "full"),
+        default="standard",
+        help="Event log verbosity: summary, standard (default), or full.",
+    )
+    parser.add_argument(
         "--record-dir",
         help="Override output record root (defaults to [nautilus].record_path).",
     )
@@ -107,6 +113,8 @@ def run_backtest(args: argparse.Namespace) -> None:
         POSTGRES_CONFIG,
         VENUE_ENV_CONFIG,
     )
+    from event.schemas import EventRecordLevel
+    from event.store import ParquetEventStore
     from market_data.asset.repository import AssetRepository
     from market_data.calendar.repository import MarketCalendarRepository
     from market_data.corporate_actions.repository import CorporateActionsRepository
@@ -206,6 +214,8 @@ def run_backtest(args: argparse.Namespace) -> None:
             actor_name=args.actor_name,
             strategy_name=args.strategy_name,
             calendar_service=calendar_service,
+            event_store=ParquetEventStore(record_dir / args.preset),
+            event_record_level=EventRecordLevel(args.event_record_level),
         )
         if args.full_run:
             runner.cycle_run()

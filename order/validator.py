@@ -15,15 +15,13 @@ from market_data.provider.calendar import NY_TZ, TradingCalendarService, utc_to_
 from protocols.provider import ClockProvider, CacheInfoProvider
 from order.order import OrderTicket
 from event.manager import EventManager
-from event.schemas import EventType, EventPayload, Event
-
-
-class PreOrderValidationEvent(Event):
-    event_type: EventType = EventType.PRE_ORDER_VALIDATION
-
-
-class PostOrderValidationEvent(Event):
-    event_type: EventType = EventType.POST_ORDER_VALIDATION
+from event.schemas import (
+    EventType,
+    OpportunityDroppedPayload,
+    OpportunityDropStage,
+    PostOrderValidatedPayload,
+    PreOrderValidatedPayload,
+)
 
 
 class OrderValidator(ABC):
@@ -308,7 +306,8 @@ class ORBLongOrderValidator(OrderValidator):
         return bars[0]
 
     def pre_order_validate(self, instrument_ids: list[InstrumentId]):
-        for instrument_id in instrument_ids:
+        ts = self._clock_provider.utc_now().replace(tzinfo=None)
+        for rank_idx, instrument_id in enumerate(instrument_ids, start=1):
             self._validate_trading_session(instrument_id)
             self._validate_kill_switch(instrument_id)
             self._validate_remaining_trade(instrument_id)
@@ -316,32 +315,76 @@ class ORBLongOrderValidator(OrderValidator):
             self._validate_instrument_id_not_present_in_open_orders(instrument_id)
             self._validate_instrument_id_not_present_in_open_positions(instrument_id)
             self._validate_intraday_profit_and_loss(instrument_id)
-            # event
-            event = PreOrderValidationEvent(
-                created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-                payload=EventPayload(
-                    result={
-                        str(instrument_id): self._pre_order_validation_result[
-                            instrument_id
-                        ]
-                    }
+
+            rules = dict(self._pre_order_validation_result[instrument_id])
+            failed_rules = [name for name, ok in rules.items() if not ok]
+            passed = len(failed_rules) == 0
+            symbol_str = str(instrument_id)
+
+            self._event_manager.emit(
+                event_type=EventType.PRE_ORDER_VALIDATED,
+                timestamp_utc=ts,
+                bar_timestamp_utc=ts,
+                symbol=symbol_str,
+                payload=PreOrderValidatedPayload(
+                    passed=passed,
+                    rules=rules,
+                    failed_rules=failed_rules,
                 ),
             )
-            self._event_manager.add(event)
+            if not passed:
+                self._event_manager.emit(
+                    event_type=EventType.OPPORTUNITY_DROPPED,
+                    timestamp_utc=ts,
+                    bar_timestamp_utc=ts,
+                    symbol=symbol_str,
+                    payload=OpportunityDroppedPayload(
+                        stage=OpportunityDropStage.PRE_VALIDATION,
+                        reasons=failed_rules,
+                        rank=rank_idx,
+                    ),
+                )
 
     def post_order_validate(self, order_ticket: OrderTicket):
         self._validate_cost_minimum_and_risk_value_minimum(order_ticket=order_ticket)
-        # event
-        event = PostOrderValidationEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(
-                result={
-                    str(
-                        order_ticket.order_client_order_id
-                    ): self._post_order_validation_result[
-                        order_ticket.order_client_order_id
-                    ]
-                }
+        ts = self._clock_provider.utc_now().replace(tzinfo=None)
+        rules = dict(
+            self._post_order_validation_result[order_ticket.order_client_order_id]
+        )
+        failed_rules = [name for name, ok in rules.items() if not ok]
+        passed = len(failed_rules) == 0
+        symbol_str = str(order_ticket.instrument_id)
+        cid_str = str(order_ticket.order_client_order_id)
+        trade_id = getattr(order_ticket, "trade_id", None)
+
+        self._event_manager.emit(
+            event_type=EventType.POST_ORDER_VALIDATED,
+            timestamp_utc=ts,
+            bar_timestamp_utc=ts,
+            symbol=symbol_str,
+            trade_id=trade_id,
+            client_order_id=cid_str,
+            payload=PostOrderValidatedPayload(
+                passed=passed,
+                rules=rules,
+                failed_rules=failed_rules,
+                quantity=(
+                    order_ticket.order.quantity.as_decimal()
+                    if order_ticket.order is not None
+                    else None
+                ),
             ),
         )
-        self._event_manager.add(event)
+        if not passed:
+            self._event_manager.emit(
+                event_type=EventType.OPPORTUNITY_DROPPED,
+                timestamp_utc=ts,
+                bar_timestamp_utc=ts,
+                symbol=symbol_str,
+                trade_id=trade_id,
+                client_order_id=cid_str,
+                payload=OpportunityDroppedPayload(
+                    stage=OpportunityDropStage.POST_VALIDATION,
+                    reasons=failed_rules,
+                ),
+            )

@@ -10,19 +10,11 @@ from trading_signal.signal import BaseSignal
 from trading_signal.manager import SignalManager
 from protocols.provider import ClockProvider, CacheInfoProvider
 from event.manager import EventManager
-from event.schemas import Event, EventType, EventPayload
-
-
-class RecordConditionEvent(Event):
-    event_type: EventType = EventType.RECORD_CONDITION
-
-
-class ForcedCloseTriggeredEvent(Event):
-    event_type: EventType = EventType.FORCED_CLOSE_TRIGGERED
-
-
-class ExitSignalTriggeredEvent(Event):
-    event_type: EventType = EventType.EXIT_SIGNAL_TRIGGERED
+from event.schemas import (
+    EventType,
+    ExitSignalTriggeredPayload,
+    ForcedCloseTriggeredPayload,
+)
 
 
 class PositionEvaluator(ABC):
@@ -39,7 +31,7 @@ class PositionEvaluator(ABC):
         event_manager: EventManager,
         calendar_service: TradingCalendarService | None = None,
     ):
-        self._event_mannger: EventManager = event_manager
+        self._event_manager: EventManager = event_manager
         self._signal_manager: SignalManager = signal_manager
         self._cache_info_provider: CacheInfoProvider = cache_info_provider
         self._trading_rule: TradingRule = trading_rule
@@ -93,35 +85,6 @@ class ORBPositionEvaluator(PositionEvaluator):
         super().__init__(*args, **kwargs)
         self._position_side = PositionSide.LONG
         self._order_side = OrderSide.BUY
-        # forced close condition
-        event = RecordConditionEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(
-                condition={
-                    "operator": "gt",
-                    "threshold": self._trading_rule.session_rule.forced_close_at.isoformat(),
-                },
-                description="forced close trigger condition",
-            ),
-        )
-        self._event_mannger.add(event)
-        # exit signal condition
-        event = RecordConditionEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(
-                condition={
-                    s.name: {
-                        cfg.name: {"operator": cfg.operator, "threshold": cfg.threshold}
-                        for cfg in s.factor_configs
-                        if cfg.operator is not None and cfg.threshold is not None
-                    }
-                    for s in self._signal_manager.signal_meta_set
-                    if s.is_exit_signal
-                },
-                description="exit signal condition",
-            ),
-        )
-        self._event_mannger.add(event)
 
     @property
     def client_order_ids(self):
@@ -143,17 +106,24 @@ class ORBPositionEvaluator(PositionEvaluator):
                     self._client_order_ids.append(oop.opening_order_id)
         # event
         if self._is_forced_close_triggered:
-            event = ForcedCloseTriggeredEvent(
-                created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-                payload=EventPayload(
-                    result=self._is_forced_close_triggered,
+            ts = self._clock_provider.utc_now().replace(tzinfo=None)
+            self._event_manager.emit(
+                event_type=EventType.FORCED_CLOSE_TRIGGERED,
+                timestamp_utc=ts,
+                bar_timestamp_utc=ts,
+                payload=ForcedCloseTriggeredPayload(
+                    reason="eod_time",
+                    canceled_order_ids=[
+                        str(o.client_order_id) for o in self._get_open_orders()
+                    ],
+                    closed_opening_order_ids=[str(cid) for cid in self._client_order_ids],
                 ),
             )
-            self._event_mannger.add(event)
         return self._is_forced_close_triggered
 
     def evaluate_exit_signal_triggered(self) -> bool:
         open_positions = self._get_open_positions()
+        ts = self._clock_provider.utc_now().replace(tzinfo=None)
 
         for p in open_positions:
             sigs = self._get_exit_signals(p.opening_order_id)
@@ -164,13 +134,23 @@ class ORBPositionEvaluator(PositionEvaluator):
                 if not s.is_exit_signal:
                     continue
                 if s.signal:
-                    event = ExitSignalTriggeredEvent(
-                        created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-                        payload=EventPayload(
-                            result=s.metric,
+                    self._event_manager.emit(
+                        event_type=EventType.EXIT_SIGNAL_TRIGGERED,
+                        timestamp_utc=ts,
+                        bar_timestamp_utc=ts,
+                        symbol=str(p.instrument_id),
+                        position_id=str(p.id),
+                        client_order_id=str(p.opening_order_id),
+                        payload=ExitSignalTriggeredPayload(
+                            signal_name=s.name,
+                            opening_order_id=str(p.opening_order_id),
+                            metrics=(
+                                s.metric
+                                if isinstance(s.metric, dict)
+                                else {"value": s.metric}
+                            ),
                         ),
                     )
-                    self._event_mannger.add(event)
                     if p.opening_order_id not in self._client_order_ids:
                         self._client_order_ids.append(p.opening_order_id)
 

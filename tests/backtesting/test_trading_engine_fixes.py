@@ -333,25 +333,70 @@ class TestTradingEngineFixes(unittest.TestCase):
         clock = _FakeClock(datetime.datetime(2025, 1, 15, 16, 0, tzinfo=datetime.UTC))
         c1 = ClientOrderId("O-1")
         c2 = ClientOrderId("O-2")
-        p1 = SimpleNamespace(opening_order_id=c1)
-        p2 = SimpleNamespace(opening_order_id=c2)
+        p1 = SimpleNamespace(
+            opening_order_id=c1,
+            instrument_id=InstrumentId.from_str("MSFT.SIM"),
+            id=PositionId("P-1"),
+        )
+        p2 = SimpleNamespace(
+            opening_order_id=c2,
+            instrument_id=InstrumentId.from_str("AAPL.SIM"),
+            id=PositionId("P-2"),
+        )
         triggered_sig = MagicMock(is_exit_signal=True, signal=True, metric={"x": 1})
+        triggered_sig.name = "one_hour_no_new_high"
         sig_mgr = SimpleNamespace(
             entry_signal_map={},
             exit_signal_map={c2: SimpleNamespace(signals=[triggered_sig])},
             signal_meta_set=[],
         )
+        fake_em = _FakeEventManager()
         ev = ORBPositionEvaluator(
             trading_rule=rule,
             signal_manager=sig_mgr,  # type: ignore[arg-type]
             cache_info_provider=SimpleNamespace(positions_open=lambda side: [p1, p2]),  # type: ignore[arg-type]
             clock_provider=clock,  # type: ignore[arg-type]
-            event_manager=_FakeEventManager(),  # type: ignore[arg-type]
+            event_manager=fake_em,  # type: ignore[arg-type]
             calendar_service=_make_cal_service(),
         )
         # p1 has None signals -> must continue and still trigger p2!
         self.assertTrue(ev.evaluate_exit_signal_triggered())
         self.assertEqual(ev.client_order_ids, [c2])
+        self.assertEqual(len(fake_em.events), 1)
+        self.assertEqual(fake_em.events[0]["symbol"], "AAPL.SIM")
+        self.assertEqual(fake_em.events[0]["position_id"], "P-2")
+
+    def test_watchlist_created_event_filters_arrow_string_column_with_instrument_ids(
+        self,
+    ) -> None:
+        import pandas as pd
+        from event.manager import EventManager
+        from event.store import InMemoryEventStore
+        from watchlist.manager import ORBWatchListManager
+
+        store = InMemoryEventStore()
+        em = EventManager(run_id="r1", mission_id="m1", store=store)
+        clock = _FakeClock(datetime.datetime(2025, 1, 15, 14, 40, tzinfo=datetime.UTC))
+        iid_a = InstrumentId.from_str("A.SIM")
+        iid_b = InstrumentId.from_str("B.SIM")
+        wl_mgr = ORBWatchListManager(
+            indicator_meta_set=[],
+            snapshot_time=datetime.time(9, 40),
+            indicator_instrument_map={"ind": {iid_a: MagicMock(), iid_b: MagicMock()}},
+            clock_provider=clock,  # type: ignore[arg-type]
+            event_manager=em,
+        )
+        df = pd.DataFrame(
+            {
+                "instrument_id": pd.Series(["A.SIM", "B.SIM"], dtype="string"),
+                "intraday_high": [10.0, 20.0],
+            }
+        )
+        wl_mgr._emit_watchlist_created_event(df, [iid_a])
+        em.save_and_reset()
+
+        ref_df = store.read_reference("r1", "m1", "2025-01-15_watchlist")
+        self.assertEqual(ref_df["instrument_id"].tolist(), ["A.SIM"])
 
 
 if __name__ == "__main__":

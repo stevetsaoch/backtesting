@@ -12,15 +12,11 @@ from candidate.ranking import (
     RankingMetric,
 )
 from event.manager import EventManager
-from event.schemas import Event, EventType, EventPayload
-
-
-class RankCandidateEvent(Event):
-    event_type: EventType = EventType.RANK_CANDIDATE
-
-
-class SignalRawDataEvent(Event):
-    event_type: EventType = EventType.CREATE_SIGNAL_RAW_DATA
+from event.schemas import (
+    CandidatesRankedPayload,
+    EntrySignalTriggeredPayload,
+    EventType,
+)
 
 
 class CandidateManager(ABC, Generic[SIGNAL_MANAGER, CANDIDATE_RANKING_METHOD]):
@@ -86,24 +82,44 @@ class ORBCandidateManager(CandidateManager):
             instrument_id for instrument_id in self._ranking_result.final_scores.keys()
         ]
         if len(self._ranked_candidate) > 0:
-            event = RankCandidateEvent(
-                created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-                payload=EventPayload(
-                    result=self._ranked_candidate,
+            ts = self._clock_provider.utc_now().replace(tzinfo=None)
+            for iid in self._ranked_candidate:
+                entry_sig = self._signal_manager.entry_signal_map.get(iid)
+                if entry_sig is not None:
+                    for sig in entry_sig.signals:
+                        if sig.is_entry_signal and sig.signal:
+                            self._event_manager.emit(
+                                event_type=EventType.ENTRY_SIGNAL_TRIGGERED,
+                                timestamp_utc=ts,
+                                bar_timestamp_utc=ts,
+                                symbol=str(iid),
+                                payload=EntrySignalTriggeredPayload(
+                                    signal_name=sig.name,
+                                    metrics=(
+                                        sig.metric
+                                        if isinstance(sig.metric, dict)
+                                        else {"value": sig.metric}
+                                    ),
+                                ),
+                            )
+
+            self._event_manager.emit(
+                event_type=EventType.CANDIDATES_RANKED,
+                timestamp_utc=ts,
+                bar_timestamp_utc=ts,
+                payload=CandidatesRankedPayload(
+                    candidate_count=len(self._ranked_candidate),
+                    ranked_symbols=[str(i) for i in self._ranked_candidate],
+                    scores={
+                        str(k): float(v)
+                        for k, v in self._ranking_result.final_scores.items()
+                    },
                 ),
             )
-            self._event_manager.add(event)
-            # signal raw data event
-            self._signal_result_flat["datetime"] = (
-                self._clock_provider.utc_now().replace(tzinfo=None)
+            self._signal_result_flat["datetime"] = ts
+            self._event_manager.buffer_signal_factors(
+                ts.date(), self._signal_result_flat
             )
-            event = SignalRawDataEvent(
-                created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-                payload=EventPayload(
-                    result={}, reference_data=self._signal_result_flat
-                ),
-            )
-            self._event_manager.add(event)
         return self._ranked_candidate
 
     def reset(self):

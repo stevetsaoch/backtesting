@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+import datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+import pandas as pd
 from loguru import logger
 from nautilus_trader.analysis import create_tearsheet
 from nautilus_trader.backtest.engine import BacktestEngine
@@ -20,6 +23,13 @@ from pydantic import BaseModel, ConfigDict, Field
 from actor.base import BaseCustomActor, BaseCustomActorConfig
 from actor.registry import ACTOR_CONFIG_REGISTRY, ACTOR_REGISTRY
 from event.manager import EventManager
+from event.schemas import (
+    EventRecordLevel,
+    EventType,
+    MissionEndedPayload,
+    MissionStartedPayload,
+)
+from event.store import EventStore, ParquetEventStore
 from market_data.provider.calendar import TradingCalendarService
 from mission.manager import MissionManager
 from mission.schemas import MissionOutbound
@@ -59,11 +69,18 @@ class BacktestingRunner:
         strategy_name: str,
         # calendar
         calendar_service: TradingCalendarService | None = None,
+        # events
+        event_store: EventStore | None = None,
+        event_record_level: EventRecordLevel = EventRecordLevel.STANDARD,
     ) -> None:
         self._run_id = run_id
         self._output_dir = output_dir
         self._mission_manager = mission_manager
         self._calendar_service = calendar_service
+        self._event_store: EventStore = (
+            event_store if event_store is not None else ParquetEventStore(output_dir)
+        )
+        self._event_record_level: EventRecordLevel = event_record_level
 
         # engine
         self._trader_id = trader_id
@@ -144,11 +161,43 @@ class BacktestingRunner:
                     self._current_mission = mission_config.mission
 
             engine = self._build_engine()
+            event_manager = EventManager(
+                run_id=str(self._run_id),
+                mission_id=mission_config.mission,
+                store=self._event_store,
+                record_level=self._event_record_level,
+            )
             try:
-                event_manager = EventManager(
-                    root_path=self._output_dir,
-                    backtesting_name=mission_config.mission,
+                instruments = mission_config.catalog.instruments or []
+                symbol_ids = [str(ins.id) for ins in instruments]
+                universe_ref: str | None = None
+                if symbol_ids:
+                    universe_ref = event_manager.save_reference(
+                        "universe", pd.DataFrame({"symbol": symbol_ids})
+                    )
+                bar_type_strs = [
+                    str(bt)
+                    for bts in (mission_config.catalog.bar_types or {}).values()
+                    for bt in bts
+                ]
+                starting_balance = Decimal(str(trading_rule.portfolio_info.balance))
+                event_manager.emit(
+                    event_type=EventType.MISSION_STARTED,
+                    timestamp_utc=mission_config.catalog.data_start_datetime,
+                    reference_file=universe_ref,
+                    payload=MissionStartedPayload(
+                        preset_name=mission_config.name,
+                        preset_params={},
+                        universe_size=len(symbol_ids),
+                        bar_types=bar_type_strs[:200],
+                        start_datetime_utc=mission_config.catalog.data_start_datetime,
+                        end_datetime_utc=mission_config.catalog.data_end_datetime,
+                        starting_balance=starting_balance,
+                        currency=str(trading_rule.portfolio_info.currency),
+                        record_level=self._event_record_level,
+                    ),
                 )
+
                 self._actor = self._init_actor(
                     event_manager=event_manager,
                     mission_config=mission_config,
@@ -161,15 +210,27 @@ class BacktestingRunner:
                     order_ticket_book=order_ticket_book,
                 )
                 self._add_venue(engine=engine, venue_config=venue)
-                self._add_instrument(
-                    engine=engine, instruments=mission_config.catalog.instruments or []
-                )
+                self._add_instrument(engine=engine, instruments=instruments)
                 self._add_data(engine=engine, bars=mission_config.catalog.bars or [])
                 engine.add_actor(self._actor)
                 engine.add_strategy(self._strategy)
 
                 self._mission_manager.mark_running(self._run_id, mission_config.mission)
                 engine.run()
+                ending_balance = Decimal(str(trading_rule.portfolio_info.balance))
+                ended_ts = (
+                    mission_config.catalog.data_end_datetime
+                    or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+                )
+                event_manager.emit(
+                    event_type=EventType.MISSION_ENDED,
+                    timestamp_utc=ended_ts,
+                    payload=MissionEndedPayload(
+                        status="completed",
+                        ending_balance=ending_balance,
+                        total_trades=len(order_ticket_book),
+                    ),
+                )
                 event_manager.save_and_reset()
                 self._save_report(
                     engine=engine,
@@ -182,7 +243,23 @@ class BacktestingRunner:
                     ending_balance=trading_rule.portfolio_info.balance,
                 )
             except BaseException as exc:
+                ended_ts = (
+                    mission_config.catalog.data_end_datetime
+                    or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+                )
                 if isinstance(exc, KeyboardInterrupt):
+                    event_manager.emit(
+                        event_type=EventType.MISSION_ENDED,
+                        timestamp_utc=ended_ts,
+                        payload=MissionEndedPayload(
+                            status="interrupted",
+                            ending_balance=Decimal(
+                                str(trading_rule.portfolio_info.balance)
+                            ),
+                            error="KeyboardInterrupt",
+                        ),
+                    )
+                    event_manager.save_and_reset()
                     self._mission_manager.mark_pending(
                         self._run_id, mission_config.mission
                     )
@@ -192,6 +269,18 @@ class BacktestingRunner:
                         self._run_id,
                     )
                 else:
+                    event_manager.emit(
+                        event_type=EventType.MISSION_ENDED,
+                        timestamp_utc=ended_ts,
+                        payload=MissionEndedPayload(
+                            status="failed",
+                            ending_balance=Decimal(
+                                str(trading_rule.portfolio_info.balance)
+                            ),
+                            error=str(exc),
+                        ),
+                    )
+                    event_manager.save_and_reset()
                     self._mission_manager.mark_failed(
                         self._run_id, mission_config.mission, str(exc)
                     )

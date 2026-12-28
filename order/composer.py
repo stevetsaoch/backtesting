@@ -26,12 +26,11 @@ from market_data.provider.calendar import (
 )
 from trading_rule.schemas import TradingRule
 from event.manager import EventManager
-from event.schemas import Event, EventType, EventPayload
-
-
-# event
-class ComposeOrderTickEvent(Event):
-    event_type: EventType = EventType.COMPOSE_ORDER_TICKET
+from event.schemas import (
+    EventType,
+    OpportunityDroppedPayload,
+    OpportunityDropStage,
+)
 
 
 class OrderTicketGroup(BaseModel):
@@ -110,6 +109,20 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
     def compose(self, candidates: list[InstrumentId]) -> None:
         if not candidates:
             return
+        ts = self._clock_provider.utc_now().replace(tzinfo=None)
+        for rank_idx, dropped_iid in enumerate(candidates[1:], start=2):
+            self._event_manager.emit(
+                event_type=EventType.OPPORTUNITY_DROPPED,
+                timestamp_utc=ts,
+                bar_timestamp_utc=ts,
+                symbol=str(dropped_iid),
+                payload=OpportunityDroppedPayload(
+                    stage=OpportunityDropStage.RANKED_OUT,
+                    reasons=["top_1_candidate_selected"],
+                    rank=rank_idx,
+                ),
+            )
+
         candidate = candidates[0]
         instrument = self._cache_info_provider.instrument(candidate)
         if instrument is None:
@@ -124,6 +137,17 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         quantity = self._calculate_quantity(candidate)
         # happen when the bar.close is lower than stop loss price
         if quantity is None:
+            self._event_manager.emit(
+                event_type=EventType.OPPORTUNITY_DROPPED,
+                timestamp_utc=ts,
+                bar_timestamp_utc=ts,
+                symbol=str(candidate),
+                payload=OpportunityDroppedPayload(
+                    stage=OpportunityDropStage.SIZING_ZERO,
+                    reasons=["non_positive_risk_or_zero_qty"],
+                    rank=1,
+                ),
+            )
             return
         self._parent_order_ticket.quantity = instrument.make_qty(quantity)
         self._child_order_ticket.quantity = instrument.make_qty(quantity)
@@ -172,28 +196,17 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
             otg.parent.order = p_order
             otg.parent.order_client_order_id = p_order.client_order_id
 
+            trade_id = str(p_order.client_order_id)
+            otg.parent.trade_id = trade_id
+            otg.child.trade_id = trade_id
+
+            created_ts = self._clock_provider.utc_now().replace(tzinfo=None)
             otg.child.order_parent_order_id = p_order.client_order_id
             otg.child.order_state = OrderState.CREATED
-            otg.child.order_created_at = self._clock_provider.utc_now().replace(
-                tzinfo=None
-            )
+            otg.child.order_created_at = created_ts
             otg.parent.order_child_order_id = c_order.client_order_id
             otg.parent.order_state = OrderState.CREATED
-            otg.parent.order_created_at = self._clock_provider.utc_now().replace(
-                tzinfo=None
-            )
-            # event parent
-            event_p = ComposeOrderTickEvent(
-                created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-                payload=EventPayload(result=otg.parent.model_dump()),
-            )
-            self._event_manager.add(event_p)
-            # event child
-            event_c = ComposeOrderTickEvent(
-                created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-                payload=EventPayload(result=otg.child.model_dump()),
-            )
-            self._event_manager.add(event_c)
+            otg.parent.order_created_at = created_ts
 
     def _calculate_quantity(self, instrument_id: InstrumentId) -> Quantity:
         bar = self._get_last_bar(instrument_id)
@@ -421,7 +434,9 @@ class ForcedCloseOrderComposer:
         )
         order_ticket.entry_order_type = OrderType.MARKET
         order_ticket.time_in_force = TimeInForce.GTC
-        order_ticket.order_role = OrderRole.PARENT
+        order_ticket.order_role = OrderRole.FORCED_CLOSE
         order_ticket.reduce_only = True
         order_ticket.quantity = parent_order_ticket.quantity
+        order_ticket.trade_id = parent_order_ticket.trade_id
+        order_ticket.order_parent_order_id = parent_order_ticket.order_client_order_id
         return order_ticket

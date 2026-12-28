@@ -36,10 +36,22 @@ class _FakeClock:
 
 class _FakeEventManager:
     def __init__(self) -> None:
-        self.events: list[object] = []
+        from event.schemas import EventRecordLevel
 
-    def add(self, event: object) -> None:
-        self.events.append(event)
+        self.events: list[dict[str, object]] = []
+        self.references: dict[str, object] = {}
+        self.record_level = EventRecordLevel.STANDARD
+
+    def emit(self, **kwargs: object) -> dict[str, object]:
+        self.events.append(kwargs)
+        return kwargs
+
+    def save_reference(self, name: str, data: object) -> str:
+        self.references[name] = data
+        return f"{name}.parquet"
+
+    def buffer_signal_factors(self, trading_date: object, data: object) -> None:
+        self.references[f"{trading_date}_signal_factors"] = data
 
 
 class _FakeCalendarRepo:

@@ -13,7 +13,21 @@ from nautilus_trader.model.objects import Price, Quantity, Money
 
 from protocols.provider import ClockProvider
 from event.manager import EventManager
-from event.schemas import Event, EventType, EventPayload
+from event.schemas import (
+    EventType,
+    OpportunityDroppedPayload,
+    OpportunityDropStage,
+    OrderAcceptedPayload,
+    OrderCanceledPayload,
+    OrderCreatedPayload,
+    OrderExpiredPayload,
+    OrderFilledPayload,
+    OrderPartiallyFilledPayload,
+    OrderRejectedPayload,
+    OrderSubmittedPayload,
+    PositionClosedPayload,
+    PositionOpenedPayload,
+)
 
 
 # model
@@ -56,6 +70,7 @@ class OrderTicket(BaseModel):
     order_expired_at: datetime.datetime | None = None
     order_filled_at: datetime.datetime | None = None
     # for event log
+    trade_id: str | None = None
     order_state: OrderState = Field(default=OrderState.REQUEST)
     order_role: OrderRole | None = None
     order_client_order_id: ClientOrderId | None = None
@@ -153,63 +168,6 @@ class OrderTicket(BaseModel):
         return data
 
 
-# event
-class UpdateOnPostValidationFailedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_POST_VALIDATION_FAILED
-
-
-class UpdateOnPostValidationSucceedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_POST_VALIDATION_SUCCEED
-
-
-class RegisterOrderTicketEvent(Event):
-    event_type: EventType = EventType.REGISTER_ORDER_TICKET
-
-
-class UpdateOnOrderSubmittedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_SUBMITTED
-
-
-class UpdateOnOrderAcceptedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_ACCEPTED
-
-
-class UpdateOnOrderFilledEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_FILLED
-
-
-class UpdateOnOrderPartiallyFilledEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_PARTIALLY_FILLED
-
-
-class UpdateOnOrderModifiedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_MODIFIED
-
-
-class UpdateOnOrderCanceledEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_CANCELED
-
-
-class UpdateOnOrderRejectedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_REJECTED
-
-
-class UpdateOnOrderExpiredEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_ORDER_EXPIRED
-
-
-class UpdateOnPositionOpenedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_POSITION_OPENED
-
-
-class UpdateOnPositionClosedEvent(Event):
-    event_type: EventType = EventType.UPDATE_ON_POSITION_CLOSED
-
-
-class RecordOrderTicketEvent(Event):
-    event_type: EventType = EventType.RECORD_ORDER_TICKET
-
-
 class OrderTicketManager:
     def __init__(
         self,
@@ -232,15 +190,13 @@ class OrderTicketManager:
         return oot
 
     def reset(self):
-        # event
-        tickets = [ticket.model_dump() for ticket in self._books.values()]
-        data = pd.DataFrame(tickets)
-        file_name = "order_tickets"
-        event = RecordOrderTicketEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(reference_data=data, reference_file_name=file_name),
-        )
-        self._event_manager.add(event)
+        if self._books:
+            tickets = [ticket.model_dump() for ticket in self._books.values()]
+            data = pd.DataFrame(tickets)
+            ts = self._clock_provider.utc_now().replace(tzinfo=None)
+            self._event_manager.save_reference(
+                f"{ts.date().isoformat()}_order_tickets", data
+            )
 
         # reset (preserve shared dict reference)
         self._books.clear()
@@ -285,13 +241,79 @@ class OrderTicketManager:
         self, client_order_id: ClientOrderId, order_ticket: OrderTicket
     ):
         self._books[client_order_id] = order_ticket
-        self._instrument_ids.add(order_ticket.instrument_id)
-        # event
-        event = RegisterOrderTicketEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result=order_ticket.model_dump()),
+        if order_ticket.instrument_id is not None:
+            self._instrument_ids.add(order_ticket.instrument_id)
+
+        ts = self._clock_provider.utc_now().replace(tzinfo=None)
+        qty = (
+            order_ticket.quantity.as_decimal()
+            if order_ticket.quantity is not None
+            else Decimal("0")
         )
-        self._event_manager.add(event)
+        price = (
+            order_ticket.entry_price.as_decimal()
+            if order_ticket.entry_price is not None
+            else order_ticket.order_reference_price
+        )
+        trigger_px = (
+            order_ticket.trigger_price.as_decimal()
+            if order_ticket.trigger_price is not None
+            else None
+        )
+        intended_risk: Decimal | None = None
+        if (
+            order_ticket.order_reference_price is not None
+            and order_ticket.order_risk_price is not None
+        ):
+            intended_risk = (
+                abs(order_ticket.order_reference_price - order_ticket.order_risk_price)
+                * qty
+            )
+
+        self._event_manager.emit(
+            event_type=EventType.ORDER_CREATED,
+            timestamp_utc=ts,
+            bar_timestamp_utc=ts,
+            symbol=(
+                str(order_ticket.instrument_id)
+                if order_ticket.instrument_id is not None
+                else None
+            ),
+            trade_id=order_ticket.trade_id,
+            client_order_id=str(client_order_id),
+            payload=OrderCreatedPayload(
+                order_role=(
+                    order_ticket.order_role.value
+                    if order_ticket.order_role is not None
+                    else "unknown"
+                ),
+                order_side=(
+                    order_ticket.order_side.name
+                    if order_ticket.order_side is not None
+                    else "UNKNOWN"
+                ),
+                order_type=(
+                    order_ticket.entry_order_type.name
+                    if order_ticket.entry_order_type is not None
+                    else "UNKNOWN"
+                ),
+                quantity=qty,
+                price=price,
+                trigger_price=trigger_px,
+                parent_order_id=(
+                    str(order_ticket.order_parent_order_id)
+                    if order_ticket.order_parent_order_id is not None
+                    else None
+                ),
+                child_order_id=(
+                    str(order_ticket.order_child_order_id)
+                    if order_ticket.order_child_order_id is not None
+                    else None
+                ),
+                is_forced_close=order_ticket.is_forced_close_order,
+                intended_risk=intended_risk,
+            ),
+        )
 
     def update_on_post_validation_failed(
         self, client_order_id: ClientOrderId, datetime: datetime.datetime
@@ -299,139 +321,302 @@ class OrderTicketManager:
         self._books[client_order_id].order_state = OrderState.VALIDATION_FAILED
         self._books[client_order_id].order_validation_failed_at = datetime
 
-        # event
-        event = UpdateOnPostValidationFailedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(
-                result={str(client_order_id): OrderState.VALIDATION_FAILED}
-            ),
-        )
-        self._event_manager.add(event)
-
     def update_on_post_validation_succeed(
         self, client_order_id: ClientOrderId, datetime: datetime.datetime
     ):
         self._books[client_order_id].order_state = OrderState.VALIDATION_SUCCESSED
         self._books[client_order_id].order_validation_succeed_at = datetime
 
-        # event
-        event = UpdateOnPostValidationSucceedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(
-                result={str(client_order_id): OrderState.VALIDATION_SUCCESSED}
-            ),
-        )
-        self._event_manager.add(event)
-
     def update_on_order_submitted(
         self, client_order_id: ClientOrderId, datetime: datetime.datetime
     ):
-        self._books[client_order_id].order_state = OrderState.SUBMITTED
-        self._books[client_order_id].order_submitted_at = datetime
+        ticket = self._books[client_order_id]
+        ticket.order_state = OrderState.SUBMITTED
+        ticket.order_submitted_at = datetime
 
-        # event
-        event = UpdateOnOrderSubmittedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): OrderState.SUBMITTED}),
+        self._event_manager.emit(
+            event_type=EventType.ORDER_SUBMITTED,
+            timestamp_utc=datetime,
+            symbol=(
+                str(ticket.instrument_id) if ticket.instrument_id is not None else None
+            ),
+            trade_id=ticket.trade_id,
+            client_order_id=str(client_order_id),
+            payload=OrderSubmittedPayload(),
         )
-        self._event_manager.add(event)
 
     def update_on_order_accepted(
-        self, client_order_id: ClientOrderId, datetime: datetime.datetime
+        self,
+        client_order_id: ClientOrderId,
+        datetime: datetime.datetime,
+        venue_order_id: str | None = None,
     ):
-        self._books[client_order_id].order_state = OrderState.ACCEPTED
-        self._books[client_order_id].order_accepted_at = datetime
+        ticket = self._books[client_order_id]
+        ticket.order_state = OrderState.ACCEPTED
+        ticket.order_accepted_at = datetime
 
-        # event
-        event = UpdateOnOrderAcceptedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): OrderState.ACCEPTED}),
+        self._event_manager.emit(
+            event_type=EventType.ORDER_ACCEPTED,
+            timestamp_utc=datetime,
+            symbol=(
+                str(ticket.instrument_id) if ticket.instrument_id is not None else None
+            ),
+            trade_id=ticket.trade_id,
+            client_order_id=str(client_order_id),
+            payload=OrderAcceptedPayload(venue_order_id=venue_order_id),
         )
-        self._event_manager.add(event)
 
     def update_on_order_rejected(
-        self, client_order_id: ClientOrderId, datetime: datetime.datetime
+        self,
+        client_order_id: ClientOrderId,
+        datetime: datetime.datetime,
+        reason: str | None = None,
     ):
-        self._books[client_order_id].order_state = OrderState.REJECTED
-        self._books[client_order_id].order_rejected_at = datetime
-
-        # event
-        event = UpdateOnOrderRejectedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): OrderState.REJECTED}),
+        ticket = self._books[client_order_id]
+        ticket.order_state = OrderState.REJECTED
+        ticket.order_rejected_at = datetime
+        symbol_str = (
+            str(ticket.instrument_id) if ticket.instrument_id is not None else None
         )
-        self._event_manager.add(event)
+
+        self._event_manager.emit(
+            event_type=EventType.ORDER_REJECTED,
+            timestamp_utc=datetime,
+            symbol=symbol_str,
+            trade_id=ticket.trade_id,
+            client_order_id=str(client_order_id),
+            payload=OrderRejectedPayload(reason=reason),
+        )
+        if ticket.order_role == OrderRole.PARENT and not ticket.is_forced_close_order:
+            self._event_manager.emit(
+                event_type=EventType.OPPORTUNITY_DROPPED,
+                timestamp_utc=datetime,
+                symbol=symbol_str,
+                trade_id=ticket.trade_id,
+                client_order_id=str(client_order_id),
+                payload=OpportunityDroppedPayload(
+                    stage=OpportunityDropStage.ORDER_REJECTED,
+                    reasons=[reason] if reason else ["order_rejected"],
+                ),
+            )
 
     def update_on_order_canceled(
-        self, client_order_id: ClientOrderId, datetime: datetime.datetime
+        self,
+        client_order_id: ClientOrderId,
+        datetime: datetime.datetime,
+        reason: str | None = None,
     ):
-        self._books[client_order_id].order_state = OrderState.CANCELED
-        self._books[client_order_id].order_canceled_at = datetime
+        ticket = self._books[client_order_id]
+        ticket.order_state = OrderState.CANCELED
+        ticket.order_canceled_at = datetime
 
-        # event
-        event = UpdateOnOrderCanceledEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): OrderState.CANCELED}),
+        self._event_manager.emit(
+            event_type=EventType.ORDER_CANCELED,
+            timestamp_utc=datetime,
+            symbol=(
+                str(ticket.instrument_id) if ticket.instrument_id is not None else None
+            ),
+            trade_id=ticket.trade_id,
+            client_order_id=str(client_order_id),
+            payload=OrderCanceledPayload(reason=reason),
         )
-        self._event_manager.add(event)
 
     def update_on_order_expired(
-        self, client_order_id: ClientOrderId, datetime: datetime.datetime
+        self,
+        client_order_id: ClientOrderId,
+        datetime: datetime.datetime,
+        reason: str | None = None,
     ):
-        self._books[client_order_id].order_state = OrderState.EXPIRED
-        self._books[client_order_id].order_expired_at = datetime
+        ticket = self._books[client_order_id]
+        ticket.order_state = OrderState.EXPIRED
+        ticket.order_expired_at = datetime
 
-        # event
-        event = UpdateOnOrderExpiredEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): OrderState.EXPIRED}),
+        self._event_manager.emit(
+            event_type=EventType.ORDER_EXPIRED,
+            timestamp_utc=datetime,
+            symbol=(
+                str(ticket.instrument_id) if ticket.instrument_id is not None else None
+            ),
+            trade_id=ticket.trade_id,
+            client_order_id=str(client_order_id),
+            payload=OrderExpiredPayload(reason=reason),
         )
-        self._event_manager.add(event)
 
     def update_on_order_filled(
-        self, client_order_id: ClientOrderId, datetime: datetime.datetime
+        self,
+        client_order_id: ClientOrderId,
+        datetime: datetime.datetime,
+        *,
+        last_px: Decimal | None = None,
+        last_qty: Decimal | None = None,
+        commission: Decimal = Decimal("0"),
+        is_partial: bool = False,
     ):
-        self._books[client_order_id].order_state = OrderState.FILLED
-        self._books[client_order_id].order_filled_at = datetime
+        ticket = self._books[client_order_id]
+        ticket.order_state = OrderState.FILLED
+        ticket.order_filled_at = datetime
 
-        # event
-        event = UpdateOnOrderFilledEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): OrderState.FILLED}),
+        px = last_px if last_px is not None else Decimal("0")
+        qty = last_qty if last_qty is not None else Decimal("0")
+        symbol_str = (
+            str(ticket.instrument_id) if ticket.instrument_id is not None else None
         )
-        self._event_manager.add(event)
+
+        if is_partial:
+            self._event_manager.emit(
+                event_type=EventType.ORDER_PARTIALLY_FILLED,
+                timestamp_utc=datetime,
+                symbol=symbol_str,
+                trade_id=ticket.trade_id,
+                client_order_id=str(client_order_id),
+                payload=OrderPartiallyFilledPayload(
+                    last_px=px,
+                    last_qty=qty,
+                    commission=commission,
+                ),
+            )
+        else:
+            avg_px: Decimal | None = None
+            total_qty: Decimal | None = None
+            if ticket.order_filled_price_qty:
+                tot_q = sum(
+                    (q for _, q in ticket.order_filled_price_qty), Decimal("0")
+                )
+                if tot_q > 0:
+                    total_qty = tot_q
+                    avg_px = (
+                        sum(
+                            (p * q for p, q in ticket.order_filled_price_qty),
+                            Decimal("0"),
+                        )
+                        / tot_q
+                    )
+            self._event_manager.emit(
+                event_type=EventType.ORDER_FILLED,
+                timestamp_utc=datetime,
+                symbol=symbol_str,
+                trade_id=ticket.trade_id,
+                client_order_id=str(client_order_id),
+                payload=OrderFilledPayload(
+                    last_px=px,
+                    last_qty=qty,
+                    avg_px=avg_px if avg_px is not None else (px if px > 0 else None),
+                    total_qty=(
+                        total_qty
+                        if total_qty is not None
+                        else (qty if qty > 0 else None)
+                    ),
+                    commission=commission,
+                ),
+            )
 
     def update_on_position_opened(
         self,
         client_order_id: ClientOrderId,
         position_id: PositionId,
         datetime: datetime.datetime,
+        *,
+        entry_px: Decimal | None = None,
+        quantity: Decimal | None = None,
     ):
-        self._books[client_order_id].position_state = PositionState.OPENED
-        self._books[client_order_id].position_opened_at = datetime
-        self._books[client_order_id].position_id = position_id
+        ticket = self._books[client_order_id]
+        ticket.position_state = PositionState.OPENED
+        ticket.position_opened_at = datetime
+        ticket.position_id = position_id
 
-        # event
-        event = UpdateOnPositionOpenedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): PositionState.OPENED}),
+        side_str = (
+            "LONG"
+            if ticket.order_side == OrderSide.BUY
+            else ("SHORT" if ticket.order_side == OrderSide.SELL else "UNKNOWN")
         )
-        self._event_manager.add(event)
+        self._event_manager.emit(
+            event_type=EventType.POSITION_OPENED,
+            timestamp_utc=datetime,
+            symbol=(
+                str(ticket.instrument_id) if ticket.instrument_id is not None else None
+            ),
+            trade_id=ticket.trade_id,
+            client_order_id=str(client_order_id),
+            position_id=str(position_id),
+            payload=PositionOpenedPayload(
+                opening_order_id=str(client_order_id),
+                side=side_str,
+                entry_px=entry_px,
+                quantity=(
+                    quantity
+                    if quantity is not None
+                    else (
+                        ticket.quantity.as_decimal()
+                        if ticket.quantity is not None
+                        else None
+                    )
+                ),
+                initial_stop_px=ticket.order_risk_price,
+            ),
+        )
 
     def update_on_position_closed(
         self,
         client_order_id: ClientOrderId,
         datetime: datetime.datetime,
+        *,
+        closing_order_id: str | None = None,
+        entry_px: Decimal | None = None,
+        exit_px: Decimal | None = None,
+        quantity: Decimal | None = None,
+        realized_pnl: Decimal | None = None,
+        exit_reason: str | None = None,
     ):
-        self._books[client_order_id].position_state = PositionState.CLOSED
-        self._books[client_order_id].position_closed_at = datetime
+        ticket = self._books[client_order_id]
+        ticket.position_state = PositionState.CLOSED
+        ticket.position_closed_at = datetime
 
-        # event
-        event = UpdateOnPositionClosedEvent(
-            created_at=self._clock_provider.utc_now().replace(tzinfo=None),
-            payload=EventPayload(result={str(client_order_id): PositionState.CLOSED}),
+        duration_s: float | None = None
+        holding_days: int | None = None
+        if ticket.position_opened_at is not None:
+            delta = datetime - ticket.position_opened_at
+            duration_s = delta.total_seconds()
+            holding_days = delta.days
+
+        resolved_pnl = (
+            realized_pnl
+            if realized_pnl is not None
+            else ticket.position_realized_profit_and_loss
         )
-        self._event_manager.add(event)
+        self._event_manager.emit(
+            event_type=EventType.POSITION_CLOSED,
+            timestamp_utc=datetime,
+            symbol=(
+                str(ticket.instrument_id) if ticket.instrument_id is not None else None
+            ),
+            trade_id=ticket.trade_id,
+            client_order_id=str(client_order_id),
+            position_id=(
+                str(ticket.position_id) if ticket.position_id is not None else None
+            ),
+            payload=PositionClosedPayload(
+                opening_order_id=str(client_order_id),
+                closing_order_id=closing_order_id,
+                entry_px=entry_px,
+                exit_px=exit_px,
+                quantity=(
+                    quantity
+                    if quantity is not None
+                    else (
+                        ticket.quantity.as_decimal()
+                        if ticket.quantity is not None
+                        else None
+                    )
+                ),
+                realized_pnl=resolved_pnl,
+                commission_total=ticket.cost,
+                mae=ticket.position_maximum_adverse_excursion,
+                mfe=ticket.position_maximum_favorable_excursion,
+                exit_reason=exit_reason,
+                duration_s=duration_s,
+                holding_days=holding_days,
+            ),
+        )
 
     def update_order_filled_price_qty(
         self, client_order_id: ClientOrderId, qty: Quantity, price: Price
