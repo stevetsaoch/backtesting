@@ -1,0 +1,101 @@
+# Module: Root Entrypoints & Shared Files (`(root)`)
+
+## Purpose
+
+The root directory hosts the 5 CLI entrypoints (`startup.py`, `audit_data.py`, `transform_data.py`, `main.py`, `launch_gui.py`), the backtesting engine orchestrator (`runner.py`), and 4 shared foundation files (`config.py`, `log_config.py`, `schemas.py`, `util.py`).
+
+## Files Inventory
+
+| File | Lines | Role | Key Symbols |
+|---|---|---|---|
+| `main.py` | 236 | Refactored backtesting CLI wiring Postgres, providers, `PresetRegistry`, `MissionManager`, and `BacktestingRunner` | `PROJECT_ROOT`, `DEFAULT_PRESETS_DIR`, `build_parser()`, `run_backtest()`, `main()` |
+| `runner.py` | 396 | Builds Nautilus `BacktestEngine` per mission, attaches actor/strategy/events, saves HTML tearsheets | `SharedInfo`, `BacktestingRunner` |
+| `startup.py` | 6 | CLI shim → `market_data.startup:main` | — |
+| `audit_data.py` | 6 | CLI shim → `market_data.data.auditor:main` | — |
+| `transform_data.py` | 6 | CLI shim → `market_data.transformer.runner:main` | — |
+| `launch_gui.py` | 61 | CLI launcher for NiceGUI viewer (`/` and `/events`) | `parse_args()`, `main()` |
+| `config.py` | 57 | Eagerly loads `env/config.toml` into typed Pydantic singletons | `PROJECT_ROOT`, `ENV_PATH`, `*_CONFIG` |
+| `log_config.py` | 25 | Configures `loguru` stderr + rotating log + JSONL structured sinks | — |
+| `schemas.py` | 673 | Central Pydantic V2 schema library (env, IBKR legacy, Nautilus, preset/sweep DTOs, `Operator`) | `AlpacaConfig`, `PostgresConfig`, `Operator`, `SweepConfig`, `*PresetInbound/Outbound`, etc. |
+| `util.py` | 173 | Thread-safe pacing/ID helpers, file finder, dynamic class loader, Pydantic↔DataFrame converter | `PacingController`, `RequestIdManager`, `find_files()`, `load_class_from_path()`, `enum_value_factory()`, `PydanticModelPandasDataframeTransformer` |
+
+---
+
+## Module Connection Graph
+
+```mermaid
+flowchart LR
+    subgraph CLI["CLI Entrypoints"]
+        S["startup.py"]
+        A["audit_data.py"]
+        T["transform_data.py"]
+        M["main.py"]
+        G["launch_gui.py"]
+    end
+
+    subgraph Orch["Orchestration"]
+        RUN["runner.py"]
+    end
+
+    subgraph Found["Shared Foundation"]
+        CFG["config.py"]
+        SCH["schemas.py"]
+        UTIL["util.py"]
+        LOG["log_config.py"]
+    end
+
+    subgraph Repo["Target Subsystems"]
+        MD["market_data/*"]
+        MIS["mission/* & preset/*"]
+        ENG["actor/ | strategy/ | event/"]
+        GUI["gui/*"]
+    end
+
+    S --> MD
+    A --> MD
+    T --> MD
+    G --> GUI
+    M --> CFG
+    M --> MIS
+    M --> MD
+    M --> ENG
+    M --> RUN
+    RUN --> ENG
+    RUN --> MIS
+    RUN --> MD
+    RUN --> SCH
+    CFG --> SCH
+```
+
+---
+
+## Per-File Documentation & Connections
+
+### Entrypoints
+- **`main.py` (236L)**
+  - *Imports From This Repo:* `config`, `event.{schemas,store}`, `market_data.{asset,calendar,corporate_actions,transformer}/repository`, `market_data/db/pool`, `market_data/provider`, `mission/{builder,manager,store}`, `preset/registry`, `runner`.
+  - *External Libraries:* `argparse`, `datetime`, `pathlib.Path`, `typing.Literal`, `uuid.UUID`.
+  - *Used By (Callers):* `tests/backtesting/test_entry_point_and_runner.py` (line 14).
+- **`runner.py` (396L)**
+  - *Imports From This Repo:* `actor.{base,registry}`, `strategy.{base,registry}`, `event.{manager,schemas,store}`, `market_data/provider/calendar`, `mission.{manager,schemas}`, `order/order`, `schemas`, `trading_rule/schemas`, `watchlist/interfaces`.
+  - *External Libraries:* `nautilus_trader` (`BacktestEngine`, `create_tearsheet`, configs, models), `pydantic`, `pandas`, `loguru`.
+  - *Used By (Callers):* `main.py` (line 135), `tests/backtesting/test_entry_point_and_runner.py` (line 21).
+- **`startup.py` (6L)** → delegates to `market_data.startup.main`.
+- **`audit_data.py` (6L)** → delegates to `market_data.data.auditor.main`.
+- **`transform_data.py` (6L)** → delegates to `market_data.transformer.runner.main`.
+- **`launch_gui.py` (61L)** → imports `gui.app.build_ui`, `gui.settings.load_settings`, `argparse`, `nicegui.ui`.
+
+### Shared Foundation
+- **`config.py` (57L)**
+  - *Imports From This Repo:* `schemas` (9 config models).
+  - *External Libraries:* `pathlib.Path`, `typing.Any`, `toml`.
+  - *Used By (Callers):* `main.py`, `market_data/{startup,db/compose,db/init_db,calendar/manager,corporate_actions/manager,data/auditor,transformer/runner}.py`, `tests/market_data/{test_asset_sync,test_calendar_and_corporate_actions}.py`.
+- **`log_config.py` (25L)** — leaf config module (`sys`, `pathlib.Path`, `loguru.logger`).
+- **`schemas.py` (673L)** — leaf schema hub imported across `config.py`, `market_data/*`, `mission/*`, `preset/*`, `indicator/schemas.py`, `trading_rule/schemas.py`, `trading_signal/*`, `runner.py`, and tests.
+- **`util.py` (173L)** — leaf utility module; `enum_value_factory` is imported by `candidate/schemas.py` (line 5).
+
+---
+
+## Related Documentation
+- Foundation overview: [core_infrastructure.md](../core_infrastructure.md)
+- Entrypoint lifecycle: [backtesting_entrypoint.md](../backtesting_entrypoint.md)

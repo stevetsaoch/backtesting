@@ -1,0 +1,70 @@
+# NiceGUI Viewer & Events Dashboard (`launch_gui.py`, `gui/`)
+
+The `gui/` package is a read-only, Postgres-independent local web application built with **NiceGUI** and **Plotly**. It provides two pages sharing a dark theme and top navigation bar (`gui/components/nav.py`):
+
+1. **`/` — Candle & Volume Viewer**: inspects OHLCV candlesticks and volume directly from a Nautilus `ParquetDataCatalog`.
+2. **`/events` — Run Review Dashboard**: inspects backtesting event streams, opportunity funnel totals, order summaries, and connected order-to-position lifetime timelines.
+
+---
+
+## Two-Page Architecture
+
+```mermaid
+flowchart TD
+    CLI["python launch_gui.py\n--catalog | --events-dir | --host | --port"] --> SET["gui/settings.py\n(defensive env/config.toml fallback)"]
+    SET --> UI["gui/app.py\nbuild_ui(settings)"]
+    UI --> NAV["gui/components/nav.py\napply_viewer_theme() | render_top_nav()"]
+
+    NAV --> P1["/ Candle & Volume Viewer\nViewerState (gui/app.py)"]
+    P1 --> DISC["gui/discovery.py\nlist_bar_types() | filter_symbols()"]
+    P1 --> BL["gui/bar_loader.py\nload_bars_df() | filter_session_df()\n(uses market_data.catalog_codec)"]
+    DISC --> CAT[("Nautilus ParquetDataCatalog")]
+    BL --> CAT
+    BL --> PC["gui/components/plotly_chart.py\nbuild_plotly_figure()"]
+
+    NAV --> P2["/events Run Review Dashboard\nEventsState (gui/events_page.py)"]
+    P2 --> EL["gui/event_loader.py\ndiscover_missions() | load_mission_events()\nbuild_order_summaries()\nbuild_connected_lifecycle_steps()"]
+    EL --> RDR["event/reader.py (EventReader)"]
+    RDR --> EVT[("Per-run events/*.parquet")]
+    EL --> EF["gui/components/event_funnel.py\nbuild_event_funnel_figure()"]
+    EL --> OL["gui/components/order_lifetime.py\nbuild_order_lifetime_figure()"]
+    P2 --> ED["gui/components/event_detail_dialog.py\nEventDetailDialog"]
+```
+
+---
+
+## Module Breakdown
+
+| File | Responsibility | Key Symbols |
+|---|---|---|
+| `launch_gui.py` | CLI entrypoint parsing `--catalog`, `--events-dir`, `--host`, `--port` and starting NiceGUI | `parse_args()`, `main()` |
+| `gui/settings.py` | Defensive settings loader; works even when `env/config.toml` is missing | `load_settings()` |
+| `gui/models.py` | Typed Pydantic V2 DTOs for both pages | `BarTypeRef`, `CandlePoint`, `IndicatorSeries`, `FilterRule`, `FilterSummary`, `MissionRef`, `FunnelTotals`, `EventsSummary`, `TraceFilter`, `EventRow`, `OrderLifecycleStep`, `OrderSummary`, `TradePositionSpan` |
+| `gui/discovery.py` | Cached Nautilus catalog bar-type discovery & symbol filtering | `clear_bar_types_cache()`, `parse_instrument_symbol()`, `list_bar_types()`, `filter_symbols()` |
+| `gui/bar_loader.py` | Fast PyArrow bar loader with filename interval pruning (`catalog_codec.py`), vectorized fixed-point decode, and in-memory `RTH ↔ ETH` filtering | `load_bars_df()`, `filter_session_df()` |
+| `gui/event_loader.py` | Discovers missions on disk, loads `EventEnvelope` streams, formats ET/UTC timestamps, aggregates funnel totals, builds order summaries & connected position lifecycles | `LoadedMissionEvents`, `discover_missions()`, `load_mission_events()`, `aggregate_funnel_totals()`, `compute_summary()`, `build_order_summaries()`, `build_connected_lifecycle_steps()`, `filter_order_summaries()`, `filter_event_rows()` |
+| `gui/app.py` | Centralizes `ViewerState`, builds the `/` layout, wires reactive controls | `ViewerState`, `build_ui()` |
+| `gui/events_page.py` | Centralizes `EventsState` and renders `/events` (run/mission selectors, funnel chart, Orders table, Order Lifetime visualizer, event filter table) | `EventsState`, `register_events_page()` |
+| `gui/components/nav.py` | Shared dark-theme CSS and uniform `36px` top toolbar navigation | `apply_viewer_theme()`, `render_top_nav()` |
+| `gui/components/plotly_chart.py` | Dark-theme candlestick + optional volume subplot builder with US/Eastern display & rangebreaks | `PlotlyChart`, `build_plotly_figure()` |
+| `gui/components/event_funnel.py` | Opportunity funnel visualization builder | `build_event_funnel_figure()` |
+| `gui/components/order_lifetime.py` | Timeline chart showing order milestones and linked position spans with anti-overlap milestone labels | `build_order_lifetime_figure()` |
+| `gui/components/event_detail_dialog.py` | Modal inspector displaying full event envelope metadata & JSON payload | `EventDetailDialog` |
+
+---
+
+## Launch Command
+
+```bash
+python launch_gui.py \
+  --catalog /Volumes/backtesting_main/catalog \
+  --events-dir /path/to/record_dir \
+  --host 127.0.0.1 \
+  --port 8080
+```
+
+## Design Invariants
+- **Read-only & Postgres-free**: neither page requires a running database.
+- **Non-blocking UI**: disk I/O and PyArrow loads stay off the NiceGUI event loop (see `gui/AGENTS.md`).
+- **In-memory toggles**: `RTH ↔ ETH` switching slices already-loaded DataFrames with zero disk I/O.
+- **UTC storage → US/Eastern display**: both catalog bars and event timestamps are converted to `America/New_York` for display.

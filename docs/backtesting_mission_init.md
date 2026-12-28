@@ -1,4 +1,7 @@
-# Backtesting Mission Initialization Flow (Current)
+# Backtesting Mission Initialization Flow
+
+> [!NOTE]
+> **Historical document:** This reflects the earlier mission initialization flow prior to the Postgres `backtesting.*` schema refactor. For the current entrypoint and run/mission lifecycle, see [backtesting_entrypoint.md](backtesting_entrypoint.md). (Current)
 
 Documents the current end-to-end process for initializing and executing a backtesting mission from `main.py` through `preset/`, `mission/`, and `runner.py`.
 

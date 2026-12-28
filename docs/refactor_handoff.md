@@ -1,5 +1,8 @@
 # Refactor Handoff Specification (`backtesting` Core)
 
+> [!NOTE]
+> **Historical document:** Point-in-time refactor specification captured during cleanup of the core engine. See [architecture.md](architecture.md) and the module docs linked there for current architecture.
+
 ## Scope & Constraints
 - **In scope:** `actor/`, `analysis/`, `candidate/`, `event/`, `fee/`, `indicator/`, `mission/`, `mixin/`, `order/`, `position/`, `preset/`, `protocols/`, `strategy/`, `trading_rule/`, `trading_signal/`, `watchlist/`, `tests/backtesting/`, root scripts (`config.py`, `log_config.py`, `main.py`, `runner.py`, `schemas.py`, `startup.py`, `util.py`, `audit_data.py`, `transform_data.py`, `launch_gui.py`), `pyproject.toml`, and `pyrightconfig.json`.
 - **Out of scope:** Do **not** modify `market_data/` or `gui/`.
