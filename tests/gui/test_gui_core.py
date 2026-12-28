@@ -121,6 +121,7 @@ class TestFastBarLoader(unittest.TestCase):
         name = "2026-09-01T08-01-00-000000000Z_2026-09-02T00-00-00-000000000Z.parquet"
         parsed = _parse_interval_filename(name)
         self.assertIsNotNone(parsed)
+        assert parsed is not None
         s_ns, e_ns = parsed
         self.assertLess(s_ns, e_ns)
         self.assertIsNone(_parse_interval_filename("arbitrary.parquet"))
@@ -191,11 +192,17 @@ class TestFastBarLoader(unittest.TestCase):
             self.assertEqual(jan_rth["timestamp"].iloc[1].strftime("%H:%M"), "16:00")
 
 
+            # Empty string date bounds are normalized to None (do not crash)
+            empty_bound_df = load_bars_df(tmp, bt, start="", end="", session=None)
+            self.assertEqual(len(empty_bound_df), 7)
+
+
 class TestPlotlyChart(unittest.TestCase):
     def test_empty_dataframe_returns_valid_dark_figure(self) -> None:
         fig = build_plotly_figure(pd.DataFrame())
         self.assertIsInstance(fig, go.Figure)
-        self.assertEqual(fig.layout.paper_bgcolor, BG_COLOR)
+        fig_dict = fig.to_dict()
+        self.assertEqual(fig_dict["layout"]["paper_bgcolor"], BG_COLOR)
 
     def test_candles_and_optional_volume_only(self) -> None:
         df = pd.DataFrame(
@@ -211,12 +218,14 @@ class TestPlotlyChart(unittest.TestCase):
 
         fig_vol = build_plotly_figure(df, show_volume=True, session="rth", title="AAPL")
         self.assertEqual([type(t).__name__ for t in fig_vol.data], ["Candlestick", "Bar"])
-        self.assertEqual(len(fig_vol.layout.xaxis.rangebreaks), 2)
-        self.assertEqual(fig_vol.layout.paper_bgcolor, BG_COLOR)
+        fig_vol_dict = fig_vol.to_dict()
+        self.assertEqual(len(fig_vol_dict["layout"]["xaxis"]["rangebreaks"]), 2)
+        self.assertEqual(fig_vol_dict["layout"]["paper_bgcolor"], BG_COLOR)
 
         fig_no_vol = build_plotly_figure(df, show_volume=False, session="eth")
         self.assertEqual([type(t).__name__ for t in fig_no_vol.data], ["Candlestick"])
-        self.assertEqual(len(fig_no_vol.layout.xaxis.rangebreaks), 1)
+        fig_no_vol_dict = fig_no_vol.to_dict()
+        self.assertEqual(len(fig_no_vol_dict["layout"]["xaxis"]["rangebreaks"]), 1)
 
 
 if __name__ == "__main__":

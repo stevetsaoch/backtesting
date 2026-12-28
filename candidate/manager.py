@@ -16,13 +16,11 @@ from event.schemas import Event, EventType, EventPayload
 
 
 class RankCandidateEvent(Event):
-    event_type: Literal[EventType.RANK_CANDIDATE] = EventType.RANK_CANDIDATE
+    event_type: EventType = EventType.RANK_CANDIDATE
 
 
 class SignalRawDataEvent(Event):
-    event_type: Literal[EventType.CREATE_SIGNAL_RAW_DATA] = (
-        EventType.CREATE_SIGNAL_RAW_DATA
-    )
+    event_type: EventType = EventType.CREATE_SIGNAL_RAW_DATA
 
 
 class CandidateManager(ABC, Generic[SIGNAL_MANAGER, CANDIDATE_RANKING_METHOD]):

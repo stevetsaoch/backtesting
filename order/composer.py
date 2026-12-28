@@ -107,27 +107,26 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         self._child_order_ticket: OrderTicket
         self._order_ticket_groups: list[OrderTicketGroup] = []
 
-    def compose(self, candidates: list[InstrumentId]):
-        candidates = candidates[0]
-        self._create_child_order_ticket(candidates)
-        self._create_parent_order_ticket(candidates)
+    def compose(self, candidates: list[InstrumentId]) -> None:
+        if not candidates:
+            return
+        candidate = candidates[0]
+        instrument = self._cache_info_provider.instrument(candidate)
+        if instrument is None:
+            return
+        self._create_child_order_ticket(candidate)
+        self._create_parent_order_ticket(candidate)
         # risk price
-        risk_price = self._calculate_risk_price(candidates)
+        risk_price = self._calculate_risk_price(candidate)
         self._parent_order_ticket.order_risk_price = risk_price
-        self._child_order_ticket.trigger_price = self._cache_info_provider.instrument(
-            candidates
-        ).make_price(risk_price)
+        self._child_order_ticket.trigger_price = instrument.make_price(risk_price)
         # quantity
-        quantity = self._calculate_quantity(candidates)
+        quantity = self._calculate_quantity(candidate)
         # happen when the bar.close is lower than stop loss price
         if quantity is None:
             return
-        self._parent_order_ticket.quantity = self._cache_info_provider.instrument(
-            candidates
-        ).make_qty(quantity)
-        self._child_order_ticket.quantity = self._cache_info_provider.instrument(
-            candidates
-        ).make_qty(quantity)
+        self._parent_order_ticket.quantity = instrument.make_qty(quantity)
+        self._child_order_ticket.quantity = instrument.make_qty(quantity)
 
         # order group
         order_ticket_group = OrderTicketGroup(
@@ -341,16 +340,30 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         return total
 
     def _create_market_order(self, order_ticket: OrderTicket) -> Order:
-        order = self._order_factory_method_provider.market(
+        if (
+            order_ticket.instrument_id is None
+            or order_ticket.order_side is None
+            or order_ticket.quantity is None
+            or order_ticket.time_in_force is None
+        ):
+            raise ValueError("Market order ticket is missing required fields.")
+        return self._order_factory_method_provider.market(
             instrument_id=order_ticket.instrument_id,
             order_side=order_ticket.order_side,
             quantity=order_ticket.quantity,
             time_in_force=order_ticket.time_in_force,
         )
-        return order
 
     def _create_stop_market_order(self, order_ticket: OrderTicket) -> Order:
-        order = self._order_factory_method_provider.stop_market(
+        if (
+            order_ticket.instrument_id is None
+            or order_ticket.order_side is None
+            or order_ticket.quantity is None
+            or order_ticket.trigger_price is None
+            or order_ticket.time_in_force is None
+        ):
+            raise ValueError("Stop-market order ticket is missing required fields.")
+        return self._order_factory_method_provider.stop_market(
             instrument_id=order_ticket.instrument_id,
             order_side=order_ticket.order_side,
             quantity=order_ticket.quantity,
@@ -359,7 +372,6 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
             expire_time=order_ticket.expire_time,
             reduce_only=True,
         )
-        return order
 
     # force close
     def compose_forced_close_order_ticket(self, order_tickets: list[OrderTicket]):
@@ -378,14 +390,20 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         return ots
 
     def _create_forced_close_market(self, order_ticket: OrderTicket) -> Order:
-        order = self._order_factory_method_provider.market(
+        if (
+            order_ticket.instrument_id is None
+            or order_ticket.order_side is None
+            or order_ticket.quantity is None
+            or order_ticket.time_in_force is None
+        ):
+            raise ValueError("Forced-close order ticket is missing required fields.")
+        return self._order_factory_method_provider.market(
             instrument_id=order_ticket.instrument_id,
             order_side=order_ticket.order_side,
             quantity=order_ticket.quantity,
             time_in_force=order_ticket.time_in_force,
             reduce_only=True,
         )
-        return order
 
 
 class ForcedCloseOrderComposer:

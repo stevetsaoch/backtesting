@@ -80,7 +80,7 @@ class CandidateRankingMethod(ABC):
     def rank(self, df: pd.DataFrame) -> RankingMetric: ...
 
     @abstractmethod
-    def _percentile_ranking(self, group: pd.DataFrame) -> pd.Series: ...
+    def _percentile_ranking(self, group: pd.Series) -> pd.Series: ...
 
     @abstractmethod
     def _signal_internal_aggregation(self, group: pd.DataFrame) -> float: ...
@@ -123,11 +123,10 @@ class PercentileRanking(CandidateRankingMethod):
         )[self.COL_FACTOR_VALUE].transform(self._percentile_ranking)
         self._ranking_metric.ranked = df.to_dict()
 
-        signal_scores = (
-            df.groupby([self.COL_INSTRUMENT, self.COL_SIGNAL], group_keys=False)
-            .apply(self._signal_internal_aggregation)
-            .reset_index(name=self.COL_SIGNAL_SCORE)
-        )
+        raw_scores = df.groupby(
+            [self.COL_INSTRUMENT, self.COL_SIGNAL], group_keys=False
+        ).apply(self._signal_internal_aggregation)
+        signal_scores = raw_scores.to_frame(name=self.COL_SIGNAL_SCORE).reset_index()
         self._ranking_metric.signal_scores = signal_scores.to_dict()
         final_scores = (
             signal_scores.groupby(self.COL_INSTRUMENT, group_keys=False)
@@ -137,30 +136,38 @@ class PercentileRanking(CandidateRankingMethod):
         self._ranking_metric.final_scores = final_scores.to_dict()
         return self._ranking_metric
 
-    def _percentile_ranking(self, group: pd.DataFrame) -> pd.Series:
-        factor = group.name[1]
+    def _percentile_ranking(self, group: pd.Series) -> pd.Series:
+        group_name = group.name
+        assert isinstance(group_name, tuple)
+        factor = group_name[1]
         direction = self._factor_ranking_dict[factor]["percentile"]["ascending"]
         method = self._factor_ranking_dict[factor]["percentile"]["tie_breaking_method"]
         return group.rank(pct=True, method=method, ascending=direction)
 
     def _signal_internal_aggregation(self, group: pd.DataFrame) -> float:
-        signal_name = group.name[1]
+        group_name = group.name
+        assert isinstance(group_name, tuple)
+        signal_name = group_name[1]
         method = self._signal_internal_aggregation_dict[signal_name]
+        col = group[self.COL_FACTOR_RANKING].to_numpy(dtype=float)
         if method == AggregationMethod.MINIMUM:
-            return group[self.COL_FACTOR_RANKING].min()
-        elif method == AggregationMethod.AVGERAGE:
-            return group[self.COL_FACTOR_RANKING].mean()
-        else:
-            raise ValueError(f"unknown aggregation method: {method}")
+            return float(col.min())
+        if method == AggregationMethod.MAXIMUM:
+            return float(col.max())
+        if method == AggregationMethod.AVGERAGE:
+            return float(col.mean())
+        raise ValueError(f"unknown aggregation method: {method}")
 
     def _signal_between_aggregation(self, group: pd.DataFrame) -> float:
         method = self._signal_aggregation_method
+        col = group[self.COL_SIGNAL_SCORE].to_numpy(dtype=float)
         if method == AggregationMethod.MINIMUM:
-            return group[self.COL_SIGNAL_SCORE].min()
-        elif method == AggregationMethod.AVGERAGE:
-            return group[self.COL_SIGNAL_SCORE].mean()
-        else:
-            raise ValueError(f"unknown aggregation method: {method}")
+            return float(col.min())
+        if method == AggregationMethod.MAXIMUM:
+            return float(col.max())
+        if method == AggregationMethod.AVGERAGE:
+            return float(col.mean())
+        raise ValueError(f"unknown aggregation method: {method}")
 
     def _build_factor_ranking_dict(self, signal_meta_set: list[SignalMeta]) -> dict:
         frd = defaultdict()

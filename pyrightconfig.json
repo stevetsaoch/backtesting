@@ -2,6 +2,6 @@
   "venvPath": ".",
   "venv": ".venv",
   "pythonVersion": "3.13",
-  "exclude": ["sources", ".venv"],
+  "exclude": ["sources", ".venv", ".agents"],
   "extraPaths": ["./sources/IBJts/source/pythonclient"]
 }

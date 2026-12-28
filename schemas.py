@@ -7,7 +7,7 @@ from pathlib import Path
 from dataclasses import dataclass
 from ib_async import Contract, Stock
 from typing import Literal, ClassVar, Any, Union
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field as PydanticField, field_validator, model_validator
 
 from nautilus_trader.model.instruments import Equity, Instrument
 from nautilus_trader.model.identifiers import InstrumentId, Symbol
@@ -41,8 +41,8 @@ class MarketDataConfig(BaseModel):
 
 
 class DataAuditConfig(BaseModel):
-    exchanges: list[str] = Field(default_factory=lambda: ["AMEX", "NASDAQ", "NYSE"])
-    statuses: list[str] | None = Field(
+    exchanges: list[str] = PydanticField(default_factory=lambda: ["AMEX", "NASDAQ", "NYSE"])
+    statuses: list[str] | None = PydanticField(
         default_factory=lambda: ["active", "inactive"]
     )
     timeframe: str = "1Min"
@@ -86,6 +86,7 @@ class IBHistoricalBarRequest(BaseModel):
         e = data.get("exchange")
         c = data.get("currency")
 
+        con: Contract | Stock | None = None
         if data.get("market") == "stock":
             con = Stock(symbol=s, exchange=e, currency=c)
         data["contract"] = con
@@ -499,17 +500,28 @@ class DataConfig(BaseModel):
     end_time: str | datetime.datetime
 
     def to_backtest_data_config(self) -> BacktestDataConfig:
-
-        btdf = BacktestDataConfig(
+        start_val = (
+            self.start_time.isoformat()
+            if isinstance(self.start_time, datetime.datetime)
+            else self.start_time
+        )
+        end_val = (
+            self.end_time.isoformat()
+            if isinstance(self.end_time, datetime.datetime)
+            else self.end_time
+        )
+        data_cls_str = (
+            "nautilus_trader.model.data:Bar" if self.data_cls == "bar" else self.data_cls
+        )
+        return BacktestDataConfig(
             catalog_path=self.catalog_path,
-            data_cls=Bar if self.data_cls == "bar" else None,
+            data_cls=data_cls_str,
             bar_types=self.bar_types,
             instrument_id=self.instrument.to_string(),
-            start_time=self.start_time,
-            end_time=self.end_time,
+            start_time=start_val,
+            end_time=end_val,
             optimize_file_loading=True,
         )
-        return btdf
 
 
 class VenueEnvConfig(BaseModel):

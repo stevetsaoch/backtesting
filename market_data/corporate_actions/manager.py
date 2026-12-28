@@ -11,7 +11,7 @@ from loguru import logger
 
 from config import ALPACA_CONFIG, DATA_AUDIT_CONFIG, POSTGRES_CONFIG
 from market_data.corporate_actions.repository import CorporateActionsRepository
-from market_data.data.auditor import AlpacaRateLimiter
+from market_data.rate_limiter import AlpacaRateLimiter
 from market_data.db import DatabasePool, init_schema
 from market_data.schemas import CorporateActionFields, CorporateActionsSyncResult
 
