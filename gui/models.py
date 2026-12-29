@@ -297,6 +297,7 @@ class TradePositionSpan(BaseModel):
 SummaryTimeframe = Literal["1Day", "1Hour"]
 SummarySession = Literal["overnight", "pre", "rth", "post"]
 SummarySubpaneMetric = Literal["volume", "dollar_volume", "trade_count", "bar_count"]
+AxisMode = Literal["compact", "calendar"]
 
 SUMMARY_TIMEFRAMES: tuple[SummaryTimeframe, ...] = ("1Day", "1Hour")
 SUMMARY_SESSIONS: tuple[SummarySession, ...] = ("overnight", "pre", "rth", "post")

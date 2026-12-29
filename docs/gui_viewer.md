@@ -79,6 +79,6 @@ python launch_gui.py \
 ## Design Invariants
 - **Read-only & Postgres-free**: none of the pages require a running database.
 - **Non-blocking UI**: disk I/O, PyArrow loads, and streaming screener aggregations stay off the NiceGUI event loop via `nicegui.run.io_bound` (see `gui/AGENTS.md`).
-- **In-memory toggles**: `RTH ↔ ETH` switching on `/` and Screener threshold tweaks on `/summary` operate strictly in memory with zero disk I/O.
+- **In-memory toggles**: `RTH ↔ ETH` and `Compact ↔ Calendar` x-axis switching on `/` and `/summary`, plus Screener threshold tweaks on `/summary`, operate strictly in memory with zero disk I/O. `Compact` (default) uses a gapless bar-slot axis (collapsing weekends, holidays, closed hours, and absent bars); `Calendar` switches back to a wall-clock date axis for gap auditing.
 - **Expandable Summary Layer**: `summary/{1Day,1Hour}` stays pure OHLCV; custom indicators plug into `gui/summary_indicators.py`, custom screener rules plug into `ScreenerFilterSpec.extra_rules`, and optional pre-computed sidecar files (`summary/indicators_<timeframe>/YYYY-MM.parquet`) auto-join on `(symbol, date, session)` / `(symbol, started_at_et, session)`.
 - **UTC storage → US/Eastern display**: catalog bars, event timestamps, and ET summary bars display cleanly in `America/New_York`.

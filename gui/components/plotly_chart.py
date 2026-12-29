@@ -8,6 +8,8 @@ import plotly.graph_objects as go
 from nicegui import ui
 from plotly.subplots import make_subplots
 
+from gui.models import AxisMode
+
 BG_COLOR = "#131722"
 GRID_COLOR = "#1e222d"
 TEXT_COLOR = "#d1d4dc"
@@ -34,11 +36,23 @@ def _build_rangebreaks(session: Literal["rth", "eth"]) -> list[dict]:
     return rangebreaks
 
 
+def deduplicate_axis_labels(labels: list[str]) -> list[str]:
+    """Ensure categorical x-axis labels are strictly unique (guards DST repeats)."""
+    counts: dict[str, int] = {}
+    out: list[str] = []
+    for label in labels:
+        seen = counts.get(label, 0) + 1
+        counts[label] = seen
+        out.append(label if seen == 1 else f"{label} ({seen})")
+    return out
+
+
 def build_plotly_figure(
     df: pd.DataFrame,
     show_volume: bool = True,
     session: Literal["rth", "eth"] = "rth",
     title: str = "",
+    axis_mode: AxisMode = "compact",
 ) -> go.Figure:
     """Build a dark-theme Plotly figure with candlesticks and optional volume subplot."""
     if df.empty:
@@ -65,7 +79,13 @@ def build_plotly_figure(
         )
         return fig
 
-    x_vals = _to_naive_et_series(pd.Series(df["timestamp"]))
+    et_vals = _to_naive_et_series(pd.Series(df["timestamp"]))
+    if axis_mode == "compact":
+        x_vals: object = deduplicate_axis_labels(
+            [pd.Timestamp(t).strftime("%Y-%m-%d %H:%M") for t in et_vals]
+        )
+    else:
+        x_vals = et_vals
     rows = 2 if show_volume else 1
     row_heights = [0.76, 0.24] if show_volume else [1.0]
 
@@ -78,14 +98,14 @@ def build_plotly_figure(
     )
 
     hover_texts = [
-        f"<b>{t.strftime('%b %-d, %Y, %H:%M')}</b><br>"
+        f"<b>{pd.Timestamp(t).strftime('%b %-d, %Y, %H:%M')}</b><br>"
         f"open: {o:.2f}<br>"
         f"high: {h:.2f}<br>"
         f"low: {l:.2f}<br>"
         f"close: {c:.2f}<br>"
         f"volume: {v:,.0f}"
         for t, o, h, l, c, v in zip(
-            x_vals,
+            et_vals,
             df["open"].to_numpy(),
             df["high"].to_numpy(),
             df["low"].to_numpy(),
@@ -136,26 +156,44 @@ def build_plotly_figure(
 
     rangebreaks = _build_rangebreaks(session)
     for row_idx in range(1, rows + 1):
-        fig.update_xaxes(
-            gridcolor=GRID_COLOR,
-            rangebreaks=rangebreaks,
-            rangeslider_visible=False,
-            autorange=True,
-            type="date",
-            showspikes=True,
-            spikemode="across",
-            spikesnap="cursor",
-            spikedash="dot",
-            spikethickness=1,
-            spikecolor="#758696",
-            row=row_idx,
-            col=1,
-        )
+        if axis_mode == "compact":
+            fig.update_xaxes(
+                type="category",
+                nticks=10,
+                tickangle=0,
+                gridcolor=GRID_COLOR,
+                rangeslider_visible=False,
+                autorange=True,
+                showspikes=True,
+                spikemode="across",
+                spikesnap="cursor",
+                spikedash="dot",
+                spikethickness=1,
+                spikecolor="#758696",
+                row=row_idx,
+                col=1,
+            )
+        else:
+            fig.update_xaxes(
+                gridcolor=GRID_COLOR,
+                rangebreaks=rangebreaks,
+                rangeslider_visible=False,
+                autorange=True,
+                type="date",
+                showspikes=True,
+                spikemode="across",
+                spikesnap="cursor",
+                spikedash="dot",
+                spikethickness=1,
+                spikecolor="#758696",
+                row=row_idx,
+                col=1,
+            )
 
     fig.update_layout(
         template="plotly_dark",
         title=title or None,
-        uirevision=f"{title}:{session}",
+        uirevision=f"{title}:{session}:{axis_mode}",
         paper_bgcolor=BG_COLOR,
         plot_bgcolor=BG_COLOR,
         font=dict(color=TEXT_COLOR, size=12),

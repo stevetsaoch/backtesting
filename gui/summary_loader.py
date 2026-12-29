@@ -839,6 +839,37 @@ def _estimate_warmup_months(
     return math.ceil(warmup_bars / 120) + 1
 
 
+def _select_contiguous_warmup_months(
+    all_metas: Sequence[SummaryMonthMeta],
+    first_display: SummaryMonthMeta,
+    max_months: int,
+) -> list[SummaryMonthMeta]:
+    """Return up to ``max_months`` strictly contiguous calendar months before ``first_display``.
+
+    Stops immediately when an immediately preceding calendar month is missing on disk
+    so distant historical months (e.g., 2016 data when viewing 2024) never contaminate
+    rolling indicator calculations.
+    """
+    if max_months <= 0:
+        return []
+    by_ym: dict[tuple[int, int], SummaryMonthMeta] = {
+        (m.year, m.month): m for m in all_metas
+    }
+    year, month = first_display.year, first_display.month
+    collected: list[SummaryMonthMeta] = []
+    for _ in range(max_months):
+        month -= 1
+        if month == 0:
+            month = 12
+            year -= 1
+        found = by_ym.get((year, month))
+        if found is None:
+            break
+        collected.append(found)
+    collected.reverse()
+    return collected
+
+
 def combine_daily_sessions_df(
     df: pd.DataFrame,
     extra_columns: Sequence[str] = (),
@@ -942,12 +973,12 @@ def load_symbol_summary(
             combined_daily=False,
         )
 
-    # Determine extra prior months for rolling indicator warm-up
+    # Determine strictly contiguous prior calendar months for rolling indicator warm-up
     needed_bars = max_warmup_bars(indicator_requests)
     n_warmup_months = _estimate_warmup_months(needed_bars, timeframe)
-    first_display_key = display_metas[0].month_key
-    prior_metas = [m for m in all_metas if m.month_key < first_display_key]
-    warmup_metas = prior_metas[-n_warmup_months:] if n_warmup_months > 0 else []
+    warmup_metas = _select_contiguous_warmup_months(
+        all_metas, display_metas[0], n_warmup_months
+    )
 
     read_metas = [*warmup_metas, *display_metas]
     display_month_keys = {m.month_key for m in display_metas}

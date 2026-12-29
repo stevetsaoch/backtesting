@@ -359,10 +359,11 @@ def compute_indicator_series(
         plugin = get_summary_indicator(req.name)
         if plugin is None:
             continue
+        min_display_points = 2 if plugin.warmup_bars(req.params) > 0 else 1
         computed = plugin.compute(full_df, req.params)
         for item in computed:
             trimmed = _trim_indicator_series(item, allowed)
-            if not trimmed.values:
+            if len(trimmed.values) < min_display_points:
                 continue
             if trimmed.pane == "main":
                 main_overlays.append(trimmed)

@@ -17,7 +17,11 @@ from gui.bar_loader import (
     filter_session_df,
     load_bars_df,
 )
-from gui.components.plotly_chart import BG_COLOR, build_plotly_figure
+from gui.components.plotly_chart import (
+    BG_COLOR,
+    build_plotly_figure,
+    deduplicate_axis_labels,
+)
 from gui.discovery import (
     clear_bar_types_cache,
     filter_symbols,
@@ -228,16 +232,34 @@ class TestPlotlyChart(unittest.TestCase):
             }
         )
 
+        # Default compact (gapless) mode uses category x-axis
         fig_vol = build_plotly_figure(df, show_volume=True, session="rth", title="AAPL")
         self.assertEqual([type(t).__name__ for t in fig_vol.data], ["Candlestick", "Bar"])
         fig_vol_dict = fig_vol.to_dict()
-        self.assertEqual(len(fig_vol_dict["layout"]["xaxis"]["rangebreaks"]), 2)
+        self.assertEqual(fig_vol_dict["layout"]["xaxis"]["type"], "category")
         self.assertEqual(fig_vol_dict["layout"]["paper_bgcolor"], BG_COLOR)
 
-        fig_no_vol = build_plotly_figure(df, show_volume=False, session="eth")
+        # Calendar mode preserves date x-axis with RTH/ETH rangebreaks
+        fig_cal_rth = build_plotly_figure(
+            df, show_volume=True, session="rth", title="AAPL", axis_mode="calendar"
+        )
+        fig_cal_rth_dict = fig_cal_rth.to_dict()
+        self.assertEqual(fig_cal_rth_dict["layout"]["xaxis"]["type"], "date")
+        self.assertEqual(len(fig_cal_rth_dict["layout"]["xaxis"]["rangebreaks"]), 2)
+
+        fig_no_vol = build_plotly_figure(
+            df, show_volume=False, session="eth", axis_mode="calendar"
+        )
         self.assertEqual([type(t).__name__ for t in fig_no_vol.data], ["Candlestick"])
         fig_no_vol_dict = fig_no_vol.to_dict()
         self.assertEqual(len(fig_no_vol_dict["layout"]["xaxis"]["rangebreaks"]), 1)
+
+    def test_deduplicate_axis_labels_handles_dst_repeats(self) -> None:
+        labels = ["2024-11-03 01:00", "2024-11-03 01:00", "2024-11-03 02:00"]
+        self.assertEqual(
+            deduplicate_axis_labels(labels),
+            ["2024-11-03 01:00", "2024-11-03 01:00 (2)", "2024-11-03 02:00"],
+        )
 
 
 if __name__ == "__main__":

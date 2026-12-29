@@ -19,8 +19,10 @@ from gui.components.plotly_chart import (
     COLOR_UP_FILL,
     GRID_COLOR,
     TEXT_COLOR,
+    deduplicate_axis_labels,
 )
 from gui.models import (
+    AxisMode,
     IndicatorSeries,
     ScreenerFunnelStage,
     ScreenerSymbolRow,
@@ -379,6 +381,7 @@ def build_symbol_summary_figure(
     sub_indicators: Sequence[IndicatorSeries] = (),
     subpane_metric: str = "volume",
     title: str = "",
+    axis_mode: AxisMode = "compact",
     height: int = 620,
 ) -> go.Figure:
     """Build the Symbol Inspector candlestick + overlay + switchable sub-pane chart."""
@@ -394,25 +397,38 @@ def build_symbol_summary_figure(
         dt = pd.Timestamp(v).to_pydatetime()
         if isinstance(dt, datetime):
             ts_list.append(dt)
-    use_category_x = (
+    is_per_session_daily = (
         timeframe == "1Day"
         and not combined_daily
         and "session" in df.columns
         and df["session"].nunique() > 1
     )
+    use_category_x = (axis_mode == "compact") or is_per_session_daily
 
     if use_category_x:
-        x_vals: list[object] = [
-            _format_bar_category_label(ts, str(sess))
-            for ts, sess in zip(ts_list, df["session"])
-        ]
+        if is_per_session_daily:
+            raw_labels = [
+                _format_bar_category_label(ts, str(sess))
+                for ts, sess in zip(ts_list, df["session"])
+            ]
+        elif timeframe == "1Day":
+            raw_labels = [ts.strftime("%Y-%m-%d") for ts in ts_list]
+        else:
+            raw_labels = [ts.strftime("%Y-%m-%d %H:%M") for ts in ts_list]
+        x_vals: list[object] = list(deduplicate_axis_labels(raw_labels))
         ts_to_x: dict[datetime, object] = dict(zip(ts_list, x_vals))
     else:
         x_vals = list(ts_list)
         ts_to_x = {ts: ts for ts in ts_list}
 
     has_subpane = subpane_metric in df.columns
-    extra_sub_count = len(sub_indicators)
+    plottable_subs: list[tuple[IndicatorSeries, list[object], list[float]]] = []
+    for sub in sub_indicators:
+        sub_x = [ts_to_x[t] for t in sub.timestamps if t in ts_to_x]
+        sub_y = [v for t, v in zip(sub.timestamps, sub.values) if t in ts_to_x]
+        if len(sub_x) >= 2:
+            plottable_subs.append((sub, sub_x, sub_y))
+    extra_sub_count = len(plottable_subs)
     total_rows = 1 + (1 if has_subpane else 0) + extra_sub_count
 
     if total_rows == 1:
@@ -477,7 +493,7 @@ def build_symbol_summary_figure(
     ):
         hdr_time = (
             ts.strftime("%Y-%m-%d")
-            if timeframe == "1Day" and (combined_daily or not use_category_x)
+            if timeframe == "1Day" and not is_per_session_daily
             else ts.strftime("%Y-%m-%d %H:%M")
         )
         vw_str = f"{vw:.2f}" if np.isfinite(vw) else "—"
@@ -507,10 +523,11 @@ def build_symbol_summary_figure(
     )
 
     # Main-pane indicator overlays (VWAP, SMA, EMA, or any future registered plugin)
+    # Require >= 2 display points so a line trace never renders a lone dot on insufficient data.
     for ov in overlays:
         ov_x = [ts_to_x[t] for t in ov.timestamps if t in ts_to_x]
         ov_y = [v for t, v in zip(ov.timestamps, ov.values) if t in ts_to_x]
-        if not ov_x:
+        if len(ov_x) < 2:
             continue
         fig.add_trace(
             go.Scatter(
@@ -570,23 +587,20 @@ def build_symbol_summary_figure(
         next_row += 1
 
     # Additional pane="sub" indicator plugins (extensible for RSI, ATR, MACD, etc.)
-    for sub in sub_indicators:
-        sub_x = [ts_to_x[t] for t in sub.timestamps if t in ts_to_x]
-        sub_y = [v for t, v in zip(sub.timestamps, sub.values) if t in ts_to_x]
-        if sub_x:
-            fig.add_trace(
-                go.Scatter(
-                    x=sub_x,
-                    y=sub_y,
-                    mode="lines",
-                    name=sub.label or sub.name,
-                    line=dict(color=sub.color, width=1.5),
-                    hovertemplate=f"{sub.label or sub.name}: %{{y:.4f}}<extra></extra>",
-                    showlegend=False,
-                ),
-                row=next_row,
-                col=1,
-            )
+    for sub, sub_x, sub_y in plottable_subs:
+        fig.add_trace(
+            go.Scatter(
+                x=sub_x,
+                y=sub_y,
+                mode="lines",
+                name=sub.label or sub.name,
+                line=dict(color=sub.color, width=1.5),
+                hovertemplate=f"{sub.label or sub.name}: %{{y:.4f}}<extra></extra>",
+                showlegend=False,
+            ),
+            row=next_row,
+            col=1,
+        )
         fig.update_yaxes(
             title_text=sub.label or sub.name,
             gridcolor=GRID_COLOR,
@@ -599,6 +613,8 @@ def build_symbol_summary_figure(
         if use_category_x:
             fig.update_xaxes(
                 type="category",
+                nticks=10,
+                tickangle=0,
                 gridcolor=GRID_COLOR,
                 rangeslider_visible=False,
                 autorange=True,
@@ -631,7 +647,7 @@ def build_symbol_summary_figure(
     fig.update_layout(
         template="plotly_dark",
         title=title or None,
-        uirevision=f"{title}:{timeframe}:{combined_daily}:{subpane_metric}",
+        uirevision=f"{title}:{timeframe}:{combined_daily}:{subpane_metric}:{axis_mode}",
         paper_bgcolor=BG_COLOR,
         plot_bgcolor=BG_COLOR,
         font=dict(color=TEXT_COLOR, size=12),

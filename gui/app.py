@@ -14,7 +14,7 @@ from gui.components.nav import apply_viewer_theme, render_top_nav
 from gui.components.plotly_chart import PlotlyChart, build_plotly_figure
 from gui.discovery import filter_symbols, list_bar_types
 from gui.events_page import register_events_page
-from gui.models import BarTypeRef
+from gui.models import AxisMode, BarTypeRef
 from gui.settings import GuiSettings
 from gui.summary_page import register_summary_page
 
@@ -60,6 +60,7 @@ class ViewerState:
         self.start_date: str = start_s
         self.end_date: str = end_s
         self.session: Literal["rth", "eth"] = settings.default_session
+        self.axis_mode: AxisMode = "compact"
         self.show_volume: bool = True
         self.raw_bars_df: pd.DataFrame = pd.DataFrame()
         self.bars_df: pd.DataFrame = pd.DataFrame()
@@ -149,6 +150,7 @@ def build_ui(settings: GuiSettings) -> None:
                 show_volume=state.show_volume,
                 session=state.session,
                 title=title,
+                axis_mode=state.axis_mode,
             )
             chart.update(fig)
             refresh_summary_strip()
@@ -157,6 +159,11 @@ def build_ui(settings: GuiSettings) -> None:
             state.session = new_session
             if not state.raw_bars_df.empty:
                 state.bars_df = filter_session_df(state.raw_bars_df, state.session)
+                redraw()
+
+        def on_axis_mode_change(new_mode: AxisMode) -> None:
+            state.axis_mode = new_mode
+            if not state.bars_df.empty:
                 redraw()
 
         def refresh_timeframe_options(symbol: str | None) -> None:
@@ -292,6 +299,12 @@ def build_ui(settings: GuiSettings) -> None:
                         value=state.session,
                         on_change=lambda e: on_session_change(e.value),
                     ).props("dense no-caps toggle-color=primary")
+
+                    ui.toggle(
+                        {"compact": "Compact", "calendar": "Calendar"},
+                        value=state.axis_mode,
+                        on_change=lambda e: on_axis_mode_change(e.value),
+                    ).props("dense no-caps toggle-color=secondary")
 
                     with ui.element("div").classes("toolbar-toggle-box"):
                         ui.checkbox(

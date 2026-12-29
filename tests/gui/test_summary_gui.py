@@ -375,7 +375,10 @@ class TestSymbolInspectorAndIndicators(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                rows = [_make_summary_row(symbol="A", day=datetime.date(2016, 1, 4))]
+                rows = [
+                    _make_summary_row(symbol="A", day=datetime.date(2016, 1, 4)),
+                    _make_summary_row(symbol="A", day=datetime.date(2016, 1, 5)),
+                ]
                 _write_summary_parquet(root / "1Day" / "2016-01.parquet", rows)
                 res = load_symbol_summary(
                     root,
@@ -399,6 +402,60 @@ class TestSymbolInspectorAndIndicators(unittest.TestCase):
         finally:
             SUMMARY_INDICATOR_REGISTRY.pop("_test_dummy_sub", None)
 
+    def test_non_contiguous_prior_months_not_used_as_warmup_and_no_single_dot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Distant 2016 data (~$40) must NOT warm up 2024-03 (~$145) when 2024-02 is missing
+            old_rows = [
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2016, 3, d), o=39.0, h=41.0, l=38.5, c=40.0
+                )
+                for d in range(1, 21)
+            ]
+            # Exactly 20 bars in 2024-03: SMA(50) has 0 points, SMA(20) has only 1 point (cannot form a line)
+            mar_2024_rows = [
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2024, 3, d), o=144.0, h=146.0, l=143.0, c=145.0
+                )
+                for d in range(1, 21)
+            ]
+            _write_summary_parquet(root / "1Day" / "2016-03.parquet", old_rows)
+            _write_summary_parquet(root / "1Day" / "2024-03.parquet", mar_2024_rows)
+
+            res = load_symbol_summary(
+                root,
+                "A",
+                "1Day",
+                "2024-03",
+                "2024-03",
+                ["rth"],
+                combine_daily=True,
+                indicator_requests=[
+                    IndicatorRequest(name="sma", params={"periods": [20, 50]}),
+                    IndicatorRequest(name="ema", params={"periods": [20, 50]}),
+                ],
+            )
+            self.assertEqual(res.warmup_months, ())
+            self.assertEqual(res.overlays, [])
+
+            # Chart builder also drops any 1-point line overlay so no stray dot is drawn
+            one_pt_overlay = IndicatorSeries(
+                name="sma_20",
+                label="SMA 20",
+                pane="main",
+                timestamps=[datetime.datetime(2024, 3, 20)],
+                values=[145.0],
+                color="#5dade2",
+            )
+            fig = build_symbol_summary_figure(
+                res.display_df,
+                timeframe="1Day",
+                combined_daily=False,
+                overlays=[one_pt_overlay],
+            )
+            # Only candlestick + volume sub-pane (2 traces); no 1-point overlay trace
+            self.assertEqual(len(tuple(fig.data)), 2)
+
 
 class TestSummaryChartsAndDeepLink(unittest.TestCase):
     def test_empty_chart_builders_never_crash(self) -> None:
@@ -412,6 +469,62 @@ class TestSummaryChartsAndDeepLink(unittest.TestCase):
 
     def test_combine_daily_empty_df(self) -> None:
         self.assertTrue(combine_daily_sessions_df(pd.DataFrame()).empty)
+
+    def test_summary_chart_compact_and_calendar_axis_modes(self) -> None:
+        df = pd.DataFrame(
+            {
+                "timestamp": [
+                    datetime.datetime(2024, 3, 28, 9, 30),
+                    datetime.datetime(2024, 4, 1, 9, 30),  # skips Good Friday holiday
+                ],
+                "date": [datetime.date(2024, 3, 28), datetime.date(2024, 4, 1)],
+                "session": ["rth", "rth"],
+                "open": [144.0, 145.0],
+                "high": [146.0, 147.0],
+                "low": [143.0, 144.0],
+                "close": [145.0, 146.5],
+                "volume": [1000.0, 1200.0],
+                "vwap": [144.8, 145.9],
+                "dollar_volume": [144800.0, 175080.0],
+                "trade_count": [50, 60],
+                "bar_count": [390, 390],
+            }
+        )
+        overlay = IndicatorSeries(
+            name="vwap",
+            label="VWAP",
+            pane="main",
+            timestamps=[
+                datetime.datetime(2024, 3, 28, 9, 30),
+                datetime.datetime(2024, 4, 1, 9, 30),
+            ],
+            values=[144.8, 145.9],
+            color="#f5b041",
+        )
+        fig_compact = build_symbol_summary_figure(
+            df,
+            timeframe="1Day",
+            combined_daily=False,
+            overlays=[overlay],
+            axis_mode="compact",
+        )
+        d_compact = fig_compact.to_dict()
+        self.assertEqual(d_compact["layout"]["xaxis"]["type"], "category")
+        # Candlestick + VWAP overlay + Volume bar = 3 traces, all aligned on compact string labels
+        self.assertEqual(len(d_compact["data"]), 3)
+        self.assertEqual(list(d_compact["data"][0]["x"]), ["2024-03-28", "2024-04-01"])
+        self.assertEqual(list(d_compact["data"][1]["x"]), ["2024-03-28", "2024-04-01"])
+
+        fig_calendar = build_symbol_summary_figure(
+            df,
+            timeframe="1Day",
+            combined_daily=False,
+            overlays=[overlay],
+            axis_mode="calendar",
+        )
+        d_calendar = fig_calendar.to_dict()
+        self.assertEqual(d_calendar["layout"]["xaxis"]["type"], "date")
+        self.assertEqual(len(d_calendar["data"]), 3)
 
     def test_resolve_symbol_query_param(self) -> None:
         refs = [

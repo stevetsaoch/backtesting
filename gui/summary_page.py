@@ -22,6 +22,7 @@ from gui.components.summary_charts import (
     build_symbol_summary_figure,
 )
 from gui.models import (
+    AxisMode,
     FilterOperator,
     FilterRule,
     ScreenerFilterSpec,
@@ -183,6 +184,7 @@ class SummaryPageState:
         self.inspector_symbol: str | None = None
         self.inspector_sessions: set[SummarySession] = {"rth"}
         self.combine_daily: bool = True
+        self.axis_mode: AxisMode = "compact"
         self.show_vwap: bool = True
         self.sma_periods_text: str = "20, 50"
         self.ema_periods_text: str = ""
@@ -791,6 +793,7 @@ def register_summary_page(settings: GuiSettings) -> None:
                     sub_indicators=res.sub_indicators,
                     subpane_metric=state.subpane_metric,
                     title=title,
+                    axis_mode=state.axis_mode,
                 )
             )
 
@@ -1277,6 +1280,15 @@ def register_summary_page(settings: GuiSettings) -> None:
                                     state, "combine_daily", bool(e.value)
                                 ),
                             ).props("dense")
+
+                            ui.toggle(
+                                {"compact": "Compact", "calendar": "Calendar"},
+                                value=state.axis_mode,
+                                on_change=lambda e: (
+                                    setattr(state, "axis_mode", e.value),
+                                    refresh_inspector_views(),
+                                ),
+                            ).props("dense no-caps toggle-color=secondary")
 
                             ui.button(
                                 "Load", icon="refresh", on_click=load_inspector_symbol
