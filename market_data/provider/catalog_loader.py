@@ -15,6 +15,9 @@ from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.persistence.catalog import ParquetDataCatalog
 
+from market_data.catalog_codec import (
+    decode_fixed128_column as _decode_fixed128_column,
+)
 from market_data.provider.universe import VALID_CATALOG_STATUSES, iter_year_months
 from market_data.schemas import NautilusBarIndexRecord
 from market_data.transformer.transformer import (
@@ -22,8 +25,6 @@ from market_data.transformer.transformer import (
     parse_catalog_interval_ns,
 )
 
-_FIXED_POINT_SCALE = 1e16
-_TWO_POW_64 = 18446744073709551616.0  # 2**64
 _READ_COLS = ["ts_event", "ts_init", "open", "high", "low", "close", "volume"]
 
 
@@ -45,11 +46,6 @@ class CatalogLoadResult:
     instruments: list[Instrument]
     bars: list[Bar]
     missing_months: list[tuple[str, str, int, int]]
-
-
-from market_data.catalog_codec import (
-    decode_fixed128_column as _decode_fixed128_column,
-)
 
 
 class CatalogBarLoader:

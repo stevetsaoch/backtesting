@@ -6,7 +6,47 @@ from collections.abc import Sequence
 from psycopg import sql as psycopg_sql
 
 from market_data.db.pool import DatabasePool
-from market_data.schemas import NautilusBarIndexRecord
+from market_data.schemas import NautilusBarIndexRecord, NautilusTransformStatus
+
+_VALID_STATUSES: tuple[NautilusTransformStatus, ...] = (
+    "transformed",
+    "audited_match",
+    "replaced",
+    "failed",
+    "skipped_empty",
+    "missing_raw",
+)
+
+
+def _as_int(value: object, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"Expected int for {field}, got {type(value).__name__}")
+    return value
+
+
+def _as_optional_int(value: object, field: str) -> int | None:
+    if value is None:
+        return None
+    return _as_int(value, field)
+
+
+def _as_optional_datetime(value: object, field: str) -> datetime.datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, datetime.datetime):
+        raise TypeError(
+            f"Expected datetime for {field}, got {type(value).__name__}"
+        )
+    return value
+
+
+def _as_status(value: object) -> NautilusTransformStatus:
+    if not isinstance(value, str):
+        raise TypeError(f"Expected str for status, got {type(value).__name__}")
+    for valid in _VALID_STATUSES:
+        if value == valid:
+            return valid
+    raise ValueError(f"Unexpected status value: {value!r}")
 
 
 def _to_naive_utc(dt: datetime.datetime | None) -> datetime.datetime | None:
@@ -180,31 +220,50 @@ class NautilusBarIndexRepository:
             timeframe=str(r["timeframe"]),
             venue=str(r["venue"]),
             bar_type=str(r["bar_type"]),
-            year=int(r["year"]),  # type: ignore[arg-type]
-            month=int(r["month"]),  # type: ignore[arg-type]
-            status=str(r["status"]),  # type: ignore[arg-type]
+            year=_as_int(r["year"], "year"),
+            month=_as_int(r["month"], "month"),
+            status=_as_status(r["status"]),
             source_file_path=str(r["source_file_path"]),
-            source_audited_at=_to_naive_local(r["source_audited_at"]),  # type: ignore[arg-type]
+            source_audited_at=_to_naive_local(
+                _as_optional_datetime(r["source_audited_at"], "source_audited_at")
+            ),
             catalog_file_path=(
-                str(r["catalog_file_path"]) if r["catalog_file_path"] is not None else None
+                str(r["catalog_file_path"])
+                if r["catalog_file_path"] is not None
+                else None
             ),
-            raw_bar_count=(
-                int(r["raw_bar_count"]) if r["raw_bar_count"] is not None else None  # type: ignore[arg-type]
+            raw_bar_count=_as_optional_int(r["raw_bar_count"], "raw_bar_count"),
+            raw_first_bar_at=_to_naive_utc(
+                _as_optional_datetime(r["raw_first_bar_at"], "raw_first_bar_at")
             ),
-            raw_first_bar_at=_to_naive_utc(r["raw_first_bar_at"]),  # type: ignore[arg-type]
-            raw_last_bar_at=_to_naive_utc(r["raw_last_bar_at"]),  # type: ignore[arg-type]
-            catalog_bar_count=(
-                int(r["catalog_bar_count"]) if r["catalog_bar_count"] is not None else None  # type: ignore[arg-type]
+            raw_last_bar_at=_to_naive_utc(
+                _as_optional_datetime(r["raw_last_bar_at"], "raw_last_bar_at")
             ),
-            catalog_first_bar_at=_to_naive_utc(r["catalog_first_bar_at"]),  # type: ignore[arg-type]
-            catalog_last_bar_at=_to_naive_utc(r["catalog_last_bar_at"]),  # type: ignore[arg-type]
+            catalog_bar_count=_as_optional_int(
+                r["catalog_bar_count"], "catalog_bar_count"
+            ),
+            catalog_first_bar_at=_to_naive_utc(
+                _as_optional_datetime(
+                    r["catalog_first_bar_at"], "catalog_first_bar_at"
+                )
+            ),
+            catalog_last_bar_at=_to_naive_utc(
+                _as_optional_datetime(r["catalog_last_bar_at"], "catalog_last_bar_at")
+            ),
             mismatch_reason=(
                 str(r["mismatch_reason"]) if r["mismatch_reason"] is not None else None
             ),
             error_message=(
                 str(r["error_message"]) if r["error_message"] is not None else None
             ),
-            audited_at=_to_naive_local(r["audited_at"]),  # type: ignore[arg-type]
-            transformed_at=_to_naive_local(r["transformed_at"]),  # type: ignore[arg-type]
-            updated_at=_to_naive_local(r["updated_at"]) or datetime.datetime.now(),  # type: ignore[arg-type]
+            audited_at=_to_naive_local(
+                _as_optional_datetime(r["audited_at"], "audited_at")
+            ),
+            transformed_at=_to_naive_local(
+                _as_optional_datetime(r["transformed_at"], "transformed_at")
+            ),
+            updated_at=(
+                _to_naive_local(_as_optional_datetime(r["updated_at"], "updated_at"))
+                or datetime.datetime.now()
+            ),
         )

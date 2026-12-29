@@ -41,9 +41,6 @@ class IntradayShortPeriodIndicator(CustomIndicator):
         return self._data
 
     def _update_data(self):
-        data = {}
-        for n, f in self.fields.items():
-            data[n] = f.value
         self._data = {n: f.value for n, f in self.fields.items()}
 
     def _reset(self):

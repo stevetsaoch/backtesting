@@ -114,7 +114,7 @@ class BaseCustomActor(Actor, ABC, Generic[T_WL_CO]):
                 continue
             indi = INDICATOR_REGISTRY.get(indm.indicator_name)
             if indi is None:
-                raise Exception("Not valid indicator")
+                raise ValueError(f"Not a valid indicator: {indm.indicator_name!r}")
             bar_spec_requirement_from_fields = set(
                 [bs.bar_spec_requirement for bs in indm.field_configs]
             )
