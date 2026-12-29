@@ -63,7 +63,7 @@ python main.py --preset consolidation_and_breakout_v1 --run-id <RUN_ID> --oos-on
 
 ## Local web viewer
 
-The `gui/` package provides a read-only NiceGUI and Plotly web application. It does not require PostgreSQL.
+The `gui/` package provides a read-only NiceGUI and Plotly web application. Routes `/`, `/events`, and `/summary` do not require PostgreSQL; `/data` uses optional strictly read-only PostgreSQL with graceful offline disk fallback.
 
 - **Viewer (`/`)**: Loads bars with PyArrow (`gui/bar_loader.py`), prunes Parquet files by filename interval, decodes 128-bit fixed-point columns (`market_data/catalog_codec.py`), caches the catalog index, toggles RTH and ETH sessions in memory, accepts URL deep-links (`/?symbol=&start=&end=`), and displays US Eastern time.
 - **Events (`/events`)**: Reads per-run Parquet event streams through `EventReader` (`gui/events/` behind the `gui/event_loader.py` and `gui/events_page.py` facades). It displays opportunity funnel totals, an Orders table, an Order Lifetime timeline with linked positions, and an event payload inspector.
@@ -71,6 +71,7 @@ The `gui/` package provides a read-only NiceGUI and Plotly web application. It d
   - **Coverage & Health**: Displays a Year by Month heatmap and cached symbol or session audits.
   - **Universe Screener**: Streams multi-month pre-filters with a Filter Funnel, WebGL scatter plot, and JSON or CSV export.
   - **Symbol Inspector**: Renders OHLCV bars with pluggable VWAP, SMA, and EMA overlays, automatic prior-month warm-up, combined daily or per-session modes, and deep-links to `/`.
+- **Data Status (`/data`)**: Inspects asset metadata, raw monthly bar audit status, and transformed catalog sync status (`gui/data_status/` behind `gui/data_status_page.py`) with optional read-only Postgres, offline disk-only fallback, on-demand disk verification, and a per-symbol drill-down matrix.
 
 The viewer reads `[nautilus]` and `[market-data]` from `env/config.toml` when that file exists. Otherwise it falls back to `/Volumes/backtesting_main/catalog` and `/Volumes/backtesting_main/summary`. Override paths with `--catalog`, `--events-dir`, or `--summary-dir`.
 

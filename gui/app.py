@@ -12,6 +12,7 @@ from nicegui import run, ui
 from gui.bar_loader import filter_session_df, load_bars_df
 from gui.components.nav import apply_viewer_theme, render_top_nav
 from gui.components.plotly_chart import PlotlyChart, build_plotly_figure
+from gui.data_status_page import register_data_status_page
 from gui.discovery import filter_symbols, list_bar_types
 from gui.events_page import register_events_page
 from gui.models import AxisMode, BarTypeRef
@@ -361,3 +362,4 @@ def build_ui(settings: GuiSettings) -> None:
 
     register_events_page(settings)
     register_summary_page(settings)
+    register_data_status_page(settings)

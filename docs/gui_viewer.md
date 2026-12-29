@@ -1,10 +1,11 @@
 # NiceGUI Viewer, Events & Summary Dashboard (`launch_gui.py`, `gui/`)
 
-The `gui/` package is a read-only, Postgres-independent local web application built with **NiceGUI** and **Plotly**. It provides three pages sharing a dark theme and top navigation bar (`gui/components/nav.py`):
+The `gui/` package is a read-only local web application built with **NiceGUI** and **Plotly**. Routes `/`, `/events`, and `/summary` are 100% Postgres-independent; `/data` uses an optional strictly read-only Postgres connection with graceful offline disk fallback. The four pages share the **Precision Observatory** dark theme (`gui/components/nav.py` + `gui/components/ui_helpers.py`):
 
 1. **`/`: Candle & Volume Viewer**: inspects OHLCV candlesticks and volume directly from a Nautilus `ParquetDataCatalog` (supports URL deep-links `/?symbol=<SYM>&start=<YYYY-MM-DD>&end=<YYYY-MM-DD>`).
 2. **`/events`: Run Review Dashboard**: inspects backtesting event streams, opportunity funnel totals, order summaries, and connected order-to-position lifetime timelines.
 3. **`/summary`: Market Data Summary & Universe Sandbox**: inspects `1Day` and `1Hour` ET summary Parquet files across three tabs: **Coverage & Health** (Year × Month heatmap + cached symbol/session audit), **Universe Screener** (streaming multi-month coarse pre-filter sandbox with Filter Funnel, WebGL Pass/Fail scatter, and JSON/CSV export), and **Symbol Inspector** (OHLCV + pluggable VWAP/SMA/EMA overlays with automatic prior-month warm-up, Combined Daily vs. Per-Session mode, switchable sub-panes, and deep-link to `/`).
+4. **`/data`: Assets & Data File Status**: inspects `market_data.assets`, `market_data.symbol_audit_state`, `market_data.bar_index`, and `market_data.nautilus_bar_index` via optional read-only Postgres (`default_transaction_read_only=on`, 2s timeout) with graceful **DB Offline (Disk Only)** fallback and on-demand disk verification. Includes **Assets**, **Raw Files**, and **Catalog Files** tabs plus a per-symbol drill-down matrix dialog.
 
 ---
 
@@ -79,7 +80,7 @@ python launch_gui.py \
 ```
 
 ## Design Invariants
-- **Read-only & Postgres-free**: none of the pages require a running database.
+- **Read-only & offline-resilient**: `/`, `/events`, and `/summary` require no database. `/data` uses strictly read-only optional Postgres (`default_transaction_read_only=on`) and falls back gracefully to a disk-only inventory banner when Postgres is unreachable or `env/config.toml` is missing. Disk existence verification on `/data` is strictly on-demand.
 - **Non-blocking UI**: disk I/O, PyArrow loads, and streaming screener aggregations stay off the NiceGUI event loop via `nicegui.run.io_bound` (see `gui/AGENTS.md`).
 - **In-memory toggles**: `RTH ↔ ETH` and `Compact ↔ Calendar` x-axis switching on `/` and `/summary`, plus Screener threshold tweaks on `/summary`, operate strictly in memory with zero disk I/O. `Compact` (default) uses a gapless bar-slot axis (collapsing weekends, holidays, closed hours, and absent bars); `Calendar` switches back to a wall-clock date axis for gap auditing.
 - **Expandable Summary Layer**: `summary/{1Day,1Hour}` stays pure OHLCV; custom indicators plug into `gui/summary_indicators.py`, custom screener rules plug into `ScreenerFilterSpec.extra_rules`, and optional pre-computed sidecar files (`summary/indicators_<timeframe>/YYYY-MM.parquet`) auto-join on `(symbol, date, session)` / `(symbol, started_at_et, session)`.

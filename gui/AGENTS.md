@@ -18,7 +18,8 @@ These rules apply in addition to the root `AGENTS.md` when working inside `gui/`
 - Do not embed raw data-loading or heavy computation logic directly inside NiceGUI button/callback lambdas.
 
 ## 3. Defensive Config & Independence
-- Keep `gui/` read-only and independent of Postgres.
+- Keep `gui/` read-only. Routes `/`, `/events`, and `/summary` must remain 100% independent of Postgres.
+- **Narrow exception (`/data` only):** The Assets & Data File Status page (`/data`) may open strictly read-only Postgres connections (`options="-c default_transaction_read_only=on"`, short 2s `connect_timeout`) using optional `[database.postgres]` settings from `env/config.toml`, and must degrade gracefully to a **DB Offline (Disk Only)** fallback banner when Postgres is unreachable or unconfigured.
 - Preserve defensive settings loading in `gui/settings.py`: the viewer must remain launchable via CLI overrides even when `./env/config.toml` is absent.
 
 ## 4. UI & Plotly Consistency

@@ -396,3 +396,161 @@ class ScreenerResult(BaseModel):
     rows: list[ScreenerSymbolRow] = Field(default_factory=list)
     funnel: list[ScreenerFunnelStage] = Field(default_factory=list)
     available_extra_metrics: list[str] = Field(default_factory=list)
+
+
+# -------------------- Assets & Data File Status (/data) --------------------
+
+DataStatusSource = Literal["postgres_live", "offline_disk"]
+RawAuditStatus = Literal["audited", "checked_only", "unknown"]
+TransformSyncStatus = Literal[
+    "up_to_date",
+    "stale",
+    "not_transformed",
+    "failed",
+    "missing_raw",
+    "skipped_empty",
+    "pending_audit",
+]
+CatalogIndexStatus = Literal[
+    "transformed",
+    "audited_match",
+    "replaced",
+    "failed",
+    "skipped_empty",
+    "missing_raw",
+]
+DiskCheckStatus = Literal["unchecked", "present", "missing"]
+
+
+class AssetStatusRow(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    asset_id: str | None = None
+    symbol: str
+    name: str | None = None
+    exchange: str = "—"
+    asset_class: str = "—"
+    asset_status: str = "unknown"
+    timeframe: str
+    last_checked_at: str | None = None
+    last_audited_at: str | None = None
+    has_no_data: bool = False
+    is_inactive_complete: bool = False
+    raw_total_months: int = Field(default=0, ge=0)
+    raw_audited_months: int = Field(default=0, ge=0)
+    raw_checked_only_months: int = Field(default=0, ge=0)
+    catalog_up_to_date_months: int = Field(default=0, ge=0)
+    catalog_stale_months: int = Field(default=0, ge=0)
+    catalog_not_transformed_months: int = Field(default=0, ge=0)
+    catalog_failed_months: int = Field(default=0, ge=0)
+    catalog_missing_raw_months: int = Field(default=0, ge=0)
+    first_ym: str | None = None
+    last_ym: str | None = None
+
+
+class RawFileStatusRow(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    timeframe: str
+    year: int = Field(ge=1900, le=2200)
+    month: int = Field(ge=1, le=12)
+    ym_label: str
+    file_path: str
+    is_checked: bool = False
+    checked_at: str | None = None
+    is_audited: bool = False
+    audited_at: str | None = None
+    audit_status: RawAuditStatus = "unknown"
+    transform_status: TransformSyncStatus = "pending_audit"
+    catalog_status: CatalogIndexStatus | None = None
+    source_audited_at: str | None = None
+    transformed_at: str | None = None
+    disk_status: DiskCheckStatus = "unchecked"
+
+
+class CatalogFileStatusRow(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    timeframe: str
+    venue: str
+    bar_type: str
+    year: int = Field(ge=1900, le=2200)
+    month: int = Field(ge=1, le=12)
+    ym_label: str
+    status: CatalogIndexStatus
+    sync_status: TransformSyncStatus
+    source_file_path: str
+    source_audited_at: str | None = None
+    raw_audited_at: str | None = None
+    catalog_file_path: str | None = None
+    raw_bar_count: int | None = None
+    catalog_bar_count: int | None = None
+    bar_count_delta: int | None = None
+    raw_first_bar_at: str | None = None
+    raw_last_bar_at: str | None = None
+    catalog_first_bar_at: str | None = None
+    catalog_last_bar_at: str | None = None
+    timestamps_match: bool | None = None
+    mismatch_reason: str | None = None
+    error_message: str | None = None
+    audited_at: str | None = None
+    transformed_at: str | None = None
+    updated_at: str | None = None
+    disk_status: DiskCheckStatus = "unchecked"
+
+
+class SymbolMonthMatrixCell(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    timeframe: str
+    year: int = Field(ge=1900, le=2200)
+    month: int = Field(ge=1, le=12)
+    ym_label: str
+    raw_audit_status: RawAuditStatus
+    transform_status: TransformSyncStatus
+    raw_file_path: str | None = None
+    catalog_file_path: str | None = None
+    raw_disk_status: DiskCheckStatus = "unchecked"
+    catalog_disk_status: DiskCheckStatus = "unchecked"
+    error_message: str | None = None
+    mismatch_reason: str | None = None
+
+
+class DataStatusSummary(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    total_assets: int = Field(default=0, ge=0)
+    active_assets: int = Field(default=0, ge=0)
+    inactive_assets: int = Field(default=0, ge=0)
+    raw_total_files: int = Field(default=0, ge=0)
+    raw_audited_files: int = Field(default=0, ge=0)
+    raw_checked_only_files: int = Field(default=0, ge=0)
+    catalog_total_files: int = Field(default=0, ge=0)
+    catalog_verified_files: int = Field(default=0, ge=0)
+    pending_transform_files: int = Field(default=0, ge=0)
+    stale_transform_files: int = Field(default=0, ge=0)
+    error_files: int = Field(default=0, ge=0)
+    disk_raw_symbol_dirs: int = Field(default=0, ge=0)
+    disk_catalog_bar_types: int = Field(default=0, ge=0)
+    disk_catalog_parquet_files: int = Field(default=0, ge=0)
+
+
+class DataStatusSnapshot(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source: DataStatusSource
+    timeframe: str
+    available_timeframes: list[str] = Field(default_factory=list)
+    available_exchanges: list[str] = Field(default_factory=list)
+    available_years: list[int] = Field(default_factory=list)
+    summary: DataStatusSummary = Field(default_factory=DataStatusSummary)
+    assets: list[AssetStatusRow] = Field(default_factory=list)
+    raw_files: list[RawFileStatusRow] = Field(default_factory=list)
+    catalog_files: list[CatalogFileStatusRow] = Field(default_factory=list)
+    status_message: str = ""
+    loaded_at: str = ""
+    offline_reason: str | None = None
+
