@@ -38,6 +38,7 @@ class OrderState(str, enum.Enum):
     CREATED = "created"
     ACCEPTED = "accepted"
     SUBMITTED = "submitted"
+    PARTIALLY_FILLED = "partially_filled"
     CANCELED = "canceled"
     FILLED = "filled"
     REJECTED = "rejected"
@@ -453,8 +454,11 @@ class OrderTicketManager:
         is_partial: bool = False,
     ):
         ticket = self._books[client_order_id]
-        ticket.order_state = OrderState.FILLED
-        ticket.order_filled_at = datetime
+        if is_partial:
+            ticket.order_state = OrderState.PARTIALLY_FILLED
+        else:
+            ticket.order_state = OrderState.FILLED
+            ticket.order_filled_at = datetime
 
         px = last_px if last_px is not None else Decimal("0")
         qty = last_qty if last_qty is not None else Decimal("0")
@@ -652,6 +656,8 @@ class OrderTicketManager:
                 if v.instrument_id != bar.bar_type.instrument_id:
                     continue
                 if v.position_id is None:
+                    continue
+                if v.position_state != PositionState.OPENED:
                     continue
                 if v.order_role != OrderRole.PARENT:
                     continue

@@ -6,13 +6,17 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 
 from nautilus_trader.model.enums import OrderSide, PositionSide
-from nautilus_trader.core.datetime import unix_nanos_to_dt
-from nautilus_trader.model import InstrumentId, ClientOrderId, Bar, BarType
+from nautilus_trader.model import InstrumentId, ClientOrderId, Bar
 
 
 from trading_rule.schemas import TradingRule
 from market_data.provider.calendar import NY_TZ, TradingCalendarService, utc_to_ny_time
 from protocols.provider import ClockProvider, CacheInfoProvider
+from order.helpers import (
+    get_intraday_realized_profit,
+    get_intraday_unrealized_profit,
+    get_last_bar,
+)
 from order.order import OrderTicket
 from event.manager import EventManager
 from event.schemas import (
@@ -272,38 +276,22 @@ class ORBLongOrderValidator(OrderValidator):
             return True
 
     def _get_intraday_realized_profit(self) -> Decimal:
-        total = Decimal("0")
         date = self._clock_provider.utc_now().date()
-        for position in self._cache_info_provider.positions_closed():
-            if position.ts_closed is not None:
-                closed_dt = unix_nanos_to_dt(position.ts_closed)
-                if closed_dt.date() == date:
-                    total += position.realized_pnl.as_decimal()
-        return total
+        return get_intraday_realized_profit(self._cache_info_provider, date)
 
     def _get_intraday_unrealized_profit(self, instrument_id: InstrumentId) -> Decimal:
-        total = Decimal("0")
         date = self._clock_provider.utc_now().date()
-        open_positions = self._cache_info_provider.positions_open(
-            side=self._position_side
+        return get_intraday_unrealized_profit(
+            self._cache_info_provider,
+            self._trading_rule,
+            self._position_side,
+            date,
         )
-        for p in open_positions:
-            if unix_nanos_to_dt(p.ts_opened).date() == date:
-                latest_bar = self._get_last_bar(p.instrument_id)
-                if latest_bar is None:
-                    continue
-                pnl = p.unrealized_pnl(latest_bar.low)
-                total += pnl.as_decimal()
-        return total
 
     def _get_last_bar(self, instrument_id: InstrumentId) -> Bar | None:
-        bar_type = BarType.from_str(
-            f"{str(instrument_id)}-{self._trading_rule.order_rule.trading_bar_type}"
+        return get_last_bar(
+            self._cache_info_provider, self._trading_rule, instrument_id
         )
-        bars = self._cache_info_provider.bars(bar_type)
-        if not bars:
-            return None
-        return bars[0]
 
     def pre_order_validate(self, instrument_ids: list[InstrumentId]):
         ts = self._clock_provider.utc_now().replace(tzinfo=None)

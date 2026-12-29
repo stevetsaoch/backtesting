@@ -3,11 +3,10 @@ from decimal import Decimal
 from pydantic import BaseModel
 from abc import ABC, abstractmethod
 
-from nautilus_trader.model import InstrumentId, BarType, Bar
+from nautilus_trader.model import InstrumentId, Bar
 from nautilus_trader.model.orders import Order
 from nautilus_trader.model.enums import OrderSide, OrderType, TimeInForce, PositionSide
 from nautilus_trader.model.objects import Quantity
-from nautilus_trader.core.datetime import unix_nanos_to_dt
 
 from watchlist.interfaces import (
     T_WL_CO,
@@ -17,6 +16,11 @@ from protocols.provider import (
     ClockProvider,
     OrderFactoryMethodProvider,
     CacheInfoProvider,
+)
+from order.helpers import (
+    get_intraday_realized_profit,
+    get_intraday_unrealized_profit,
+    get_last_bar,
 )
 from order.order import OrderTicket, OrderState, OrderRole
 from market_data.provider.calendar import (
@@ -208,9 +212,13 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
             otg.parent.order_state = OrderState.CREATED
             otg.parent.order_created_at = created_ts
 
-    def _calculate_quantity(self, instrument_id: InstrumentId) -> Quantity:
+    def _calculate_quantity(self, instrument_id: InstrumentId) -> Quantity | None:
         bar = self._get_last_bar(instrument_id)
+        if bar is None:
+            return None
         target_price = bar.close.as_decimal()
+        if target_price <= Decimal("0"):
+            return None
 
         sl_price = (
             self._get_intraday_low(instrument_id)
@@ -218,7 +226,7 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         )
         risk = bar.close.as_decimal() - sl_price
         if risk <= Decimal(str(0.0)):
-            return
+            return None
         budget = self._calculate_budget(instrument_id)
         theo_qty = budget / risk
         theo_cost = bar.close.as_decimal() * theo_qty
@@ -233,10 +241,14 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         if self._is_down_sizing_trigger(instrument_id=instrument_id):
             qty = qty * self._trading_rule.order_rule.order_size_multiplier_ratio
 
+        int_qty = int(qty)
+        if int_qty <= 0:
+            return None
+
         instrument = self._cache_info_provider.instrument(instrument_id)
         if instrument is None:
             return None
-        return instrument.make_qty(int(qty))
+        return instrument.make_qty(int_qty)
 
     def _is_down_sizing_trigger(self, instrument_id: InstrumentId) -> bool:
         current_pnl = (
@@ -255,7 +267,7 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
             return False
 
     def _calculate_budget(self, instrument_id: InstrumentId) -> Decimal:
-        deployed_balance = self._get_deployed_balance(instrument_id)
+        deployed_balance = self._get_deployed_balance()
         budget = (
             Decimal(self._trading_rule.risk_rule.tradable_balance) - deployed_balance
         )
@@ -265,6 +277,8 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
 
     def _calculate_tp_price(self, instrument_id: InstrumentId) -> Decimal:
         bar = self._get_last_bar(instrument_id)
+        if bar is None:
+            raise ValueError(f"No bar available for {instrument_id}")
         price = bar.high.as_decimal() * Decimal(100)
 
         return price
@@ -277,51 +291,40 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
 
     def _calculate_entry_price(self, instrument_id: InstrumentId) -> Decimal:
         bar = self._get_last_bar(instrument_id)
+        if bar is None:
+            raise ValueError(f"No bar available for {instrument_id}")
         return bar.close.as_decimal()
 
-    def _get_deployed_balance(self, instrument_id: InstrumentId) -> Decimal:
+    def _get_deployed_balance(self) -> Decimal:
         balance_from_positions = sum(
             (
-                (Decimal(str(p.avg_px_open)) * p.quantity.as_decimal())
+                Decimal(str(p.avg_px_open)) * p.quantity.as_decimal()
                 for p in self._cache_info_provider.positions_open(
-                    side=self._position_side, instrument_id=instrument_id
+                    side=self._position_side
                 )
             ),
             start=Decimal(0),
         )
 
-        reference_bar = self._get_last_bar(instrument_id)
-        balance_from_pending_orders = sum(
-            (
-                (
-                    (
-                        (
-                            reference_bar.high.as_decimal()
-                            + reference_bar.low.as_decimal()
-                        )
-                        / Decimal(2)
-                    )
-                    * o.quantity.as_decimal()
-                )
-                for o in list(self._cache_info_provider.orders_inflight())
-                + list(
-                    self._cache_info_provider.orders_open(
-                        side=self._order_side, instrument_id=instrument_id
-                    )
-                )
-            ),
-            start=Decimal(0),
+        pending_orders = list(self._cache_info_provider.orders_inflight()) + list(
+            self._cache_info_provider.orders_open(side=self._order_side)
         )
+        balance_from_pending_orders = Decimal(0)
+        for o in pending_orders:
+            order_bar = self._get_last_bar(o.instrument_id)
+            if order_bar is None:
+                continue
+            mid_price = (
+                order_bar.high.as_decimal() + order_bar.low.as_decimal()
+            ) / Decimal(2)
+            balance_from_pending_orders += mid_price * o.quantity.as_decimal()
 
-        balance_deployed = balance_from_positions + balance_from_pending_orders
-        return balance_deployed
+        return balance_from_positions + balance_from_pending_orders
 
-    def _get_last_bar(self, instrument_id: InstrumentId) -> Bar:
-        bar_type = BarType.from_str(
-            f"{str(instrument_id)}-{self._trading_rule.order_rule.trading_bar_type}"
+    def _get_last_bar(self, instrument_id: InstrumentId) -> Bar | None:
+        return get_last_bar(
+            self._cache_info_provider, self._trading_rule, instrument_id
         )
-        bar = self._cache_info_provider.bars(bar_type)[0]
-        return bar
 
     def _get_intraday_high(self, instrument_id: InstrumentId) -> Decimal:
         return Decimal(self._info_provider.get_snapshot_intraday_high(instrument_id))
@@ -330,27 +333,17 @@ class ORBOrderTicketComposer(OrderTicketComposer[ORBWatchlistManagerInterface]):
         return Decimal(self._info_provider.get_snapshot_intraday_low(instrument_id))
 
     def _get_intraday_realized_profit(self) -> Decimal:
-        total = Decimal("0")
         date = self._clock_provider.utc_now().replace(tzinfo=None).date()
-        for position in self._cache_info_provider.positions_closed():
-            if position.ts_closed is not None:
-                closed_dt = unix_nanos_to_dt(position.ts_closed)
-                if closed_dt.date() == date:
-                    total += position.realized_pnl.as_decimal()
-        return total
+        return get_intraday_realized_profit(self._cache_info_provider, date)
 
     def _get_intraday_unrealized_profit(self, instrument_id: InstrumentId) -> Decimal:
-        total = Decimal("0")
         date = self._clock_provider.utc_now().replace(tzinfo=None).date()
-        open_positions = self._cache_info_provider.positions_open(
-            side=self._position_side
+        return get_intraday_unrealized_profit(
+            self._cache_info_provider,
+            self._trading_rule,
+            self._position_side,
+            date,
         )
-        for p in open_positions:
-            if unix_nanos_to_dt(p.ts_opened).date() == date:
-                latest_bar = self._get_last_bar(p.instrument_id)
-                pnl = p.unrealized_pnl(latest_bar.low)
-                total += pnl.as_decimal()
-        return total
 
     def _create_market_order(self, order_ticket: OrderTicket) -> Order:
         if (
