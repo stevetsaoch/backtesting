@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Protocol
 from zoneinfo import ZoneInfo
 
+from loguru import logger
+
 from market_data.schemas import MarketCalendarFields
 
 NY_TZ = ZoneInfo("America/New_York")
@@ -198,7 +200,18 @@ class TradingCalendarService:
             if len(days) >= offset:
                 return days[offset - 1]
 
-        return d + datetime.timedelta(days=offset)
+        fallback_date = d + datetime.timedelta(days=offset)
+        logger.warning(
+            "Insufficient trading calendar rows to shift {} by {} trading days "
+            "(found {} of {} needed within {} calendar days); falling back to calendar date {}",
+            d.isoformat(),
+            offset,
+            len(days),
+            abs(offset),
+            span,
+            fallback_date.isoformat(),
+        )
+        return fallback_date
 
     def resolve_et_time_utc(
         self,

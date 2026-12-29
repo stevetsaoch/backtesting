@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pandas as pd
 import pyarrow as pa
@@ -55,7 +55,7 @@ def _sanitize_dataframe_for_parquet(data: pd.DataFrame) -> pd.DataFrame:
 
 def _atomic_write_table(table: pa.Table, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid4().hex}.tmp"
     try:
         pq.write_table(table, tmp_path, compression="snappy")
         os.replace(tmp_path, path)
