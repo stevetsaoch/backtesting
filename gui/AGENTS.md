@@ -19,7 +19,7 @@ These rules apply in addition to the root `AGENTS.md` when working inside `gui/`
 
 ## 3. Defensive Config & Independence
 - Keep `gui/` read-only. Routes `/`, `/events`, and `/summary` must remain 100% independent of Postgres.
-- **Narrow exception (`/data` only):** The Assets & Data File Status page (`/data`) may open strictly read-only Postgres connections (`options="-c default_transaction_read_only=on"`, short 2s `connect_timeout`) using optional `[database.postgres]` settings from `env/config.toml`, and must degrade gracefully to a **DB Offline (Disk Only)** fallback banner when Postgres is unreachable or unconfigured.
+- **Narrow exception (`/data` only):** The Assets & Data File Status page (`/data`) may open strictly read-only Postgres connections (`options="-c default_transaction_read_only=on -c statement_timeout=10000"`, `connect_timeout=2`) using optional `[database.postgres]` settings from `env/config.toml`, using SQL-side KPI rollups, two-stage server-side pagination (`200` rows/page), lazy Raw Files loading, and async single-symbol drill-down queries. It must degrade gracefully to a 1.5s time-bounded `os.scandir` **DB Offline (Disk Only)** fallback banner when Postgres is unreachable or unconfigured.
 - Preserve defensive settings loading in `gui/settings.py`: the viewer must remain launchable via CLI overrides even when `./env/config.toml` is absent.
 
 ## 4. UI & Plotly Consistency

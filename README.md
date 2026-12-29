@@ -71,7 +71,7 @@ The `gui/` package provides a read-only NiceGUI and Plotly web application. Rout
   - **Coverage & Health**: Displays a Year by Month heatmap and cached symbol or session audits.
   - **Universe Screener**: Streams multi-month pre-filters with a Filter Funnel, WebGL scatter plot, and JSON or CSV export.
   - **Symbol Inspector**: Renders OHLCV bars with pluggable VWAP, SMA, and EMA overlays, automatic prior-month warm-up, combined daily or per-session modes, and deep-links to `/`.
-- **Data Status (`/data`)**: Inspects asset metadata, raw monthly bar audit status, and transformed catalog sync status (`gui/data_status/` behind `gui/data_status_page.py`) with optional read-only Postgres, offline disk-only fallback, on-demand disk verification, and a per-symbol drill-down matrix.
+- **Data Status (`/data`)**: Inspects asset metadata, raw monthly bar audit status, and transformed catalog sync status (`gui/data_status/` behind `gui/data_status_page.py`) via optional read-only Postgres (`connect_timeout=2s`, `statement_timeout=10000ms`), SQL-side KPI rollups, two-stage server-side pagination (`200` rows/page with `Prev`/`Next` controls), lazy Raw Files tab loading, async single-symbol drill-down queries, a 1.5s time-bounded `os.scandir` offline disk fallback, and on-demand disk verification.
 
 The viewer reads `[nautilus]` and `[market-data]` from `env/config.toml` when that file exists. Otherwise it falls back to `/Volumes/backtesting_main/catalog` and `/Volumes/backtesting_main/summary`. Override paths with `--catalog`, `--events-dir`, or `--summary-dir`.
 
