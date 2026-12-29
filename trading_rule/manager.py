@@ -43,6 +43,14 @@ class TradingRuleManager(ABC):
 
 
 class ORBTradingRuleManager(TradingRuleManager):
+    def __init__(
+        self,
+        trading_rule: TradingRule,
+        account_info_provider: AccountInfoProvider,
+    ) -> None:
+        super().__init__(trading_rule, account_info_provider)
+        self._initial_remaining_trade: Decimal = trading_rule.risk_rule.remaining_trade
+
     def update_remaining_trade(self, size: int) -> None:
         self._trading_rule.risk_rule.remaining_trade -= Decimal(size)
 
@@ -94,4 +102,4 @@ class ORBTradingRuleManager(TradingRuleManager):
         self._trading_rule.risk_rule.risk_value_minimum = (
             last_balance * self._trading_rule.risk_rule.risk_value_ratio_minimum
         )
-        self._trading_rule.risk_rule.remaining_trade = open_pos_max
+        self._trading_rule.risk_rule.remaining_trade = self._initial_remaining_trade
