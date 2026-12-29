@@ -297,41 +297,41 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         pass
 
     def on_order_submitted(self, event: OrderSubmitted):
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_order_submitted(
-            event.client_order_id, datetime
+            event.client_order_id, event_dt
         )
 
     def on_order_accepted(self, event: OrderAccepted) -> None:
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_order_accepted(
             event.client_order_id,
-            datetime,
+            event_dt,
             venue_order_id=str(event.venue_order_id),
         )
 
     def on_order_rejected(self, event: OrderRejected) -> None:
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_order_rejected(
             event.client_order_id,
-            datetime,
+            event_dt,
             reason=str(event.reason) if event.reason is not None else None,
         )
 
     def on_order_canceled(self, event: OrderCanceled) -> None:
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_order_canceled(
-            event.client_order_id, datetime
+            event.client_order_id, event_dt
         )
 
     def on_order_expired(self, event: OrderExpired) -> None:
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_order_expired(
-            event.client_order_id, datetime
+            event.client_order_id, event_dt
         )
 
     def on_order_filled(self, event: OrderFilled) -> None:
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_order_filled_price_qty(
             event.client_order_id, event.last_qty, event.last_px
         )
@@ -351,7 +351,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
 
         self._order_ticket_manager.update_on_order_filled(
             event.client_order_id,
-            datetime,
+            event_dt,
             last_px=event.last_px.as_decimal(),
             last_qty=event.last_qty.as_decimal(),
             commission=(
@@ -372,10 +372,10 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
                 self.submit_order(cot.order)
 
     def on_position_opened(self, event: PositionOpened):
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_on_position_opened(
             client_order_id=event.opening_order_id,
-            datetime=datetime,
+            datetime=event_dt,
             position_id=event.position_id,
             entry_px=Decimal(str(event.avg_px_open)),
             quantity=event.quantity.as_decimal(),
@@ -389,10 +389,10 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         )
         self._trading_rule_manager.update_remaining_trade(size=1)
         self._session_trades_executed += 1
-        self._emit_account_state(datetime)
+        self._emit_account_state(event_dt)
 
     def on_position_closed(self, event: PositionClosed) -> None:
-        datetime = self.clock.utc_now().replace(tzinfo=None)
+        event_dt = self.clock.utc_now().replace(tzinfo=None)
         self._order_ticket_manager.update_position_realized_profit_and_loss(
             event.opening_order_id, event.realized_pnl
         )
@@ -401,7 +401,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         )
         self._order_ticket_manager.update_on_position_closed(
             client_order_id=event.opening_order_id,
-            datetime=datetime,
+            datetime=event_dt,
             closing_order_id=(
                 str(event.closing_order_id)
                 if event.closing_order_id is not None
@@ -418,7 +418,7 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
         )
         if realized_dec is not None:
             self._session_realized_pnl += realized_dec
-        self._emit_account_state(datetime)
+        self._emit_account_state(event_dt)
 
     def on_stop(self):
         pass

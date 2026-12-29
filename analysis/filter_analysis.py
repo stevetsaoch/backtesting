@@ -74,28 +74,38 @@ class DayTradeFilterAnalysis:
         }
 
         for s in self.symbols:
-            raw = self.data[s]
+            raw = self.data.get(s)
+            if raw is None:
+                continue
             for limit in limits:
                 picked_date = duckdb.sql(
-                    f"""
-                    select date::date as date, sum(volume * average) as indicator from raw
-                    where date::time between '{self.filter_start_time}' and '{self.filter_end_time}'
-                    and
-                    date >= '{self.data_start_date}' and date <= '{self.data_end_date}'
-                    group by date::date
-                    having  indicator >= {limit}
-                    order by date
+                    """
+                    SELECT date::DATE AS date, SUM(volume * average) AS indicator
+                    FROM raw
+                    WHERE date::TIME BETWEEN ? AND ?
+                      AND date >= ? AND date <= ?
+                    GROUP BY date::DATE
+                    HAVING indicator >= ?
+                    ORDER BY date
                     """,
+                    params=[
+                        self.filter_start_time,
+                        self.filter_end_time,
+                        self.data_start_date,
+                        self.data_end_date,
+                        float(limit),
+                    ],
                 ).fetchall()
                 for k, val in picked_date:
                     result[limit][k].extend([s])
         # fig
         fig = go.Figure()
         for limit, xy in result.items():
+            non_empty = [(k, len(s)) for k, s in xy.items() if len(s) > 0]
             fig.add_trace(
                 go.Scatter(
-                    x=[k for k in xy.keys()],
-                    y=[len(s) for s in xy.values() if len(s) > 0],
+                    x=[k for k, _ in non_empty],
+                    y=[count for _, count in non_empty],
                     mode="markers",
                     name=str(limit),
                 )
@@ -130,19 +140,29 @@ class DayTradeFilterAnalysis:
         }
 
         for s in self.symbols:
+            raw = self.data.get(s)
+            if raw is None:
+                continue
             for limit in limits:
-                raw = self.data.get(s)
                 picked_date = duckdb.sql(
-                    f"""
-
-                    SELECT date::DATE as date, (MAX(high) - MIN(low)) / ARG_MIN(open, date) as indicator FROM raw
-                    WHERE date::TIME BETWEEN '{self.filter_start_time}' AND '{self.filter_end_time}'
-                    AND
-                    date >= '{self.data_start_date}' and date <= '{self.data_end_date}'
-                    GROUP By date::DATE
-                    HAVING  indicator <= {limit}
+                    """
+                    SELECT
+                        date::DATE AS date,
+                        (MAX(high) - MIN(low)) / NULLIF(ARG_MIN(open, date), 0) AS indicator
+                    FROM raw
+                    WHERE date::TIME BETWEEN ? AND ?
+                      AND date >= ? AND date <= ?
+                    GROUP BY date::DATE
+                    HAVING indicator IS NOT NULL AND indicator <= ?
                     ORDER BY date
                     """,
+                    params=[
+                        self.filter_start_time,
+                        self.filter_end_time,
+                        self.data_start_date,
+                        self.data_end_date,
+                        float(limit),
+                    ],
                 ).fetchall()
 
                 for k, val in picked_date:
@@ -150,10 +170,11 @@ class DayTradeFilterAnalysis:
         # fig
         fig = go.Figure()
         for limit, xy in result.items():
+            non_empty = [(k, len(s)) for k, s in xy.items() if len(s) > 0]
             fig.add_trace(
                 go.Scatter(
-                    x=[k for k in xy.keys()],
-                    y=[len(s) for s in xy.values() if len(s) > 0],
+                    x=[k for k, _ in non_empty],
+                    y=[count for _, count in non_empty],
                     mode="markers",
                     name=str(limit),
                 )
@@ -189,18 +210,29 @@ class DayTradeFilterAnalysis:
         }
 
         for s in self.symbols:
+            raw = self.data.get(s)
+            if raw is None:
+                continue
             for limit in limits:
-                raw = self.data.get(s)
                 picked_date = duckdb.sql(
-                    f"""
-                    SELECT date::DATE as date,  ABS(ARG_MAX(close, date) - ARG_MIN(open, date)) / ARG_MIN(open, date) as indicator FROM raw
-                    WHERE date::TIME BETWEEN '{self.filter_start_time}' AND '{self.filter_end_time}'
-                    AND
-                    date >= '{self.data_start_date}' and date <= '{self.data_end_date}'
-                    GROUP By date::DATE
-                    HAVING  indicator <= {limit}
+                    """
+                    SELECT
+                        date::DATE AS date,
+                        ABS(ARG_MAX(close, date) - ARG_MIN(open, date)) / NULLIF(ARG_MIN(open, date), 0) AS indicator
+                    FROM raw
+                    WHERE date::TIME BETWEEN ? AND ?
+                      AND date >= ? AND date <= ?
+                    GROUP BY date::DATE
+                    HAVING indicator IS NOT NULL AND indicator <= ?
                     ORDER BY date
                     """,
+                    params=[
+                        self.filter_start_time,
+                        self.filter_end_time,
+                        self.data_start_date,
+                        self.data_end_date,
+                        float(limit),
+                    ],
                 ).fetchall()
 
                 for k, val in picked_date:
@@ -208,10 +240,11 @@ class DayTradeFilterAnalysis:
         # fig
         fig = go.Figure()
         for limit, xy in result.items():
+            non_empty = [(k, len(s)) for k, s in xy.items() if len(s) > 0]
             fig.add_trace(
                 go.Scatter(
-                    x=[k for k in xy.keys()],
-                    y=[len(s) for s in xy.values() if len(s) > 0],
+                    x=[k for k, _ in non_empty],
+                    y=[count for _, count in non_empty],
                     mode="markers",
                     name=str(limit),
                 )
@@ -247,22 +280,31 @@ class DayTradeFilterAnalysis:
         }
 
         for s in self.symbols:
+            raw = self.warmup_data.get(s)
+            if raw is None:
+                continue
             for limit in limits:
-                raw = self.warmup_data.get(s)
                 picked_date = duckdb.sql(
-                    f"""
+                    """
                     SELECT * FROM (
-                    SELECT 
-                        date,
-                        (open - LAG(close, 1) OVER (ORDER BY date))/ open AS indicator
-                    FROM raw
-                    WHERE date >= '{self.warmup_data_start_date}' and date <= '{self.data_end_date}'
+                        SELECT
+                            date,
+                            (open - LAG(close, 1) OVER (ORDER BY date)) / NULLIF(open, 0) AS indicator
+                        FROM raw
+                        WHERE date >= ? AND date <= ?
                     )
-                    WHERE indicator <= {limit} 
-                    AND 
-                    date >= '{self.data_start_date}' and date <= '{self.data_end_date}'
+                    WHERE indicator IS NOT NULL
+                      AND indicator <= ?
+                      AND date >= ? AND date <= ?
                     ORDER BY date
                     """,
+                    params=[
+                        self.warmup_data_start_date,
+                        self.data_end_date,
+                        float(limit),
+                        self.data_start_date,
+                        self.data_end_date,
+                    ],
                 ).fetchall()
 
                 for k, val in picked_date:
@@ -270,10 +312,11 @@ class DayTradeFilterAnalysis:
         # fig
         fig = go.Figure()
         for limit, xy in result.items():
+            non_empty = [(k, len(s)) for k, s in xy.items() if len(s) > 0]
             fig.add_trace(
                 go.Scatter(
-                    x=[k for k in xy.keys()],
-                    y=[len(s) for s in xy.values() if len(s) > 0],
+                    x=[k for k, _ in non_empty],
+                    y=[count for _, count in non_empty],
                     mode="markers",
                     name=str(limit),
                 )
