@@ -130,7 +130,7 @@ class EventsTabPanel:
                     f'dense flat dark virtual-scroll '
                     f':rows-per-page-options="{ROWS_PER_PAGE_OPTIONS}"'
                 )
-                .classes("w-full cursor-pointer")
+                .classes("data-table w-full cursor-pointer")
             )
             self.table.add_slot(
                 "body-cell-event_type",

@@ -29,10 +29,8 @@ class OrderLifetimePanel:
 
         with ui.card().classes("viewer-card w-full p-3 gap-2"):
             self.header = ui.column().classes("w-full gap-1")
-            self.position_card = (
-                ui.column()
-                .classes("w-full rounded px-3 py-2 gap-1")
-                .style("background-color: #131722; border: 1px solid #303647;")
+            self.position_card = ui.column().classes(
+                "inset-well w-full px-3 py-2 gap-1"
             )
             self.position_card.set_visibility(False)
             self.plot = ui.plotly(build_order_lifetime_figure(None)).classes("w-full")
@@ -44,7 +42,7 @@ class OrderLifetimePanel:
                     pagination={"rowsPerPage": 0},
                 )
                 .props("dense flat dark hide-bottom")
-                .classes("w-full cursor-pointer")
+                .classes("data-table w-full cursor-pointer")
             )
             self.steps_table.add_slot(
                 "body-cell-status_label",
@@ -112,7 +110,9 @@ class OrderLifetimePanel:
                         "Trace Order in Events",
                         icon="filter_alt",
                         on_click=_trace_this_order,
-                    ).props("dense outline no-caps size=sm color=primary")
+                    ).props("dense outline no-caps size=sm color=primary").classes(
+                        "btn-icon-left hit-expand"
+                    )
 
                     if order.trade_id:
                         def _trace_this_trade(tid: str = order.trade_id) -> None:
@@ -122,7 +122,9 @@ class OrderLifetimePanel:
                             "Trace Trade in Events",
                             icon="account_tree",
                             on_click=_trace_this_trade,
-                        ).props("dense outline no-caps size=sm color=teal-5")
+                        ).props("dense outline no-caps size=sm color=teal-5").classes(
+                            "btn-icon-left hit-expand"
+                        )
 
     def _render_position_card(
         self,
@@ -188,7 +190,9 @@ class OrderLifetimePanel:
                             "View Opening Order",
                             icon="login",
                             on_click=_jump_open,
-                        ).props("dense outline no-caps size=sm color=teal-5")
+                        ).props("dense outline no-caps size=sm color=teal-5").classes(
+                            "btn-icon-left hit-expand"
+                        )
 
                     if (
                         pos.closing_order_id
@@ -203,7 +207,9 @@ class OrderLifetimePanel:
                             "View Closing Order",
                             icon="logout",
                             on_click=_jump_close,
-                        ).props("dense outline no-caps size=sm color=orange-5")
+                        ).props("dense outline no-caps size=sm color=orange-5").classes(
+                            "btn-icon-left hit-expand"
+                        )
 
                     def _trace_pos(pid: str = pos.position_id) -> None:
                         self._on_trace(TraceFilter(field="position_id", value=pid))
@@ -212,7 +218,9 @@ class OrderLifetimePanel:
                         "Trace Position in Events",
                         icon="timeline",
                         on_click=_trace_pos,
-                    ).props("dense outline no-caps size=sm color=purple-4")
+                    ).props("dense outline no-caps size=sm color=purple-4").classes(
+                        "btn-icon-left hit-expand"
+                    )
 
     def render(self) -> None:
         """Render the currently selected order lifetime and connected position details."""

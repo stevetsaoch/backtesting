@@ -8,38 +8,50 @@ from collections.abc import Sequence
 import plotly.graph_objects as go
 
 from gui.components.plotly_chart import BG_COLOR, GRID_COLOR, TEXT_COLOR
+from gui.components.ui_helpers import (
+    ACCENT_AMBER,
+    ACCENT_CYAN,
+    ACCENT_ROSE,
+    ACCENT_TEAL,
+    ACCENT_VIOLET,
+    FONT_MONO,
+    FONT_SANS,
+    SURFACE_CARD,
+    SURFACE_HOVER,
+    TEXT_SECONDARY,
+)
 from gui.event_loader import ET_TZ, format_duration
 from gui.models import OrderSummary, TradePositionSpan
 
-PANEL_BG_COLOR = "#181c27"
+PANEL_BG_COLOR = SURFACE_CARD
 
 STEP_COLORS: dict[str, str] = {
     "order_created": "#90a4ae",
-    "order_submitted": "#42a5f5",
-    "order_accepted": "#26c6da",
-    "order_partially_filled": "#ffa726",
-    "order_filled": "#26a69a",
-    "order_canceled": "#ff7043",
-    "order_rejected": "#ef5350",
-    "order_expired": "#ef5350",
-    "position_opened": "#ab47bc",
-    "position_closed": "#26a69a",
+    "order_submitted": ACCENT_CYAN,
+    "order_accepted": "#22d3ee",
+    "order_partially_filled": ACCENT_AMBER,
+    "order_filled": ACCENT_TEAL,
+    "order_canceled": "#fb923c",
+    "order_rejected": ACCENT_ROSE,
+    "order_expired": ACCENT_ROSE,
+    "position_opened": ACCENT_VIOLET,
+    "position_closed": ACCENT_TEAL,
 }
 
 STATUS_LINE_COLORS: dict[str, str] = {
     "CREATED": "#90a4ae",
-    "SUBMITTED": "#42a5f5",
-    "ACCEPTED": "#26c6da",
-    "PARTIALLY_FILLED": "#ffa726",
-    "FILLED": "#26a69a",
-    "CANCELED": "#ff7043",
-    "REJECTED": "#ef5350",
-    "EXPIRED": "#ef5350",
+    "SUBMITTED": ACCENT_CYAN,
+    "ACCEPTED": "#22d3ee",
+    "PARTIALLY_FILLED": ACCENT_AMBER,
+    "FILLED": ACCENT_TEAL,
+    "CANCELED": "#fb923c",
+    "REJECTED": ACCENT_ROSE,
+    "EXPIRED": ACCENT_ROSE,
 }
 
-POSITION_COLOR = "#ab47bc"
-POSITION_WIN_COLOR = "#26a69a"
-POSITION_LOSS_COLOR = "#ef5350"
+POSITION_COLOR = ACCENT_VIOLET
+POSITION_WIN_COLOR = ACCENT_TEAL
+POSITION_LOSS_COLOR = ACCENT_ROSE
 CONNECTOR_COLOR = "#90a4ae"
 
 
@@ -73,7 +85,7 @@ def _empty_lifetime_figure(message: str, *, height: int) -> go.Figure:
         template="plotly_dark",
         paper_bgcolor=PANEL_BG_COLOR,
         plot_bgcolor=PANEL_BG_COLOR,
-        font=dict(color=TEXT_COLOR),
+        font=dict(color=TEXT_COLOR, family=FONT_SANS),
         height=height,
         margin=dict(l=16, r=16, t=16, b=16),
         annotations=[
@@ -84,7 +96,7 @@ def _empty_lifetime_figure(message: str, *, height: int) -> go.Figure:
                 xref="paper",
                 yref="paper",
                 showarrow=False,
-                font=dict(size=13, color="#8b949e"),
+                font=dict(size=13, color=TEXT_SECONDARY, family=FONT_SANS),
             )
         ],
         xaxis=dict(visible=False),
@@ -446,7 +458,12 @@ def build_order_lifetime_figure(
         template="plotly_dark",
         paper_bgcolor=PANEL_BG_COLOR,
         plot_bgcolor=PANEL_BG_COLOR,
-        font=dict(color=TEXT_COLOR, size=11),
+        font=dict(color=TEXT_COLOR, size=11, family=FONT_SANS),
+        hoverlabel=dict(
+            bgcolor=SURFACE_HOVER,
+            bordercolor="rgba(255, 255, 255, 0.14)",
+            font=dict(color=TEXT_COLOR, size=11, family=FONT_MONO),
+        ),
         height=computed_height,
         margin=dict(l=185 if show_trade_group else 165, r=40, t=48, b=48),
         annotations=annotations,
@@ -454,7 +471,7 @@ def build_order_lifetime_figure(
             range=[x_start, x_end],
             gridcolor=GRID_COLOR,
             zeroline=False,
-            title=dict(text="Time (ET)", font=dict(size=11, color="#8b949e")),
+            title=dict(text="Time (ET)", font=dict(size=11, color=TEXT_SECONDARY)),
         ),
         yaxis=dict(
             categoryorder="array",

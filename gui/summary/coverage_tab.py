@@ -12,6 +12,7 @@ from nicegui import run, ui
 
 from gui.components.plotly_chart import PlotlyChart
 from gui.components.summary_charts import build_coverage_heatmap_figure
+from gui.components.ui_helpers import render_kpi_card
 from gui.models import SUMMARY_SESSIONS
 from gui.summary.discovery import inspect_all_summary_months, inspect_summary_month
 from gui.summary.page_state import COVERAGE_TABLE_COLUMNS, SummaryPageState, fmt_size
@@ -35,6 +36,8 @@ def build_coverage_tab(
     coverage_chart: PlotlyChart
     coverage_detail_card: ui.row
     coverage_table: ui.table
+    scan_all_btn: ui.button
+    scan_spinner: ui.spinner
 
     def refresh_detail_banner() -> None:
         coverage_detail_card.clear()
@@ -71,7 +74,7 @@ def build_coverage_tab(
                 "Open in Screener",
                 icon="filter_alt",
                 on_click=_open_selected,
-            ).props("dense no-caps color=primary size=sm")
+            ).props("dense no-caps color=primary size=sm").classes("btn-icon-left hit-expand")
 
     def refresh_views() -> None:
         tf_metas = state.months_for_current_tf()
@@ -89,18 +92,16 @@ def build_coverage_tab(
 
         coverage_kpi_row.clear()
         with coverage_kpi_row:
-            kpis = [
-                ("Timeframe", state.timeframe, "text-teal-4"),
-                ("Months Built", f"{len(tf_metas):,}", "text-grey-2"),
-                ("Year Span", year_span, "text-grey-2"),
-                ("Total Rows", f"{total_rows:,}", "text-grey-2"),
-                ("Disk Footprint", fmt_size(total_bytes), "text-grey-2"),
-                ("Deep-Inspected", f"{inspected_count}/{len(tf_metas)}", "text-grey-4"),
-            ]
-            for label, val, cls in kpis:
-                with ui.row().classes("items-baseline gap-1"):
-                    ui.label(f"{label}:").classes("text-caption text-grey-5")
-                    ui.label(val).classes(f"text-caption font-mono {cls}")
+            render_kpi_card("Timeframe", state.timeframe, tone="teal")
+            render_kpi_card("Months Built", f"{len(tf_metas):,}", tone="neutral")
+            render_kpi_card("Year Span", year_span, tone="neutral")
+            render_kpi_card("Total Rows", f"{total_rows:,}", tone="neutral")
+            render_kpi_card("Disk Footprint", fmt_size(total_bytes), tone="cyan")
+            render_kpi_card(
+                "Deep-Inspected",
+                f"{inspected_count}/{len(tf_metas)}",
+                tone="teal" if tf_metas and inspected_count == len(tf_metas) else "slate",
+            )
 
         coverage_chart.update(
             build_coverage_heatmap_figure(
@@ -164,6 +165,8 @@ def build_coverage_tab(
         if not tf_metas:
             ui.notify("No summary files available to scan.", type="warning")
             return
+        scan_all_btn.disable()
+        scan_spinner.set_visibility(True)
         set_status(f"Deep-scanning {len(tf_metas)} {state.timeframe} files...")
         t0 = time.perf_counter()
         try:
@@ -178,12 +181,13 @@ def build_coverage_tab(
             logger.exception("Deep scan all failed")
             set_status(f"Deep scan failed: {exc}")
             ui.notify(f"Deep scan failed: {exc}", type="negative")
+        finally:
+            scan_all_btn.enable()
+            scan_spinner.set_visibility(False)
 
-    coverage_kpi_row = ui.row().classes(
-        "viewer-card w-full px-3 py-1.5 items-center gap-4 wrap"
-    )
+    coverage_kpi_row = ui.row().classes("w-full gap-2.5 wrap")
 
-    with ui.card().classes("viewer-card w-full p-2"):
+    with ui.card().classes("viewer-card w-full p-2.5"):
         with ui.row().classes("w-full items-center justify-between mb-1"):
             ui.label("Year × Month Coverage Matrix").classes(
                 "text-caption font-bold text-grey-3"
@@ -201,25 +205,29 @@ def build_coverage_tab(
                         refresh_views(),
                     ),
                 ).props("dense no-caps size=sm toggle-color=primary")
-                ui.button(
+                scan_all_btn = ui.button(
                     "Scan All Symbols & Sessions",
                     icon="manage_search",
                     on_click=scan_all_months,
-                ).props("dense outline no-caps size=sm color=secondary")
+                ).props("dense outline no-caps size=sm color=secondary").classes(
+                    "btn-icon-left hit-expand"
+                )
+                scan_spinner = ui.spinner(size="sm", color="secondary")
+                scan_spinner.set_visibility(False)
 
         coverage_chart = PlotlyChart(build_coverage_heatmap_figure([], {}, "1Day"))
 
     coverage_detail_card = ui.row().classes(
-        "viewer-card w-full px-3 py-2 items-center gap-4 wrap"
+        "inset-well w-full px-3 py-2 items-center gap-4 wrap"
     )
 
-    with ui.card().classes("viewer-card w-full p-2"):
+    with ui.card().classes("viewer-card w-full p-2.5"):
         coverage_table = ui.table(
             columns=COVERAGE_TABLE_COLUMNS,
             rows=[],
             row_key="month_key",
             pagination={"rowsPerPage": 12, "sortBy": "month_key", "descending": True},
-        ).classes("w-full").props("dense flat bordered dark")
+        ).classes("data-table w-full cursor-pointer").props("dense flat dark virtual-scroll")
 
         async def on_coverage_row_click(e: Any) -> None:
             row = e.args[1] if isinstance(e.args, list) and len(e.args) > 1 else None

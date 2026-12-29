@@ -43,6 +43,8 @@ def build_inspector_tab(
     inspector_kpi_row: ui.row
     inspector_chart: PlotlyChart
     inspector_table: ui.table
+    load_btn: ui.button
+    load_spinner: ui.spinner
     deep_link_btn: ui.button
 
     def apply_symbol_filter(query: str) -> None:
@@ -202,6 +204,8 @@ def build_inspector_tab(
             return
         state.inspector_generation += 1
         gen = state.inspector_generation
+        load_btn.disable()
+        load_spinner.set_visibility(True)
         reqs = state.build_indicator_requests()
         set_status(f"Loading {sym} ({state.timeframe})...")
         t0 = time.perf_counter()
@@ -237,6 +241,10 @@ def build_inspector_tab(
             logger.exception("Symbol inspector load failed for {}", sym)
             set_status(f"Symbol load failed: {exc}")
             ui.notify(f"Symbol load failed: {exc}", type="negative")
+        finally:
+            if gen == state.inspector_generation:
+                load_btn.enable()
+                load_spinner.set_visibility(False)
 
     async def jump_to_symbol(symbol: str) -> None:
         clean = symbol.strip().upper()
@@ -319,15 +327,18 @@ def build_inspector_tab(
                 ),
             ).props("dense no-caps toggle-color=secondary")
 
-            ui.button("Load", icon="refresh", on_click=load_symbol).props(
+            load_btn = ui.button("Load", icon="refresh", on_click=load_symbol).props(
                 "dense no-caps color=primary"
-            )
+            ).classes("btn-icon-left")
+
+            load_spinner = ui.spinner(size="sm", color="primary")
+            load_spinner.set_visibility(False)
 
             deep_link_btn = ui.button(
                 "Open in 1-Min Viewer",
                 icon="open_in_new",
                 on_click=open_in_min_viewer,
-            ).props("dense outline no-caps color=secondary")
+            ).props("dense outline no-caps color=secondary").classes("btn-icon-left")
             deep_link_btn.disable()
 
         with ui.row().classes("w-full items-center gap-3 wrap mt-2"):
@@ -350,7 +361,7 @@ def build_inspector_tab(
                 ).props("dense")
 
     inspector_kpi_row = ui.row().classes(
-        "viewer-card w-full px-3 py-1.5 items-center gap-4 wrap"
+        "inset-well w-full px-3 py-2 items-center gap-4 wrap"
     )
 
     with ui.card().classes("viewer-card w-full p-1"):
@@ -362,7 +373,7 @@ def build_inspector_tab(
             )
         )
 
-    with ui.card().classes("viewer-card w-full p-2"):
+    with ui.card().classes("viewer-card w-full p-2.5"):
         ui.label("Summary Rows (most recent 500 bars)").classes(
             "text-caption font-bold text-grey-3 mb-1"
         )
@@ -371,7 +382,7 @@ def build_inspector_tab(
             rows=[],
             row_key="_row_id",
             pagination={"rowsPerPage": 25},
-        ).classes("w-full").props("dense flat bordered dark")
+        ).classes("data-table w-full").props("dense flat dark virtual-scroll")
 
     def set_combine_visible(visible: bool) -> None:
         inspector_combine_switch.set_visibility(visible)

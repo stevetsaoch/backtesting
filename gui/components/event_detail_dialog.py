@@ -48,9 +48,9 @@ class EventDetailDialog:
                     )
                 ui.button(icon="close", on_click=self._dialog.close).props(
                     "flat round dense aria-label=\"Close event detail dialog\""
-                )
+                ).classes("hit-expand")
 
-            ui.separator().classes("bg-grey-8")
+            ui.separator().classes("hairline-divider")
 
             # Metadata block (ET + UTC timestamps)
             with ui.grid(columns=2).classes("w-full gap-x-4 gap-y-1 text-caption"):
@@ -85,9 +85,11 @@ class EventDetailDialog:
                             f"{field_name}: {id_val}",
                             icon="filter_alt",
                             on_click=_handle_trace,
-                        ).props("dense outline no-caps size=sm color=primary")
+                        ).props("dense outline no-caps size=sm color=primary").classes(
+                            "btn-icon-left hit-expand"
+                        )
 
-            ui.separator().classes("bg-grey-8")
+            ui.separator().classes("hairline-divider")
 
             # Formatted payload key/values
             ui.label("Formatted Payload").classes(
@@ -96,9 +98,7 @@ class EventDetailDialog:
             if not row.payload_fields:
                 ui.label("Empty payload.").classes("text-caption text-grey-5")
             else:
-                with ui.column().classes(
-                    "w-full gap-1 rounded p-2"
-                ).style("background-color: #131722; border: 1px solid #262b38;"):
+                with ui.column().classes("inset-well w-full gap-1 p-2.5"):
                     for key, val in row.payload_fields.items():
                         with ui.row().classes("w-full items-start gap-3 no-wrap"):
                             ui.label(f"{key}:").classes(
@@ -126,7 +126,9 @@ class EventDetailDialog:
                             "Copy JSON",
                             icon="content_copy",
                             on_click=_copy_json,
-                        ).props("dense outline no-caps size=sm")
+                        ).props("dense outline no-caps size=sm").classes(
+                            "btn-icon-left hit-expand"
+                        )
                     ui.code(row.payload_json, language="json").classes("w-full text-xs")
 
         self._dialog.open()

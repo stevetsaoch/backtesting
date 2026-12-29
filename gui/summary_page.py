@@ -48,10 +48,20 @@ def register_summary_page(settings: GuiSettings) -> None:
         tabs: ui.tabs
         start_month_select: ui.select
         end_month_select: ui.select
+        rescan_btn: ui.button
+        loading_spinner: ui.spinner
         status_label: ui.label
         coverage_ctrl: CoverageTabController
         screener_ctrl: ScreenerTabController
         inspector_ctrl: InspectorTabController
+
+        def set_loading(loading: bool) -> None:
+            if loading:
+                rescan_btn.disable()
+                loading_spinner.set_visibility(True)
+            else:
+                rescan_btn.enable()
+                loading_spinner.set_visibility(False)
 
         def set_status(text: str) -> None:
             status_label.set_text(text)
@@ -95,6 +105,7 @@ def register_summary_page(settings: GuiSettings) -> None:
         async def rescan_summary_dir() -> None:
             state.scan_generation += 1
             gen = state.scan_generation
+            set_loading(True)
             set_status(f"Scanning {state.summary_dir}...")
             t0 = time.perf_counter()
             try:
@@ -115,6 +126,9 @@ def register_summary_page(settings: GuiSettings) -> None:
                 logger.exception("Summary directory scan failed for {}", state.summary_dir)
                 set_status(f"Scan failed: {exc}")
                 ui.notify(f"Summary scan failed: {exc}", type="negative")
+            finally:
+                if gen == state.scan_generation:
+                    set_loading(False)
 
         async def on_timeframe_change(new_tf: SummaryTimeframe) -> None:
             state.timeframe = new_tf
@@ -148,18 +162,14 @@ def register_summary_page(settings: GuiSettings) -> None:
             await on_month_range_change()
 
         # -------------------- Layout --------------------
-        with ui.column().classes("w-full gap-2 p-3"):
+        with ui.column().classes("w-full gap-2.5 p-3"):
             # Shared Top Controls Bar (uniform 36px height)
-            with ui.card().classes("viewer-card w-full p-2"):
+            with ui.card().classes("viewer-card stagger-1 w-full p-2.5"):
                 with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
-                    ui.label("Summary Explorer").classes(
-                        "text-subtitle1 font-bold text-teal-4 mr-2"
-                    )
-
                     # Summary Dir popover
                     with ui.button(icon="folder_open", text="Summary Dir").props(
                         "dense outline no-caps"
-                    ):
+                    ).classes("btn-icon-left"):
                         with ui.menu().classes("p-3 viewer-card") as dir_menu:
                             ui.label("Summary Parquet Root Directory").classes(
                                 "text-caption text-grey-4"
@@ -200,20 +210,25 @@ def register_summary_page(settings: GuiSettings) -> None:
                         on_change=on_end_month_change,
                     ).props("dense outlined stack-label options-dense").classes("w-36")
 
-                    ui.button(
+                    rescan_btn = ui.button(
                         "Rescan", icon="refresh", on_click=rescan_summary_dir
-                    ).props("dense no-caps color=primary")
+                    ).props("dense no-caps color=primary").classes("btn-icon-left")
+
+                    loading_spinner = ui.spinner(size="sm", color="primary")
+                    loading_spinner.set_visibility(False)
 
             # Tabs Navigation
             with ui.tabs(
                 on_change=lambda e: setattr(state, "active_tab", e.value),
-            ).classes("w-full viewer-card px-2") as tabs:
+            ).props(
+                "dense align=left active-color=primary indicator-color=primary no-caps"
+            ).classes("w-full viewer-card stagger-2 px-2") as tabs:
                 tab_coverage = ui.tab("coverage", label="Coverage & Health", icon="grid_view")
                 ui.tab("screener", label="Universe Screener", icon="filter_alt")
                 ui.tab("inspector", label="Symbol Inspector", icon="candlestick_chart")
 
             with ui.tab_panels(tabs, value=tab_coverage).classes(
-                "w-full bg-transparent p-0"
+                "stagger-2 w-full bg-transparent p-0"
             ):
                 with ui.tab_panel("coverage").classes("p-0 w-full flex flex-col gap-2"):
                     coverage_ctrl = build_coverage_tab(
@@ -238,8 +253,8 @@ def register_summary_page(settings: GuiSettings) -> None:
 
             # Bottom Status Bar
             status_label = ui.label(f"Summary Dir: {state.summary_dir}").classes(
-                "text-caption text-grey-5"
-            )
+                "text-caption font-mono"
+            ).style("color: var(--text-muted);")
 
         # Initial lightweight footer scan
         ui.timer(0.1, rescan_summary_dir, once=True)

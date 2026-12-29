@@ -127,7 +127,7 @@ class OrdersTabPanel:
                     f'dense flat dark virtual-scroll '
                     f':rows-per-page-options="{ROWS_PER_PAGE_OPTIONS}"'
                 )
-                .classes("w-full cursor-pointer")
+                .classes("data-table w-full cursor-pointer")
             )
             self.table.add_slot(
                 "body-cell-order_side",
@@ -269,10 +269,14 @@ class OrdersTabPanel:
                 ("Avg Lifetime", avg_life, "text-grey-3"),
             ):
                 with ui.row().classes(
-                    "items-baseline gap-1 px-2 py-1 rounded"
-                ).style("background-color: #131722; border: 1px solid #262b38;"):
-                    ui.label(f"{lbl}:").classes("text-caption text-grey-5")
-                    ui.label(val).classes(f"text-caption font-mono font-bold {cls}")
+                    "inset-well items-baseline gap-1 px-2.5 py-1"
+                ):
+                    ui.label(f"{lbl}:").classes("text-caption").style(
+                        "color: var(--text-muted);"
+                    )
+                    ui.label(val).classes(
+                        f"text-caption font-mono tabular-nums font-bold {cls}"
+                    )
 
         # Keep selection valid or auto-select first filtered order
         visible_ids = {o.client_order_id for o in filtered}

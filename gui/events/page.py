@@ -15,6 +15,7 @@ from gui.components.event_detail_dialog import (
 )
 from gui.components.event_funnel import build_event_funnel_figure
 from gui.components.nav import apply_viewer_theme, render_top_nav
+from gui.components.ui_helpers import UiTone, render_kpi_card
 from gui.events.events_tab import EventsTabPanel
 from gui.events.loading import discover_missions, load_mission_events
 from gui.events.orders_tab import OrdersTabPanel
@@ -69,22 +70,20 @@ def register_events_page(settings: GuiSettings) -> None:
                 if s.total_events > 0
                 else "—"
             )
-            cards: list[tuple[str, str, str]] = [
-                ("Total Events", f"{s.total_events:,}", "text-grey-1"),
-                ("Symbols Seen", f"{s.unique_symbols:,}", "text-grey-1"),
-                ("Date Range (ET)", date_range, "text-grey-3"),
+            cards: list[tuple[str, str, UiTone]] = [
+                ("Total Events", f"{s.total_events:,}", "neutral"),
+                ("Symbols Seen", f"{s.unique_symbols:,}", "neutral"),
+                ("Date Range (ET)", date_range, "neutral"),
                 (
                     "Signals / Fills",
                     f"{s.signals_count:,} / {s.fills_count:,}",
-                    "text-teal-4",
+                    "teal",
                 ),
-                ("Record Level / Status", level_status, "text-grey-2"),
+                ("Record Level / Status", level_status, "cyan"),
             ]
             with kpi_strip:
-                for label, value, color_cls in cards:
-                    with ui.card().classes("viewer-card px-3 py-2 flex-1 min-w-[160px]"):
-                        ui.label(label).classes("text-caption text-grey-5")
-                        ui.label(value).classes(f"text-subtitle2 font-mono font-bold {color_cls}")
+                for label, value, tone in cards:
+                    render_kpi_card(label, value, tone=tone)
 
         def _render_event_type_chips() -> None:
             chips_container.clear()
@@ -132,7 +131,7 @@ def register_events_page(settings: GuiSettings) -> None:
                             ui.button(
                                 f"{ev_type} ({counts[ev_type]:,})",
                                 on_click=_toggle_type,
-                            ).props(btn_props)
+                            ).props(btn_props).classes("tabular-nums")
 
         def _refresh_table_and_chips() -> None:
             events_panel.update_rows_and_banner()
@@ -332,9 +331,9 @@ def register_events_page(settings: GuiSettings) -> None:
                 await _scan_events_dir()
 
         # -------------------- Layout --------------------
-        with ui.column().classes("w-full gap-2 p-3"):
+        with ui.column().classes("w-full gap-2.5 p-3"):
             # Top Toolbar (uniform 36px control height)
-            with ui.card().classes("viewer-card w-full p-2"):
+            with ui.card().classes("viewer-card stagger-1 w-full p-2.5"):
                 with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
                     dir_input = (
                         ui.input(
@@ -394,10 +393,10 @@ def register_events_page(settings: GuiSettings) -> None:
                     ).classes("text-caption text-grey-4 ml-auto")
 
             # KPI Summary Strip
-            kpi_strip = ui.row().classes("w-full gap-2 wrap")
+            kpi_strip = ui.row().classes("stagger-2 w-full gap-2.5 wrap")
 
             # Summary Row: Opportunity Funnel (left) + Clickable Event-Type Breakdown (right)
-            with ui.row().classes("w-full gap-2 items-stretch wrap"):
+            with ui.row().classes("stagger-2 w-full gap-2.5 items-stretch wrap"):
                 with ui.card().classes(
                     "viewer-card p-3 flex-1 min-w-[360px] h-[324px] flex flex-col"
                 ):
@@ -421,12 +420,12 @@ def register_events_page(settings: GuiSettings) -> None:
             # View Switcher: Events Stream vs Orders & Order Lifetime
             with ui.tabs().props(
                 "dense align=left active-color=primary indicator-color=primary no-caps"
-            ).classes("w-full viewer-card px-2") as view_tabs:
+            ).classes("w-full viewer-card stagger-3 px-2") as view_tabs:
                 events_tab = ui.tab("events", label="Events (0)", icon="list_alt")
                 orders_tab = ui.tab("orders", label="Orders (0)", icon="receipt_long")
 
             with ui.tab_panels(view_tabs, value=events_tab).classes(
-                "w-full bg-transparent p-0"
+                "stagger-3 w-full bg-transparent p-0"
             ):
                 with ui.tab_panel(events_tab).classes("w-full p-0 flex flex-col gap-2"):
                     events_panel = EventsTabPanel(

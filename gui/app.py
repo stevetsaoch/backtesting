@@ -98,16 +98,28 @@ def build_ui(settings: GuiSettings) -> None:
         # Forward-declared UI handles
         symbol_select: ui.select
         tf_select: ui.select
+        load_btn: ui.button
+        loading_spinner: ui.spinner
         status_label: ui.label
         summary_strip: ui.row
         chart: PlotlyChart
+
+        def set_loading(loading: bool) -> None:
+            if loading:
+                load_btn.disable()
+                loading_spinner.set_visibility(True)
+            else:
+                load_btn.enable()
+                loading_spinner.set_visibility(False)
 
         def refresh_summary_strip() -> None:
             summary_strip.clear()
             with summary_strip:
                 df = state.bars_df
                 if df.empty:
-                    ui.label("No data loaded.").classes("text-caption text-grey-5")
+                    ui.label("No data loaded.").classes("text-caption").style(
+                        "color: var(--text-muted);"
+                    )
                     return
                 o = float(df["open"].iloc[0])
                 h = float(df["high"].to_numpy(dtype=float).max())
@@ -118,11 +130,11 @@ def build_ui(settings: GuiSettings) -> None:
                 last_ts = pd.Timestamp(df["timestamp"].iloc[-1])
                 chg = c - o
                 chg_pct = (chg / o * 100.0) if o else 0.0
-                chg_color = "text-teal-4" if chg >= 0 else "text-red-4"
+                chg_color = "text-teal-3" if chg >= 0 else "text-red-4"
                 items = [
                     ("Bars", f"{len(df):,}", "text-grey-2"),
                     ("Open", f"{o:.2f}", "text-grey-2"),
-                    ("High", f"{h:.2f}", "text-teal-4"),
+                    ("High", f"{h:.2f}", "text-teal-3"),
                     ("Low", f"{l:.2f}", "text-red-4"),
                     ("Close", f"{c:.2f}", chg_color),
                     ("Δ", f"{chg:+.2f} ({chg_pct:+.2f}%)", chg_color),
@@ -136,8 +148,10 @@ def build_ui(settings: GuiSettings) -> None:
                 ]
                 for k, val, cls in items:
                     with ui.row().classes("items-baseline gap-1"):
-                        ui.label(f"{k}:").classes("text-caption text-grey-5")
-                        ui.label(val).classes(f"text-caption font-mono {cls}")
+                        ui.label(f"{k}:").classes("text-caption").style(
+                            "color: var(--text-muted);"
+                        )
+                        ui.label(val).classes(f"text-caption font-mono tabular-nums {cls}")
 
         def redraw() -> None:
             title = ""
@@ -186,6 +200,7 @@ def build_ui(settings: GuiSettings) -> None:
             refresh_timeframe_options(state.selected_symbol)
 
         async def rescan_catalog(force_refresh: bool = False) -> None:
+            set_loading(True)
             status_label.set_text("Scanning catalog...")
             t0 = time.perf_counter()
             try:
@@ -200,6 +215,8 @@ def build_ui(settings: GuiSettings) -> None:
                 logger.exception("Catalog scan failed for {}", state.catalog_path)
                 status_label.set_text(f"Catalog scan failed: {exc}")
                 ui.notify(f"Catalog scan failed: {exc}", type="negative")
+            finally:
+                set_loading(False)
 
         async def load_data() -> None:
             if not state.selected_bar_type:
@@ -208,6 +225,7 @@ def build_ui(settings: GuiSettings) -> None:
             state.load_generation += 1
             gen = state.load_generation
             selected_bt = state.selected_bar_type
+            set_loading(True)
             status_label.set_text(f"Loading {selected_bt}...")
             t0 = time.perf_counter()
             try:
@@ -234,18 +252,19 @@ def build_ui(settings: GuiSettings) -> None:
                 logger.exception("Bar load failed for {}", selected_bt)
                 status_label.set_text(f"Load failed: {exc}")
                 ui.notify(f"Load failed: {exc}", type="negative")
+            finally:
+                if gen == state.load_generation:
+                    set_loading(False)
 
         # -------------------- Layout --------------------
-        with ui.column().classes("w-full gap-2 p-3"):
+        with ui.column().classes("w-full gap-2.5 p-3"):
             # Header & Top Controls Bar (uniform 36px control height)
-            with ui.card().classes("viewer-card w-full p-2"):
+            with ui.card().classes("viewer-card stagger-1 w-full p-2.5"):
                 with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
-                    ui.label("Nautilus Plotly Viewer").classes(
-                        "text-subtitle1 font-bold text-teal-4 mr-2"
-                    )
-
                     # Catalog popover button
-                    with ui.button(icon="folder_open", text="Catalog").props("dense outline no-caps"):
+                    with ui.button(icon="folder_open", text="Catalog").props(
+                        "dense outline no-caps"
+                    ).classes("btn-icon-left"):
                         with ui.menu().classes("p-3 viewer-card") as catalog_menu:
                             ui.label("Parquet Catalog Path").classes("text-caption text-grey-4")
                             cat_input = ui.input(value=str(state.catalog_path)).props(
@@ -317,24 +336,27 @@ def build_ui(settings: GuiSettings) -> None:
                             ),
                         ).props("dense")
 
-                    ui.button("Load", icon="refresh", on_click=load_data).props(
+                    load_btn = ui.button("Load", icon="refresh", on_click=load_data).props(
                         "dense no-caps color=primary"
-                    )
+                    ).classes("btn-icon-left")
+
+                    loading_spinner = ui.spinner(size="sm", color="primary")
+                    loading_spinner.set_visibility(False)
 
             # Summary Strip
             summary_strip = ui.row().classes(
-                "viewer-card w-full px-3 py-1 items-center gap-4 wrap"
+                "inset-well stagger-2 w-full px-3 py-2 items-center gap-4 wrap"
             )
             refresh_summary_strip()
 
             # Main Plotly Chart
-            with ui.card().classes("viewer-card w-full p-1"):
+            with ui.card().classes("viewer-card stagger-2 w-full p-1"):
                 chart = PlotlyChart()
 
             # Status Bar
             status_label = ui.label(f"Catalog: {state.catalog_path}").classes(
-                "text-caption text-grey-5"
-            )
+                "text-caption font-mono"
+            ).style("color: var(--text-muted);")
 
         async def initial_scan_and_maybe_load() -> None:
             await rescan_catalog(force_refresh=False)

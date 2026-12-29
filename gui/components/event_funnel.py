@@ -5,17 +5,27 @@ from __future__ import annotations
 import plotly.graph_objects as go
 
 from gui.components.plotly_chart import BG_COLOR, GRID_COLOR, TEXT_COLOR
+from gui.components.ui_helpers import (
+    ACCENT_AMBER,
+    ACCENT_CYAN,
+    ACCENT_ROSE,
+    ACCENT_TEAL,
+    ACCENT_VIOLET,
+    FONT_SANS,
+    SURFACE_CARD,
+    TEXT_SECONDARY,
+)
 from gui.models import FunnelTotals
 
 FUNNEL_BAR_COLORS: tuple[str, ...] = (
-    "#5dade2",  # Universe
-    "#4ea8de",  # Watchlist Passed
-    "#26a69a",  # Signals Triggered
-    "#2ecc71",  # Pre-Val Passed
-    "#34d399",  # Post-Val Passed
-    "#ef5350",  # Opportunities Dropped
-    "#f5b041",  # Orders Filled
-    "#ab47bc",  # Positions Closed
+    ACCENT_CYAN,   # Universe
+    "#60a5fa",     # Watchlist Passed
+    ACCENT_TEAL,   # Signals Triggered
+    "#34d399",     # Pre-Val Passed
+    "#2dd4bf",     # Post-Val Passed
+    ACCENT_ROSE,   # Opportunities Dropped
+    ACCENT_AMBER,  # Orders Filled
+    ACCENT_VIOLET, # Positions Closed
 )
 
 
@@ -27,7 +37,7 @@ def build_event_funnel_figure(funnel: FunnelTotals, *, height: int = 260) -> go.
             template="plotly_dark",
             paper_bgcolor=BG_COLOR,
             plot_bgcolor=BG_COLOR,
-            font=dict(color=TEXT_COLOR),
+            font=dict(color=TEXT_COLOR, family=FONT_SANS),
             height=height,
             margin=dict(l=16, r=16, t=16, b=16),
             annotations=[
@@ -38,7 +48,7 @@ def build_event_funnel_figure(funnel: FunnelTotals, *, height: int = 260) -> go.
                     xref="paper",
                     yref="paper",
                     showarrow=False,
-                    font=dict(size=13, color="#8b949e"),
+                    font=dict(size=13, color=TEXT_SECONDARY, family=FONT_SANS),
                 )
             ],
             xaxis=dict(visible=False),
@@ -81,9 +91,9 @@ def build_event_funnel_figure(funnel: FunnelTotals, *, height: int = 260) -> go.
 
     fig.update_layout(
         template="plotly_dark",
-        paper_bgcolor="#181c27",
-        plot_bgcolor="#181c27",
-        font=dict(color=TEXT_COLOR, size=12),
+        paper_bgcolor=SURFACE_CARD,
+        plot_bgcolor=SURFACE_CARD,
+        font=dict(color=TEXT_COLOR, size=12, family=FONT_SANS),
         height=height,
         margin=dict(l=140, r=48, t=10, b=24),
         xaxis=dict(

@@ -21,6 +21,13 @@ from gui.components.plotly_chart import (
     TEXT_COLOR,
     deduplicate_axis_labels,
 )
+from gui.components.ui_helpers import (
+    FONT_MONO,
+    FONT_SANS,
+    SURFACE_CARD,
+    SURFACE_HOVER,
+    TEXT_SECONDARY,
+)
 from gui.models import (
     AxisMode,
     IndicatorSeries,
@@ -31,7 +38,7 @@ from gui.models import (
     SummaryTimeframe,
 )
 
-CARD_BG = "#181c27"
+CARD_BG = SURFACE_CARD
 MONTH_LABELS: tuple[str, ...] = (
     "Jan",
     "Feb",
@@ -66,7 +73,7 @@ def _empty_figure(message: str, *, height: int = 260, bg: str = CARD_BG) -> go.F
         template="plotly_dark",
         paper_bgcolor=bg,
         plot_bgcolor=bg,
-        font=dict(color=TEXT_COLOR),
+        font=dict(color=TEXT_COLOR, family=FONT_SANS),
         height=height,
         margin=dict(l=16, r=16, t=16, b=16),
         annotations=[
@@ -77,7 +84,7 @@ def _empty_figure(message: str, *, height: int = 260, bg: str = CARD_BG) -> go.F
                 xref="paper",
                 yref="paper",
                 showarrow=False,
-                font=dict(size=13, color="#8b949e"),
+                font=dict(size=13, color=TEXT_SECONDARY, family=FONT_SANS),
             )
         ],
         xaxis=dict(visible=False),
@@ -201,7 +208,12 @@ def build_coverage_heatmap_figure(
         template="plotly_dark",
         paper_bgcolor=CARD_BG,
         plot_bgcolor=BG_COLOR,
-        font=dict(color=TEXT_COLOR, size=11),
+        font=dict(color=TEXT_COLOR, size=11, family=FONT_SANS),
+        hoverlabel=dict(
+            bgcolor=SURFACE_HOVER,
+            bordercolor="rgba(255, 255, 255, 0.14)",
+            font=dict(color=TEXT_COLOR, size=11, family=FONT_MONO),
+        ),
         height=max(height, 140 + 30 * len(years)),
         margin=dict(l=52, r=16, t=12, b=28),
         xaxis=dict(side="top", fixedrange=True),
@@ -263,7 +275,7 @@ def build_screener_funnel_figure(
         template="plotly_dark",
         paper_bgcolor=CARD_BG,
         plot_bgcolor=CARD_BG,
-        font=dict(color=TEXT_COLOR, size=11),
+        font=dict(color=TEXT_COLOR, size=11, family=FONT_SANS),
         height=height,
         margin=dict(l=160, r=72, t=8, b=24),
         xaxis=dict(
@@ -324,7 +336,7 @@ def build_screener_scatter_figure(
                 marker=dict(
                     color=COLOR_UP,
                     size=7,
-                    line=dict(color="#131722", width=0.5),
+                    line=dict(color=BG_COLOR, width=0.5),
                 ),
                 text=[
                     f"<b>{r.symbol}</b> (Passed)<br>"
@@ -342,7 +354,7 @@ def build_screener_scatter_figure(
         template="plotly_dark",
         paper_bgcolor=CARD_BG,
         plot_bgcolor=BG_COLOR,
-        font=dict(color=TEXT_COLOR, size=11),
+        font=dict(color=TEXT_COLOR, size=11, family=FONT_SANS),
         height=height,
         margin=dict(l=58, r=14, t=28, b=36),
         xaxis=dict(
@@ -650,12 +662,12 @@ def build_symbol_summary_figure(
         uirevision=f"{title}:{timeframe}:{combined_daily}:{subpane_metric}:{axis_mode}",
         paper_bgcolor=BG_COLOR,
         plot_bgcolor=BG_COLOR,
-        font=dict(color=TEXT_COLOR, size=12),
+        font=dict(color=TEXT_COLOR, size=12, family=FONT_SANS),
         hovermode="x",
         hoverlabel=dict(
-            bgcolor="#1e222d",
-            bordercolor="#363c4e",
-            font=dict(color=TEXT_COLOR, size=12),
+            bgcolor=SURFACE_HOVER,
+            bordercolor="rgba(255, 255, 255, 0.14)",
+            font=dict(color=TEXT_COLOR, size=12, family=FONT_MONO),
             align="left",
         ),
         legend=dict(

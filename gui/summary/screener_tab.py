@@ -59,6 +59,8 @@ def build_screener_tab(
     screener_table: ui.table
     extra_rules_container: ui.row
     extra_rule_field_select: ui.select
+    run_btn: ui.button
+    scan_spinner: ui.spinner
 
     def refresh_extra_rule_field_options() -> None:
         base_fields = [m.key for m in SCREENER_METRIC_REGISTRY]
@@ -183,7 +185,7 @@ def build_screener_tab(
                     ).classes("font-mono text-teal-3")
                     ui.button(icon="close", on_click=remove_rule).props(
                         "flat dense round size=xs color=grey-4"
-                    )
+                    ).classes("hit-expand")
 
     async def run_scan() -> None:
         sessions = state.ordered_sessions(state.screener_sessions)
@@ -192,6 +194,8 @@ def build_screener_tab(
             return
         state.screener_generation += 1
         gen = state.screener_generation
+        run_btn.disable()
+        scan_spinner.set_visibility(True)
         set_status(
             f"Screening {state.timeframe} ({state.start_month} → {state.end_month})..."
         )
@@ -222,6 +226,10 @@ def build_screener_tab(
             logger.exception("Screener aggregation failed")
             set_status(f"Screener failed: {exc}")
             ui.notify(f"Screener failed: {exc}", type="negative")
+        finally:
+            if gen == state.screener_generation:
+                run_btn.enable()
+                scan_spinner.set_visibility(False)
 
     def open_export_json_dialog() -> None:
         spec = state.build_screener_spec()
@@ -285,21 +293,23 @@ def build_screener_tab(
                     ).props("dense")
 
             with ui.row().classes("items-center gap-2"):
-                ui.button(
+                run_btn = ui.button(
                     "Run Screener",
                     icon="play_arrow",
                     on_click=run_scan,
-                ).props("dense no-caps color=primary")
+                ).props("dense no-caps color=primary").classes("btn-icon-left")
+                scan_spinner = ui.spinner(size="sm", color="primary")
+                scan_spinner.set_visibility(False)
                 ui.button(
                     "Export JSON",
                     icon="data_object",
                     on_click=open_export_json_dialog,
-                ).props("dense outline no-caps color=secondary")
+                ).props("dense outline no-caps color=secondary").classes("btn-icon-left")
                 ui.button(
                     "Export CSV",
                     icon="download",
                     on_click=download_screener_csv,
-                ).props("dense outline no-caps color=secondary")
+                ).props("dense outline no-caps color=secondary").classes("btn-icon-left")
 
         # Instant in-memory filter grid
         def _filter_input(
@@ -369,29 +379,29 @@ def build_screener_tab(
 
             ui.button("Add Rule", icon="add", on_click=add_extra_rule).props(
                 "dense outline no-caps size=sm color=primary"
-            )
+            ).classes("btn-icon-left hit-expand")
             extra_rules_container = ui.row().classes("items-center gap-1 wrap")
             refresh_extra_rules_chips()
 
     screener_kpi_row = ui.row().classes(
-        "viewer-card w-full px-3 py-1.5 items-center gap-4 wrap"
+        "inset-well w-full px-3 py-2 items-center gap-4 wrap"
     )
 
-    # Visuals: Filter Funnel + Pass/Fail Scatter side-by-side
-    with ui.row().classes("w-full gap-2 no-wrap"):
-        with ui.card().classes("viewer-card w-1/2 p-2"):
+    # Visuals: Filter Funnel + Pass/Fail Scatter side-by-side (responsive wrap)
+    with ui.row().classes("w-full gap-2.5 wrap items-stretch"):
+        with ui.card().classes("viewer-card flex-1 min-w-[380px] p-2.5"):
             ui.label("Filter Funnel (Remaining Symbols per Rule)").classes(
                 "text-caption font-bold text-grey-3 mb-1"
             )
             screener_funnel_chart = PlotlyChart(build_screener_funnel_figure([]))
-        with ui.card().classes("viewer-card w-1/2 p-2"):
+        with ui.card().classes("viewer-card flex-1 min-w-[380px] p-2.5"):
             ui.label("Liquidity vs. Price (Log Scale — Pass / Fail)").classes(
                 "text-caption font-bold text-grey-3 mb-1"
             )
             screener_scatter_chart = PlotlyChart(build_screener_scatter_figure([]))
 
     # Ranked Symbol Table
-    with ui.card().classes("viewer-card w-full p-2"):
+    with ui.card().classes("viewer-card w-full p-2.5"):
         with ui.row().classes("w-full items-center justify-between gap-2 mb-2"):
             ui.label(
                 "Ranked Symbols (click any row to open in Symbol Inspector)"
@@ -423,7 +433,21 @@ def build_screener_tab(
                 "sortBy": "avg_daily_dollar_volume",
                 "descending": True,
             },
-        ).classes("w-full").props("dense flat bordered dark")
+        ).classes("data-table w-full cursor-pointer").props("dense flat dark virtual-scroll")
+        screener_table.add_slot(
+            "body-cell-status",
+            """
+            <q-td :props="props">
+              <q-badge
+                :color="props.value === 'PASS' ? 'teal-5' : 'blue-grey-5'"
+                outline
+                class="font-mono"
+              >
+                {{ props.value }}
+              </q-badge>
+            </q-td>
+            """,
+        )
 
         async def on_screener_row_click(e: Any) -> None:
             row = e.args[1] if isinstance(e.args, list) and len(e.args) > 1 else None

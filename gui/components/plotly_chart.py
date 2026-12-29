@@ -8,15 +8,25 @@ import plotly.graph_objects as go
 from nicegui import ui
 from plotly.subplots import make_subplots
 
+from gui.components.ui_helpers import (
+    ACCENT_ROSE,
+    ACCENT_TEAL,
+    FONT_MONO,
+    FONT_SANS,
+    SURFACE_CANVAS,
+    SURFACE_HOVER,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+)
 from gui.models import AxisMode
 
-BG_COLOR = "#131722"
-GRID_COLOR = "#1e222d"
-TEXT_COLOR = "#d1d4dc"
-COLOR_UP = "#26a69a"
-COLOR_DOWN = "#ef5350"
-COLOR_UP_FILL = "rgba(38, 166, 154, 0.9)"
-COLOR_DOWN_FILL = "rgba(239, 83, 80, 0.9)"
+BG_COLOR = SURFACE_CANVAS
+GRID_COLOR = "rgba(255, 255, 255, 0.05)"
+TEXT_COLOR = TEXT_PRIMARY
+COLOR_UP = ACCENT_TEAL
+COLOR_DOWN = ACCENT_ROSE
+COLOR_UP_FILL = "rgba(45, 212, 191, 0.88)"
+COLOR_DOWN_FILL = "rgba(244, 63, 94, 0.88)"
 
 
 def _to_naive_et_series(values: pd.Series) -> pd.Series:
@@ -61,7 +71,7 @@ def build_plotly_figure(
             template="plotly_dark",
             paper_bgcolor=BG_COLOR,
             plot_bgcolor=BG_COLOR,
-            font=dict(color=TEXT_COLOR),
+            font=dict(color=TEXT_COLOR, family=FONT_SANS),
             height=640,
             annotations=[
                 dict(
@@ -71,7 +81,7 @@ def build_plotly_figure(
                     xref="paper",
                     yref="paper",
                     showarrow=False,
-                    font=dict(size=15, color="#8b949e"),
+                    font=dict(size=15, color=TEXT_SECONDARY, family=FONT_SANS),
                 )
             ],
             xaxis=dict(visible=False),
@@ -196,12 +206,12 @@ def build_plotly_figure(
         uirevision=f"{title}:{session}:{axis_mode}",
         paper_bgcolor=BG_COLOR,
         plot_bgcolor=BG_COLOR,
-        font=dict(color=TEXT_COLOR, size=12),
+        font=dict(color=TEXT_COLOR, size=12, family=FONT_SANS),
         hovermode="x",
         hoverlabel=dict(
-            bgcolor="#1e222d",
-            bordercolor="#363c4e",
-            font=dict(color=TEXT_COLOR, size=12),
+            bgcolor=SURFACE_HOVER,
+            bordercolor="rgba(255, 255, 255, 0.14)",
+            font=dict(color=TEXT_COLOR, size=12, family=FONT_MONO),
             align="left",
         ),
         height=680 if show_volume else 620,
