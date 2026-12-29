@@ -13,6 +13,7 @@ class ConsolidationAndBreakoutConfig(BaseCustomStrategyConfig, frozen=True):
 
 class ConsolidationAndBreakout(BaseCustomStrategy):
     def _post_on_bar(self, event: Any) -> None:
+        forced_close_scheduled = False
         try:
             # update signal
             self._signal_manager.update_signals(self._current_session_bars)
@@ -20,22 +21,28 @@ class ConsolidationAndBreakout(BaseCustomStrategy):
             # update mae and mfe
             self._order_ticket_manager.update_mae_mfe(self._current_session_bars)
 
+            # Do not trigger position exits or new entries on warmup bars prior to mission start
+            current_utc = self.clock.utc_now().replace(tzinfo=None)
+            data_start_utc = self._data_start_datetime.replace(tzinfo=None)
+            if current_utc < data_start_utc:
+                return
+
             # position managing
             if self._position_evaluator.evaluate_forced_close_triggered():
                 self.clock.set_time_alert(
                     name="forced_close",
-                    alert_time=self.clock.utc_now().replace(tzinfo=None)
-                    + datetime.timedelta(seconds=2),
+                    alert_time=current_utc + datetime.timedelta(seconds=2),
                     callback=self._forced_close,
                 )
+                forced_close_scheduled = True
                 return
             elif self._position_evaluator.evaluate_exit_signal_triggered():
                 self.clock.set_time_alert(
                     name="exit_signal_close",
-                    alert_time=self.clock.utc_now().replace(tzinfo=None)
-                    + datetime.timedelta(seconds=2),
+                    alert_time=current_utc + datetime.timedelta(seconds=2),
                     callback=self._forced_close,
                 )
+                forced_close_scheduled = True
                 return
 
             # watchlist
@@ -43,12 +50,11 @@ class ConsolidationAndBreakout(BaseCustomStrategy):
                 return
             self._signal_manager.register_entry_signal(
                 self._watchlist_manager.watchlist,
-                established_at=self.clock.utc_now().replace(tzinfo=None),
+                established_at=current_utc,
             )
             # select and rank candidates
             ranked_candidate = self._candidate_manager.rank_candidate()
             if len(ranked_candidate) == 0:
-                self._candidate_manager.reset()
                 return
 
             # pre order validation
@@ -60,7 +66,6 @@ class ConsolidationAndBreakout(BaseCustomStrategy):
                 iid for iid, r in pre_order_validation_result.items() if all(r.values())
             ]
             if len(final_candidates) == 0:
-                self._order_validator.reset()
                 return
 
             # order compose
@@ -90,11 +95,11 @@ class ConsolidationAndBreakout(BaseCustomStrategy):
             for otci, r in post_order_validation_result.items():
                 if all(r.values()):
                     self._order_ticket_manager.update_on_post_validation_succeed(
-                        otci, self.clock.utc_now().replace(tzinfo=None)
+                        otci, current_utc
                     )
                 else:
                     self._order_ticket_manager.update_on_post_validation_failed(
-                        otci, self.clock.utc_now().replace(tzinfo=None)
+                        otci, current_utc
                     )
 
             # submit orders
@@ -104,13 +109,12 @@ class ConsolidationAndBreakout(BaseCustomStrategy):
                     and ot.order_role == OrderRole.PARENT
                 ):
                     self.submit_order(ot.order)
-
-            # reset per-bar managers
+        finally:
             self._candidate_manager.reset()
             self._order_validator.reset()
             self._order_composer.reset()
-            self._position_evaluator.reset()
-        finally:
+            if not forced_close_scheduled:
+                self._position_evaluator.reset()
             self._current_session_bars = []
 
     def _forced_close(self, event: Any) -> None:

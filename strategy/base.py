@@ -272,19 +272,23 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             ),
         )
 
+    # Fire strictly after BaseCustomActor.POST_ON_BAR_DELAY (+1s) so the
+    # actor updates the watchlist before strategy._post_on_bar reads it.
+    POST_ON_BAR_DELAY = datetime.timedelta(seconds=2)
+
     def on_bar(self, bar: Bar):
         self._current_session_bars.append(bar)
         current_datetime = self.clock.utc_now().replace(tzinfo=None)
         self._ensure_session_started(current_datetime)
         if (
-            self._current_session_datetime == None
+            self._current_session_datetime is None
             or self._current_session_datetime < current_datetime
         ):
 
             self._current_session_datetime = current_datetime
             self.clock.set_time_alert(
                 name="post_on_bar",
-                alert_time=current_datetime + datetime.timedelta(seconds=2),
+                alert_time=current_datetime + self.POST_ON_BAR_DELAY,
                 callback=self._post_on_bar,
             )
 

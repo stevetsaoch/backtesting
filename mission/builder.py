@@ -35,6 +35,7 @@ from schemas import (
     VenuePreset,
     build_bar_type_str,
 )
+from trading_rule.manager import compute_estimated_trade_cost
 from trading_rule.schemas import (
     FeeModelInfo,
     OrderRule,
@@ -278,10 +279,13 @@ class MissionConfigBuilder:
                 f"cost_ratio_maximum must be > 0, got {cost_ratio_maximum}"
             )
 
-        est_share_fee = (order_value_maximum / target_profit_minimum) * fee.fee_per_share
-        max_fee = fee.maximum_fee_ratio_per_order * order_value_maximum
-        one_way_fee = min(max(fee.minimum_fee_per_order, est_share_fee), max_fee)
-        cost_estimated_per_trade = one_way_fee * Decimal("2")
+        cost_estimated_per_trade = compute_estimated_trade_cost(
+            order_value_maximum=order_value_maximum,
+            target_profit_minimum=target_profit_minimum,
+            fee_per_share=fee.fee_per_share,
+            minimum_fee_per_order=fee.minimum_fee_per_order,
+            maximum_fee_ratio_per_order=fee.maximum_fee_ratio_per_order,
+        )
         cost_efficiency_value_minimum = cost_estimated_per_trade / cost_ratio_maximum
         risk_value_ratio_minimum = Decimal(preset.risk_value_ratio_minimum)
         risk_value_minimum = pfi.balance * risk_value_ratio_minimum
@@ -400,19 +404,21 @@ class MissionConfigBuilder:
             ]
             for symbol in symbols
         }
+        warmup_data_start_datetime = self._resolve_warmup_start_datetime(
+            data_start_datetime, preset
+        )
+        load_start_datetime = min(warmup_data_start_datetime, data_start_datetime)
         load_result = loader.load(
             instrument_ids=instrument_ids,
             bar_types_by_instrument=bar_types,
-            start=data_start_datetime,
+            start=load_start_datetime,
             end=data_end_datetime,
         )
 
         return CatalogConfig(
             data_start_datetime=data_start_datetime,
             data_end_datetime=data_end_datetime,
-            warmup_data_start_datetime=self._resolve_warmup_start_datetime(
-                data_start_datetime, preset
-            ),
+            warmup_data_start_datetime=warmup_data_start_datetime,
             catalog=load_result.catalog,
             instrument_ids=instrument_ids,
             instruments=load_result.instruments,
