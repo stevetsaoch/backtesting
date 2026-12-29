@@ -28,7 +28,7 @@ from indicator.field import (
     IntradayLowUpdatedAtField,
     IntradayOpenField,
 )
-from order.order import OrderRole, OrderTicket, OrderTicketManager
+from order.order import OrderRole, OrderTicket, OrderTicketManager, PositionState
 from order.validator import ORBLongOrderValidator
 from position.evaluator import ORBPositionEvaluator
 from schemas import Operator
@@ -209,6 +209,7 @@ class TestTradingEngineFixes(unittest.TestCase):
             order_role=OrderRole.PARENT,
             order_side=OrderSide.BUY,
             position_id=PositionId("P-1"),
+            position_state=PositionState.OPENED,
             order_filled_price_qty=[(Decimal("100"), Decimal("10"))],
         )
         otm.register_ticket(cid, ticket)

@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 from nautilus_trader.config import StrategyConfig
 from nautilus_trader.trading.strategy import Strategy
 from nautilus_trader.model import InstrumentId, Bar, BarType, ClientOrderId
+from nautilus_trader.model.enums import OrderStatus
 from nautilus_trader.model.events.position import PositionClosed, PositionOpened
 from nautilus_trader.model.events import (
     OrderInitialized,
@@ -331,6 +332,19 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
             event.client_order_id, event.last_qty, event.last_px
         )
         self._order_ticket_manager.update_cost(event.client_order_id, event.commission)
+
+        cached_order = self.cache.order(event.client_order_id)
+        is_partial = False
+        if cached_order is not None:
+            is_partial = cached_order.status == OrderStatus.PARTIALLY_FILLED
+        else:
+            ticket = self._order_ticket_manager.get_ticket(event.client_order_id)
+            if ticket is not None and ticket.quantity is not None:
+                filled_qty = sum(
+                    (q for _, q in ticket.order_filled_price_qty), Decimal("0")
+                )
+                is_partial = filled_qty < ticket.quantity.as_decimal()
+
         self._order_ticket_manager.update_on_order_filled(
             event.client_order_id,
             datetime,
@@ -341,12 +355,17 @@ class BaseCustomStrategy(Strategy, ABC, Generic[T_WL_CO]):
                 if event.commission is not None
                 else Decimal("0")
             ),
+            is_partial=is_partial,
         )
 
-        # submit child order once (avoid duplicates on partial fills)
-        cot = self._order_ticket_manager.get_child_order_ticket(event.client_order_id)
-        if cot is not None and cot.order_state == OrderState.CREATED:
-            self.submit_order(cot.order)
+        # Submit child stop-market order only once the parent is fully filled
+        # to avoid placing a full-size stop order against a partial position.
+        if not is_partial:
+            cot = self._order_ticket_manager.get_child_order_ticket(
+                event.client_order_id
+            )
+            if cot is not None and cot.order_state == OrderState.CREATED:
+                self.submit_order(cot.order)
 
     def on_position_opened(self, event: PositionOpened):
         datetime = self.clock.utc_now().replace(tzinfo=None)
