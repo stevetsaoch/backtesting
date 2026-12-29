@@ -10,7 +10,7 @@ The `event/` module provides typed, memory-bounded, run/mission-scoped event rec
 |---|---|---|---|
 | `event/schemas.py` | 429 | Frozen `EventEnvelope`, `EventType`, `EventRecordLevel`, `OpportunityDropStage`, all 20+ payload models, JSON serialization | `SCHEMA_VERSION`, `EventRecordLevel`, `EventType`, `OpportunityDropStage`, `EventEnvelope`, `PAYLOAD_REGISTRY`, `should_record_event()`, `serialize_payload_json()`, `parse_payload_json()` |
 | `event/manager.py` | 148 | Buffered recorder assigning monotonic `seq`, filtering by `EventRecordLevel`, auto-flushing at `max_buffer_size=50,000` | `EventManager` |
-| `event/store.py` | 278 | `EventStore` protocol, atomic PyArrow `ParquetEventStore`, and `InMemoryEventStore` | `EVENT_PARQUET_SCHEMA`, `EventStore`, `ParquetEventStore`, `InMemoryEventStore` |
+| `event/store.py` | 278 | `EventStore` protocol, atomic PyArrow `ParquetEventStore` (PID plus UUID temp filenames), and `InMemoryEventStore` | `EVENT_PARQUET_SCHEMA`, `EventStore`, `ParquetEventStore`, `InMemoryEventStore` |
 | `event/reader.py` | 295 | Read-only analytical helper over any `EventStore` | `EventReader` (`load_events`, `load_universe`, `funnel_summary`) |
 
 ---

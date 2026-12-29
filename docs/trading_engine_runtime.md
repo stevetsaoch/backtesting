@@ -1,6 +1,6 @@
-# Trading Engine Runtime (`actor/`, `strategy/`, `indicator/`, `watchlist/`)
+# Trading engine runtime (`actor/`, `strategy/`, `indicator/`, `watchlist/`)
 
-This document covers the NautilusTrader runtime layer that consumes streamed `Bar` events during each mission, maintains intraday indicator state, snapshots the daily watchlist, and orchestrates the per-bar decision pipeline.
+This reference document describes the NautilusTrader runtime layer that consumes `Bar` events during each mission, maintains intraday indicator state, snapshots the daily watchlist, and runs the per-bar decision pipeline.
 
 ---
 
@@ -23,12 +23,12 @@ sequenceDiagram
 
     ENG->>ACT: on_bar(bar)
     ACT->>IND: handle_bar(bar) [registered via register_indicator_for_bars]
-    ACT-->>ACT: schedule _post_on_bar (+2s time alert)
+    ACT-->>ACT: schedule _post_on_bar (+1s POST_ON_BAR_DELAY)
     ACT->>WL: update(utc_to_ny_time(current_dt))
     WL->>EVT: emit(WATCHLIST_CREATED) when time >= snapshot_time
 
     ENG->>STR: on_bar(bar)
-    STR-->>STR: collect _current_session_bars + schedule _post_on_bar
+    STR-->>STR: collect _current_session_bars + schedule _post_on_bar (+2s POST_ON_BAR_DELAY)
     STR->>SIG: update_signals(bars)
     STR->>OTM: update_mae_mfe(bars)
     STR->>POS: evaluate_forced_close_triggered() / evaluate_exit_signal_triggered()
@@ -81,7 +81,7 @@ Detailed file-by-file connection doc: [modules/actor.md](modules/actor.md)
 
 | File | Responsibility | Key Symbols |
 |---|---|---|
-| `actor/base.py` | Abstract Nautilus `Actor` managing bar subscriptions, indicator registration, DST-aware ET daily reset alert (`daily_reset_at`, default `23:59:59`), and `post_on_bar` time alert (`+2s`) | `BaseCustomActorConfig`, `BaseCustomActor` |
+| `actor/base.py` | Abstract Nautilus `Actor` managing bar subscriptions, indicator registration, DST-aware ET daily reset alert (`daily_reset_at`, default `23:59:59`), and `post_on_bar` time alert (`+1s` via `POST_ON_BAR_DELAY`) | `BaseCustomActorConfig`, `BaseCustomActor` |
 | `actor/intraday.py` | Concrete actor converting UTC session time to US/Eastern (`utc_to_ny_time`) before updating `ORBWatchListManager` | `ConsolidationAndBreakoutIndicatorManageActorConfig`, `ConsolidationAndBreakoutIndicatorManageActor` |
 | `actor/registry.py` | Maps actor name keys (`"consolidation_and_breakout"`) to actor & config classes | `ACTOR_REGISTRY`, `ACTOR_CONFIG_REGISTRY` |
 
@@ -90,8 +90,8 @@ Detailed file-by-file connection doc: [modules/actor.md](modules/actor.md)
 ### `strategy/`
 | File | Responsibility | Key Symbols |
 |---|---|---|
-| `strategy/base.py` | Abstract Nautilus `Strategy` wiring registries in `on_start()`, registering daily reset callbacks (including `event_manager.save_and_reset`), and handling session/order/position event hooks | `BaseCustomStrategyConfig`, `BaseCustomStrategy` |
-| `strategy/intraday.py` | Concrete intraday strategy implementing the full `_post_on_bar()` decision pipeline and `_forced_close()` cancellation/close workflow | `ConsolidationAndBreakoutConfig`, `ConsolidationAndBreakout` |
+| `strategy/base.py` | Abstract Nautilus `Strategy` wiring registries in `on_start()`, registering daily reset callbacks (including `event_manager.save_and_reset`), handling session/order/position event hooks, and scheduling `_post_on_bar` at `+2s` (`POST_ON_BAR_DELAY`, strictly after the actor) | `BaseCustomStrategyConfig`, `BaseCustomStrategy` |
+| `strategy/intraday.py` | Concrete intraday strategy implementing the `_post_on_bar()` decision pipeline, `_forced_close()` workflow, and guaranteed per-bar reset in `finally` | `ConsolidationAndBreakoutConfig`, `ConsolidationAndBreakout` |
 | `strategy/registry.py` | Maps strategy name keys (`"consolidation_and_breakout"`) to strategy & config classes | `STRATEGY_REGISTRY`, `STRATEGY_CONFIG_REGISTRY` |
 
 ### `indicator/`
@@ -108,7 +108,7 @@ Detailed file-by-file connection doc: [modules/actor.md](modules/actor.md)
 | File | Responsibility | Key Symbols |
 |---|---|---|
 | `watchlist/interfaces.py` | Covariant `Protocol` contracts (`T_WL_CO`) decoupling `actor/` and `strategy/` from concrete watchlist implementations | `WatchlistManagerBaseInterface`, `ORBWatchlistManagerInterface`, `WatchlistManagerProvider` |
-| `watchlist/manager.py` | Evaluates configured operator/threshold rules across all indicators once `time >= snapshot_time` (ET), snapshots DataFrame, and emits `WATCHLIST_CREATED` | `WatchListManagerMeta`, `WatchListManager`, `ORBWatchListManager` |
+| `watchlist/manager.py` | Evaluates configured operator and threshold rules across all indicators once `time >= snapshot_time` (ET), guards missing values (`None`, `NaN`), snapshots DataFrame, and emits `WATCHLIST_CREATED` | `WatchListManagerMeta`, `WatchListManager`, `ORBWatchListManager` |
 | `watchlist/registry.py` | Maps watchlist manager name keys (`"orb_watchlist_manager"`) | `WATCHLIST_MANAGER_REGISTRY` |
 
 > **Event Recording Detail:** `ORBWatchListManager._emit_watchlist_created_event()` attaches the full snapshot DataFrame at `EventRecordLevel.FULL`, only passed rows at `EventRecordLevel.STANDARD`, and no reference DataFrame below that.

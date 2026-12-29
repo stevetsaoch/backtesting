@@ -7,14 +7,14 @@ The `actor/` module owns the NautilusTrader `Actor` layer that runs alongside th
 - Subscribes to market bars for every instrument/bar type in the mission catalog.
 - Instantiates and registers intraday indicators from mission metadata (`IndicatorMeta`).
 - Creates and owns the session's watchlist manager via `WATCHLIST_MANAGER_REGISTRY`.
-- Schedules two clock-driven hooks: a per-timestamp `+2s` `post_on_bar` alert (so all instruments' bars at a timestamp update indicators before evaluating the watchlist) and a DST-aware `daily_reset` time alert at `daily_reset_at` (ET, default `23:59:59`).
+- Schedules two clock-driven hooks: a per-timestamp `+1s` `post_on_bar` alert (`POST_ON_BAR_DELAY`, strictly before `BaseCustomStrategy.POST_ON_BAR_DELAY` at `+2s`) and a DST-aware `daily_reset` time alert at `daily_reset_at` (ET, default `23:59:59`).
 - Exposes `get_watchlist_manager()` so `strategy/` can consume the watchlist without coupling to actor internals.
 
 ## Files Inventory
 
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
-| `actor/base.py` | 149 | Abstract base actor & frozen config handling subscriptions, indicator registration, watchlist initialization, and DST-aware clock scheduling | `BaseCustomActorConfig`, `BaseCustomActor` |
+| `actor/base.py` | 153 | Abstract base actor and frozen config handling subscriptions, indicator registration, watchlist initialization, and DST-aware clock scheduling | `BaseCustomActorConfig`, `BaseCustomActor` |
 | `actor/intraday.py` | 37 | Concrete intraday actor implementing UTC→ET snapshot updates and reset callback execution | `ConsolidationAndBreakoutIndicatorManageActorConfig`, `ConsolidationAndBreakoutIndicatorManageActor` |
 | `actor/registry.py` | 12 | Registry dicts mapping preset string keys to actor & config classes | `ACTOR_REGISTRY`, `ACTOR_CONFIG_REGISTRY` |
 
@@ -92,7 +92,7 @@ sequenceDiagram
         ENG->>ACT: on_bar(bar)
         ACT->>CLK: utc_now()
         opt First bar or newer timestamp
-            ACT->>CLK: set_time_alert("post_on_bar", now + 2s)
+            ACT->>CLK: set_time_alert("post_on_bar", now + 1s)
             CLK->>ACT: _post_on_bar(event)
             ACT->>CAL: utc_to_ny_time(_current_session_datetime)
             CAL-->>ACT: datetime.time (America/New_York)
@@ -117,15 +117,15 @@ sequenceDiagram
 **Purpose:** Abstract generic NautilusTrader `Actor` (`BaseCustomActor[T_WL_CO]`) and its frozen config (`BaseCustomActorConfig`). Centralizes bar subscriptions, dynamic indicator wiring, watchlist manager creation, and clock scheduling so concrete actors only define `_post_on_bar()`, `_register_daily_reset()`, and `_daily_reset()`.
 
 **Symbols:**
-- `BaseCustomActorConfig(ActorConfig, frozen=True)` — marker config class (currently no extra fields).
+- `BaseCustomActorConfig(ActorConfig, frozen=True)`: marker config class (currently no extra fields).
 - `BaseCustomActor(Actor, ABC, Generic[T_WL_CO])`
-  - `__init__(config, event_manager, warmup_data_start_datetime, data_start_datetime, bar_types, indicator_meta_set, snapshot_time, watchlist_manager_name, daily_reset_at=datetime.time(23, 59, 59))` — stores runtime references, initializes `_reset_callbacks`, `_current_session_datetime = None`, `_daily_reset_at`, and `_indicator_instrument_map`.
-  - `on_start()` — subscribes to all `bar_types`, builds `self._watchlist_manager` from `WATCHLIST_MANAGER_REGISTRY`, schedules the first `daily_reset` alert via `_schedule_next_daily_reset(self._data_start_datetime)`, registers `watchlist_manager.reset`, and calls `_register_indicator()`.
-  - `_schedule_next_daily_reset(reference_utc)` — computes `next_et_time_utc(reference_utc, self._daily_reset_at)` and calls `self.clock.set_time_alert("daily_reset", ...)`.
-  - `_on_daily_reset(event)` — calls `self._daily_reset(event)` and re-schedules the next day's alert from `self.clock.utc_now()`.
-  - `on_bar(bar)` — advances `_current_session_datetime` and schedules a `+2s` `post_on_bar` alert whenever `current_datetime` moves forward.
-  - `get_watchlist_manager() -> T_WL_CO` — accessor used by `BaseCustomStrategy` via `WatchlistManagerProvider`.
-  - `_register_indicator()` — resolves each `IndicatorMeta` via `INDICATOR_REGISTRY`, verifies required bar specs are subscribed for every instrument, instantiates one indicator per `(meta.name, instrument_id)`, registers its `reset` callback, and calls `self.register_indicator_for_bars(bt, t_ind)`.
+  - `__init__(config, event_manager, warmup_data_start_datetime, data_start_datetime, bar_types, indicator_meta_set, snapshot_time, watchlist_manager_name, daily_reset_at=datetime.time(23, 59, 59))`: stores runtime references, initializes `_reset_callbacks`, `_current_session_datetime = None`, `_daily_reset_at`, and `_indicator_instrument_map`.
+  - `on_start()`: subscribes to all `bar_types`, builds `self._watchlist_manager` from `WATCHLIST_MANAGER_REGISTRY`, schedules the first `daily_reset` alert via `_schedule_next_daily_reset(self._data_start_datetime)`, registers `watchlist_manager.reset`, and calls `_register_indicator()`.
+  - `_schedule_next_daily_reset(reference_utc)`: computes `next_et_time_utc(reference_utc, self._daily_reset_at)` and calls `self.clock.set_time_alert("daily_reset", ...)`.
+  - `_on_daily_reset(event)`: calls `self._daily_reset(event)` and re-schedules the next day's alert from `self.clock.utc_now()`.
+  - `on_bar(bar)` advances `_current_session_datetime` and schedules a `+1s` `post_on_bar` alert (`POST_ON_BAR_DELAY`) whenever `current_datetime` moves forward.
+  - `get_watchlist_manager() -> T_WL_CO`: accessor used by `BaseCustomStrategy` via `WatchlistManagerProvider`.
+  - `_register_indicator()`: resolves each `IndicatorMeta` via `INDICATOR_REGISTRY`, verifies required bar specs are subscribed for every instrument, instantiates one indicator per `(meta.name, instrument_id)`, registers its `reset` callback, and calls `self.register_indicator_for_bars(bt, t_ind)`.
   - Abstract hooks: `_post_on_bar(event)`, `_register_daily_reset(callback)`, `_daily_reset(event)`.
 
 #### Outbound Connections (`actor/base.py` depends on)
@@ -149,12 +149,12 @@ sequenceDiagram
 |---|---|---|
 | `actor/intraday.py` | Lines 6, 12, 18 | Subclasses `BaseCustomActorConfig` and `BaseCustomActor[ORBWatchlistManagerInterface]`. |
 | `actor/registry.py` | Lines 1, 7, 10 | Uses `BaseCustomActor` and `BaseCustomActorConfig` as dict value type annotations. |
-| `runner.py` | Lines 23, 95, 333–347 | Type-annotates `self._actor` and `_init_actor()` return type, and constructs the actor with mission config and `EventManager`. |
+| `runner.py` | Lines 23, 95, 333 to 347 | Type-annotates `self._actor` and `_init_actor()` return type, and constructs the actor with mission config and `EventManager`. |
 
 #### Invariants & Gotchas
 - **Strict bar-spec check:** `_register_indicator()` computes `bar_spec_requirement_from_fields` across all `field_configs` and checks `.issubset(bts_spec)` using `"{step}-{aggregation}"`. Missing bar specs fail fast with `ValueError`.
 - **Daily reset timing:** `_schedule_next_daily_reset()` schedules a one-shot `set_time_alert("daily_reset", ...)` via `next_et_time_utc(reference_utc, self._daily_reset_at)` and `_on_daily_reset()` re-schedules the next day's alert after each reset so EST/EDT transitions stay aligned to `America/New_York` wall-clock time.
-- **Alert batching:** Scheduling `post_on_bar` at `current_datetime + 2s` ensures all instruments sharing a bar timestamp have finished updating their indicators before `_post_on_bar()` evaluates the watchlist.
+- **Alert batching:** Scheduling `post_on_bar` at `current_datetime + 1s` (`POST_ON_BAR_DELAY`) ensures all instruments sharing a bar timestamp update their indicators before `_post_on_bar()` evaluates the watchlist, and before `BaseCustomStrategy._post_on_bar()` reads it at `+2s`.
 - **Registry lookup failure:** An unknown `indm.indicator_name` raises `Exception("Not valid indicator")` rather than `KeyError`.
 
 ---
@@ -164,12 +164,12 @@ sequenceDiagram
 **Purpose:** Concrete intraday actor for the consolidation-and-breakout strategy. Binds `T_WL_CO` to `ORBWatchlistManagerInterface`, converts UTC clock timestamps to US/Eastern time before updating the watchlist, and executes all registered daily reset callbacks.
 
 **Symbols:**
-- `ConsolidationAndBreakoutIndicatorManageActorConfig(BaseCustomActorConfig, frozen=True)` — concrete marker config.
+- `ConsolidationAndBreakoutIndicatorManageActorConfig(BaseCustomActorConfig, frozen=True)`: concrete marker config.
 - `ConsolidationAndBreakoutIndicatorManageActor(BaseCustomActor[ORBWatchlistManagerInterface])`
-  - `_post_on_bar(event)` — returns early if `_current_session_datetime is None`; otherwise calls `self._watchlist_manager.update(utc_to_ny_time(self._current_session_datetime))`.
-  - `_register_daily_reset(callback)` — appends reset callbacks (watchlist + indicators) to `self._reset_callbacks`.
-  - `_daily_reset(event)` — runs every callback in `self._reset_callbacks` and resets `self._current_session_datetime = None`.
-  - `on_stop()` — no-op hook satisfying actor lifecycle.
+  - `_post_on_bar(event)`: returns early if `_current_session_datetime is None`; otherwise calls `self._watchlist_manager.update(utc_to_ny_time(self._current_session_datetime))`.
+  - `_register_daily_reset(callback)`: appends reset callbacks (watchlist + indicators) to `self._reset_callbacks`.
+  - `_daily_reset(event)`: runs every callback in `self._reset_callbacks` and resets `self._current_session_datetime = None`.
+  - `on_stop()`: no-op hook satisfying actor lifecycle.
 
 #### Outbound Connections (`actor/intraday.py` depends on)
 
@@ -183,8 +183,8 @@ sequenceDiagram
 
 | Caller | Reference | Reason |
 |---|---|---|
-| `actor/registry.py` | Lines 2–4, 8, 11 | Registers both classes under the `"consolidation_and_breakout"` preset key. |
-| `tests/backtesting/test_session_alignment.py` | Lines 217–250 | Direct unit test of `_post_on_bar()` verifying the `None` guard and EST/EDT UTC→ET conversion. |
+| `actor/registry.py` | Lines 2 to 4, 8, 11 | Registers both classes under the `"consolidation_and_breakout"` preset key. |
+| `tests/backtesting/test_session_alignment.py` | Lines 217 to 250 | Direct unit test of `_post_on_bar()` verifying the `None` guard and EST/EDT UTC→ET conversion. |
 
 ---
 
@@ -193,8 +193,8 @@ sequenceDiagram
 **Purpose:** Central string-key lookup mapping preset actor names to their concrete `Actor` and `ActorConfig` classes so `runner.py` stays decoupled from concrete implementations.
 
 **Symbols:**
-- `ACTOR_REGISTRY: dict[str, type[BaseCustomActor]]` — currently contains `"consolidation_and_breakout": ConsolidationAndBreakoutIndicatorManageActor`.
-- `ACTOR_CONFIG_REGISTRY: dict[str, type[BaseCustomActorConfig]]` — currently contains `"consolidation_and_breakout": ConsolidationAndBreakoutIndicatorManageActorConfig`.
+- `ACTOR_REGISTRY: dict[str, type[BaseCustomActor]]`: currently contains `"consolidation_and_breakout": ConsolidationAndBreakoutIndicatorManageActor`.
+- `ACTOR_CONFIG_REGISTRY: dict[str, type[BaseCustomActorConfig]]`: currently contains `"consolidation_and_breakout": ConsolidationAndBreakoutIndicatorManageActorConfig`.
 
 #### Outbound Connections (`actor/registry.py` depends on)
 
@@ -207,7 +207,7 @@ sequenceDiagram
 
 | Caller | Reference | Reason |
 |---|---|---|
-| `runner.py` | Lines 24, 338–339 | Dynamically instantiates the configured actor config and actor class inside `BacktestingRunner._init_actor()`. |
+| `runner.py` | Lines 24, 338 to 339 | Dynamically instantiates the configured actor config and actor class inside `BacktestingRunner._init_actor()`. |
 
 ---
 

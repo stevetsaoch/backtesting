@@ -8,7 +8,7 @@ The `analysis/` module contains a standalone exploratory research script (`DayTr
 
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
-| `analysis/filter_analysis.py` | 348 | Standalone DuckDB/Plotly/Streamlit threshold-sweep analyzer | `DayTradeFilterAnalysis` |
+| `analysis/filter_analysis.py` | 391 | Standalone DuckDB, Plotly, and Streamlit threshold-sweep analyzer | `DayTradeFilterAnalysis` |
 
 ---
 
@@ -31,7 +31,7 @@ flowchart LR
 
 ## Per-File Documentation & Connections
 
-### 1. `analysis/filter_analysis.py` (348 lines)
+### 1. `analysis/filter_analysis.py` (391 lines)
 - **Imports From This Repo:** None (standalone script).
 - **External Libraries:** `numpy`, `datetime`, `duckdb`, `streamlit`, `plotly.graph_objects`.
 - **Used By (Callers):** None (not imported by `main.py`, `market_data/`, `gui/`, or `tests/`).

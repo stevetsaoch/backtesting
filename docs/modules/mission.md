@@ -11,7 +11,11 @@ The `mission/` module manages the lifecycle of backtesting runs and walk-forward
 | `mission/builder.py` | 441 | Stateless converter turning `MissionInbound` into runnable `MissionOutbound` with bars, venue, fee model, and rules | `MissionConfigBuilder` |
 | `mission/manager.py` | 570 | Run preparation/resume, preset expansion, walk-forward IS/OOS window generation (with optional `embargo_days`), Top-K OOS mission materialization, pending IS/OOS iteration | `_local_now_naive()`, `MissionManager` |
 | `mission/schemas.py` | 169 | Run/mission record models (`RunParams.embargo_days`, `RunRecord.oos_status`) and inbound/outbound mission config DTOs | `RunParams`, `RunRecord`, `MissionInbound`, `MissionRecord`, `MissionOutbound` |
-| `mission/store.py` | 948 | `MissionStore` protocol + `PostgresMissionStore` (uses `mission/sql/init.sql`) + `InMemoryMissionStore`, including `preset_evaluations` and `oos_selections` CRUD | `INIT_SQL_PATH`, `_local_now_naive()`, `_mission_sort_key()`, `MissionStore`, `PostgresMissionStore`, `InMemoryMissionStore` |
+| `mission/store/__init__.py` | 19 | Re-exports `MissionStore`, `PostgresMissionStore`, `InMemoryMissionStore`, and shared helpers | `INIT_SQL_PATH`, `_local_now_naive()`, `_mission_sort_key()`, `MissionStore`, `PostgresMissionStore`, `InMemoryMissionStore` |
+| `mission/store/common.py` | 111 | Shared `MissionStore` protocol, SQL path, and sorting or timestamp helpers | `INIT_SQL_PATH`, `MissionStore`, `_local_now_naive()`, `_mission_sort_key()` |
+| `mission/store/memory.py` | 254 | In-memory `MissionStore` implementation for unit tests | `InMemoryMissionStore` |
+| `mission/store/postgres.py` | 421 | Parameterized PostgreSQL CRUD over `backtesting.*` tables | `PostgresMissionStore` |
+| `mission/store/postgres_mappers.py` | 232 | Row-to-model mapping helpers for `PostgresMissionStore` | PostgreSQL row mappers |
 
 ---
 
@@ -28,7 +32,7 @@ flowchart LR
     subgraph Mis["mission/"]
         MGR["manager.py"]
         BLD["builder.py"]
-        STO["store.py"]
+        STO["store/"]
         SCH["schemas.py"]
     end
 
@@ -99,8 +103,8 @@ flowchart LR
 - **External Libraries:** `datetime`, `decimal.Decimal`, `typing.Literal`, `uuid.UUID`, `pydantic`.
 - **Used By (Callers):** `mission/{builder,manager,store}.py`, `oos/{metrics,orchestrator}.py`, `runner.py`.
 
-### 4. `mission/store.py` (948 lines)
-**Purpose:** Defines `MissionStore` protocol, `PostgresMissionStore` (parameterized CRUD over `backtesting.runs`, `backtesting.presets`, `backtesting.missions`, `backtesting.preset_evaluations`, and `backtesting.oos_selections` created by `mission/sql/init.sql`), and `InMemoryMissionStore` test double. Filters `list_pending_missions()` to rows with `config_json IS NOT NULL`.
+### 4. `mission/store/` package
+**Purpose:** Replaces the former monolithic `mission/store.py` with five focused modules. It defines the `MissionStore` protocol (`common.py`), `PostgresMissionStore` (`postgres.py` plus row mappers in `postgres_mappers.py`), and `InMemoryMissionStore` (`memory.py`). `mission/store/__init__.py` re-exports the public symbols. `list_pending_missions()` filters to rows with `config_json IS NOT NULL`.
 - **Imports From This Repo:** `market_data.db.pool.DatabasePool`, `mission.schemas`, `oos.schemas`, `preset.schemas`.
 - **External Libraries:** `datetime`, `decimal.Decimal`, `pathlib.Path`, `typing.{Any, Protocol}`, `uuid.UUID`, `psycopg.types.json.Jsonb`.
 - **Used By (Callers):** `main.py`, `mission/manager.py`, `tests/backtesting/{test_entry_point_and_runner,test_mission_refactor,test_oos_selection_and_execution}.py`.

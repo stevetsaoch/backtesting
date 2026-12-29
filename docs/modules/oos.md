@@ -10,9 +10,9 @@ The `oos/` module implements post-in-sample (IS) **Out-of-Sample (OOS) preset se
 |---|---|---|---|
 | `oos/__init__.py` | 23 | Lightweight re-export of `oos.schemas` value objects (avoids circular imports) | `OOSSelectionConfig`, `PresetMetrics`, `PresetEvaluation`, `OOSCycleReport`, `OOSRunSummary`, `OOSStatus` |
 | `oos/schemas.py` | 114 | Immutable Pydantic V2 schemas for selection config, metrics, evaluations, and cycle/run summaries | `OOSSelectorName`, `OOSCycleStatus`, `OOSStatus`, `OOSSelectionConfig`, `PresetMetrics`, `PresetEvaluation`, `OOSCycleReport`, `OOSRunSummary` |
-| `oos/metrics.py` | 300 | Multi-mission equity/trade metrics aggregator, Deflated Sharpe Ratio (DSR), and Walk-Forward Efficiency (WFE) | `compute_preset_metrics()`, `attach_deflated_sharpe_ratios()`, `compute_wfe()` |
+| `oos/metrics.py` | 323 | Multi-mission equity and trade metrics aggregator (with overflow guard and terminal equity reconciliation), Deflated Sharpe Ratio (DSR), and Walk-Forward Efficiency (WFE) | `compute_preset_metrics()`, `attach_deflated_sharpe_ratios()`, `compute_wfe()` |
 | `oos/selector.py` | 378 | Sweep-grid coordinate inference, hard quality gates, and pluggable `PresetSelector` implementations | `infer_sweep_coordinates()`, `evaluate_quality_gates()`, `PresetSelector`, `PlateauRiskSelector`, `CompositeSelector`, `SharpeSelector`, `SELECTOR_REGISTRY` |
-| `oos/orchestrator.py` | 354 | End-to-end per-cycle IS evaluation, OOS mission materialization, OOS execution, WFE reporting, and dual persistence | `OOSRunnerProtocol`, `OOSOrchestrator` |
+| `oos/orchestrator.py` | 356 | End-to-end per-cycle IS evaluation, OOS mission materialization, OOS execution, incremental cycle evaluation persistence, WFE reporting, and dual persistence | `OOSRunnerProtocol`, `OOSOrchestrator` |
 
 ---
 

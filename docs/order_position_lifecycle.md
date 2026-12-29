@@ -1,6 +1,6 @@
-# Order & Position Lifecycle (`order/`, `position/`)
+# Order and position lifecycle (`order/`, `position/`)
 
-This document covers ticket composition, pre/post-order validation, state tracking (`OrderState` / `PositionState`), MAE/MFE updates, and exit / forced-close evaluation.
+This reference document describes ticket composition, pre-order and post-order validation, state tracking (`OrderState` and `PositionState`), MAE and MFE updates, and exit or forced-close evaluation.
 
 ---
 
@@ -54,9 +54,10 @@ flowchart TD
 ### `order/`
 | File | Responsibility | Key Symbols |
 |---|---|---|
-| `order/order.py` | Order/position state enums, `OrderTicket` Pydantic DTO, and `OrderTicketManager` bookkeeping (timestamps, MAE/MFE, fees, realized PnL, event emission) | `OrderState`, `OrderRole`, `PositionState`, `OrderTicket`, `OrderTicketManager` |
-| `order/composer.py` | Builds parent entry + child stop-loss `OrderTicketGroup`s and forced-close tickets; resolves EOD close time via `TradingCalendarService` (clamped for early closes) | `OrderTicketGroup`, `OrderTicketComposer`, `ORBOrderTicketComposer`, `ForcedCloseOrderComposer` |
-| `order/validator.py` | Pre-order (instrument-level) and post-order (ticket-level) validation checks using the `validation_result` decorator; emits `PRE_ORDER_VALIDATED`, `POST_ORDER_VALIDATED`, and `OPPORTUNITY_DROPPED` | `OrderValidator`, `ORBLongOrderValidator` |
+| `order/order.py` | Order and position state enums, `OrderTicket` Pydantic DTO, and `OrderTicketManager` bookkeeping (timestamps, MAE and MFE, partial-fill handling, fees, realized PnL, event emission) | `OrderState`, `OrderRole`, `PositionState`, `OrderTicket`, `OrderTicketManager` |
+| `order/composer.py` | Builds parent entry and child stop-loss `OrderTicketGroup` objects and forced-close tickets, resolves EOD close time with early-close clamping, and sizes orders against account-wide deployed balance | `OrderTicketGroup`, `OrderTicketComposer`, `ORBOrderTicketComposer`, `ForcedCloseOrderComposer` |
+| `order/validator.py` | Pre-order (instrument-level) and post-order (ticket-level) validation checks using the `validation_result` decorator. Emits `PRE_ORDER_VALIDATED`, `POST_ORDER_VALIDATED`, and `OPPORTUNITY_DROPPED` | `OrderValidator`, `ORBLongOrderValidator` |
+| `order/helpers.py` | Shared intraday calculation helpers reused by composer and validator | `get_last_bar()`, `get_intraday_realized_profit()`, `get_intraday_unrealized_profit()` |
 | `order/registry.py` | Maps `"orb_order_composer"` and `"orb_long_order_validator"` | `ORDER_COMPOSER_REGISTRY`, `ORDER_VALIDATOR_REGISTRY` |
 
 > **Shared-book invariant:** `OrderTicketManager.reset()` clears `self._books` in place rather than rebinding it, preserving the shared dict reference held by `BaseCustomStrategy` and `BacktestingRunner`.

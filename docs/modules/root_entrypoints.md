@@ -9,13 +9,13 @@ The root directory hosts the 5 CLI entrypoints (`startup.py`, `audit_data.py`, `
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
 | `main.py` | 360 | Refactored backtesting CLI wiring Postgres, providers, `preset/loader.py`, `MissionManager`, `BacktestingRunner`, and `OOSOrchestrator` (with `--skip-oos`, `--oos-only`, `--embargo-days`, and selector/gate overrides) | `PROJECT_ROOT`, `DEFAULT_PRESETS_DIR`, `build_parser()`, `run_backtest()`, `main()` |
-| `runner.py` | 414 | Builds Nautilus `BacktestEngine` per IS or OOS mission (`cycle_run`, `debug_cycle_run`, `oos_run`), attaches actor/strategy/events, saves HTML tearsheets | `SharedInfo`, `BacktestingRunner` |
-| `startup.py` | 6 | CLI shim → `market_data.startup:main` | — |
-| `audit_data.py` | 6 | CLI shim → `market_data.data.auditor:main` | — |
-| `transform_data.py` | 6 | CLI shim → `market_data.transformer.runner:main` | — |
+| `runner.py` | 444 | Builds Nautilus `BacktestEngine` per IS or OOS mission (`cycle_run`, `debug_cycle_run`, `oos_run`), attaches actor, strategy, and events, flushes events on exceptions, and saves HTML tearsheets | `SharedInfo`, `BacktestingRunner` |
+| `startup.py` | 6 | CLI shim → `market_data.startup:main` | None |
+| `audit_data.py` | 6 | CLI shim → `market_data.data.auditor:main` | None |
+| `transform_data.py` | 6 | CLI shim → `market_data.transformer.runner:main` | None |
 | `launch_gui.py` | 68 | CLI launcher for NiceGUI viewer (`/`, `/events`, and `/summary`) | `parse_args()`, `main()` |
-| `config.py` | 57 | Eagerly loads `env/config.toml` into typed Pydantic singletons | `PROJECT_ROOT`, `ENV_PATH`, `*_CONFIG` |
-| `log_config.py` | 25 | Configures `loguru` stderr + rotating log + JSONL structured sinks | — |
+| `config.py` | 108 | Lazily loads `env/config.toml` through `__getattr__` and `@lru_cache` into typed Pydantic singletons | `PROJECT_ROOT`, `ENV_PATH`, `clear_config_cache()`, `*_CONFIG` |
+| `log_config.py` | 45 | Exposes `configure_logging()` to attach `loguru` stderr, rotating log, and JSONL structured sinks explicitly | `DEFAULT_LOG_DIR`, `configure_logging()`, `logger` |
 | `schemas.py` | 667 | Central Pydantic V2 schema library (env, IBKR legacy, Nautilus, unified preset/sweep DTOs, `Operator`) | `AlpacaConfig`, `PostgresConfig`, `Operator`, `SweepConfig`, `*Preset`, etc. |
 | `util.py` | 173 | Thread-safe pacing/ID helpers, file finder, dynamic class loader, Pydantic↔DataFrame converter | `PacingController`, `RequestIdManager`, `find_files()`, `load_class_from_path()`, `enum_value_factory()`, `PydanticModelPandasDataframeTransformer` |
 
@@ -86,13 +86,13 @@ flowchart LR
 - **`launch_gui.py` (61L)** → imports `gui.app.build_ui`, `gui.settings.load_settings`, `argparse`, `nicegui.ui`.
 
 ### Shared Foundation
-- **`config.py` (57L)**
-  - *Imports From This Repo:* `schemas` (9 config models).
-  - *External Libraries:* `pathlib.Path`, `typing.Any`, `toml`.
-  - *Used By (Callers):* `main.py`, `market_data/{startup,db/compose,db/init_db,calendar/manager,corporate_actions/manager,data/auditor,transformer/runner}.py`, `tests/market_data/{test_asset_sync,test_calendar_and_corporate_actions}.py`.
-- **`log_config.py` (25L)** — leaf config module (`sys`, `pathlib.Path`, `loguru.logger`).
-- **`schemas.py` (667L)** — leaf schema hub imported across `config.py`, `market_data/*`, `mission/*`, `preset/*`, `indicator/schemas.py`, `trading_rule/schemas.py`, `trading_signal/*`, `runner.py`, and tests.
-- **`util.py` (173L)** — leaf utility module; `enum_value_factory` is imported by `candidate/schemas.py` (line 5).
+- **`config.py` (108L)**
+  - Imports from this repo: `schemas` (9 config models).
+  - External libraries: `functools.lru_cache`, `pathlib.Path`, `typing.Any`, `toml`.
+  - Used by: `main.py`, `market_data/{startup,db/compose,db/init_db,calendar/manager,corporate_actions/manager,data/auditor/cli,transformer/runner}.py`, and tests.
+- **`log_config.py` (45L)** is a leaf module (`sys`, `pathlib.Path`, `loguru.logger`) with no import-time side effects. Call `configure_logging()` explicitly.
+- **`schemas.py` (667L)**: leaf schema hub imported across `config.py`, `market_data/*`, `mission/*`, `preset/*`, `indicator/schemas.py`, `trading_rule/schemas.py`, `trading_signal/*`, `runner.py`, and tests.
+- **`util.py` (173L)**: leaf utility module; `enum_value_factory` is imported by `candidate/schemas.py` (line 5).
 
 ---
 

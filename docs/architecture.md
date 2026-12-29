@@ -1,6 +1,6 @@
-# System Architecture & Database Schema
+# System architecture and database schema
 
-This document gives the whole-system view of the `backtesting` workspace: data ingestion, catalog transformation, mission orchestration, the NautilusTrader execution engine, event storage, and the NiceGUI viewer.
+This reference document describes the `backtesting` workspace: data ingestion, catalog transformation, mission orchestration, the NautilusTrader execution engine, event storage, and the NiceGUI viewer.
 
 ---
 
@@ -49,9 +49,10 @@ flowchart LR
     EVT --> GUI
 ```
 
-### Key Configuration Sources
-- **`env/config.toml`** *(gitignored)*: single source of truth for Postgres credentials & container settings (`[database.postgres]`), Alpaca API keys (`[alpaca]`), external volume paths (`[project]`, `[market-data]`), audit tuning (`[market-data.audit]`), Nautilus catalog paths (`[nautilus]`), and venue settings (`[venue]`). Loaded via [`config.py`](../config.py) (and defensively in [`gui/settings.py`](../gui/settings.py) so the GUI runs without Postgres or `config.toml`).
-- **`docker-compose.yml`** *(gitignored)*: generated atomically in realtime from `[database.postgres]` with `0o600` permissions before starting Postgres.
+### Key configuration sources
+
+- **`env/config.toml`** (gitignored): Single source of truth for Postgres credentials and container settings (`[database.postgres]`), Alpaca API keys (`[alpaca]`), external volume paths (`[project]`, `[market-data]`), audit tuning (`[market-data.audit]`), Nautilus catalog paths (`[nautilus]`), and venue settings (`[venue]`). Loaded lazily through [`config.py`](../config.py). The GUI reads it defensively in [`gui/settings.py`](../gui/settings.py) so it runs without Postgres or `config.toml`.
+- **`docker-compose.yml`** (gitignored): Generated atomically from `[database.postgres]` with `0o600` permissions before starting Postgres.
 
 ---
 
@@ -306,9 +307,9 @@ erDiagram
 
 ---
 
-## Timestamp & Timezone Conventions
+## Timestamp and timezone conventions
 
-All timestamp columns in Postgres use `TIMESTAMP WITHOUT TIME ZONE` (no offset stored):
+NautilusTrader runs internally in UTC. User and config input datetimes (such as `trading_start` and `daily_reset_at`) may be specified in US Eastern (`America/New_York`). All timestamp columns in Postgres use `TIMESTAMP WITHOUT TIME ZONE`:
 
 | Category | Columns / Fields | Clock Used |
 |---|---|---|

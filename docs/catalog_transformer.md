@@ -1,6 +1,6 @@
-# Nautilus Catalog Transformer (`transform_data.py`, `market_data/transformer/`, `market_data/catalog_codec.py`)
+# Nautilus catalog transformer (`transform_data.py`, `market_data/transformer/`, `market_data/catalog_codec.py`)
 
-This pipeline converts audited raw monthly Parquet bar files (tracked in `market_data.bar_index`) into NautilusTrader `ParquetDataCatalog` files, verifies existing catalog files by bar count and first/last UTC timestamps, and records status in `market_data.nautilus_bar_index`.
+This reference document describes the pipeline that converts audited raw monthly Parquet bar files (tracked in `market_data.bar_index`) into NautilusTrader `ParquetDataCatalog` files, verifies existing catalog files by bar count and first and last UTC timestamps, and records status in `market_data.nautilus_bar_index`.
 
 ---
 
@@ -37,7 +37,7 @@ flowchart TD
 
 | File | Responsibility | Key Symbols |
 |---|---|---|
-| `transform_data.py` | Thin CLI shim delegating to `market_data.transformer.runner:main` | — |
+| `transform_data.py` | Thin CLI shim delegating to `market_data.transformer.runner:main` | None |
 | `market_data/transformer/runner.py` | Multi-threaded orchestration, incremental skip logic, background launch, CLI parser | `RawBarIndexReader`, `NautilusBarIndexStore`, `CatalogTransformRunner`, `run_catalog_transform()`, `launch_transform_background()`, `main()` |
 | `market_data/transformer/transformer.py` | Timeframe parsing, Nautilus `Equity`/`BarType` builders, Parquet→`Bar` conversion, interval file discovery, summary comparison | `MonthTransformOutcome`, `CatalogDataTransformer`, `resolve_bar_spec()`, `build_bar_type()`, `build_equity_instrument()`, `prepare_bars_df()`, `expected_bar_summary()`, `inspect_catalog_files()`, `compare_bar_summaries()` |
 | `market_data/transformer/repository.py` | Parameterized Postgres CRUD for `market_data.nautilus_bar_index` | `NautilusBarIndexRepository` (`get_by_symbol()`, `get_by_symbols()`, `upsert()`) |

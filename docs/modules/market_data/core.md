@@ -60,10 +60,10 @@ flowchart LR
 
 ## Per-File Documentation & Connections
 
-- **`market_data/catalog_codec.py` (70L)** — leaf module (no repo imports). Used by `gui/bar_loader.py` (line 13) and `market_data/provider/catalog_loader.py` (line 50).
-- **`market_data/rate_limiter.py` (151L)** — leaf module (no repo imports). Used by `market_data/corporate_actions/manager.py` (line 14) and `market_data/data/auditor.py` (line 213).
-- **`market_data/schemas.py` (266L)** — leaf Pydantic schema hub imported by every `market_data/*` subpackage, `tests/market_data/*`, `tests/backtesting/test_mission_refactor.py`, and `tests/backtesting/test_session_alignment.py`.
-- **`market_data/startup.py` (445L)** — imports `config`, `schemas`, `market_data.db`, `market_data.schemas`, `market_data.{asset,calendar,corporate_actions}.{manager,repository}`, and `market_data.data.auditor`. Used by `startup.py` (line 3) and `tests/market_data/test_startup.py` (line 15).
+- **`market_data/catalog_codec.py` (70L)**: leaf module (no repo imports). Used by `gui/bar_loader.py` (line 13) and `market_data/provider/catalog_loader.py` (line 50).
+- **`market_data/rate_limiter.py` (151L)** is a leaf module with no repo imports. It is used by `market_data/corporate_actions/manager.py` and `market_data/data/auditor/`.
+- **`market_data/schemas.py` (266L)**: leaf Pydantic schema hub imported by every `market_data/*` subpackage, `tests/market_data/*`, `tests/backtesting/test_mission_refactor.py`, and `tests/backtesting/test_session_alignment.py`.
+- **`market_data/startup.py` (445L)**: imports `config`, `schemas`, `market_data.db`, `market_data.schemas`, `market_data.{asset,calendar,corporate_actions}.{manager,repository}`, and `market_data.data.auditor`. Used by `startup.py` (line 3) and `tests/market_data/test_startup.py` (line 15).
 
 ---
 

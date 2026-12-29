@@ -8,9 +8,10 @@ The `order/` module manages the entire order ticket lifecycle: pre-order validat
 
 | File | Lines | Role | Key Symbols |
 |---|---|---|---|
-| `order/order.py` | 692 | State enums, `OrderTicket` Pydantic model, and `OrderTicketManager` bookkeeping & event emission | `OrderState`, `OrderRole`, `PositionState`, `OrderTicket`, `OrderTicketManager` |
-| `order/composer.py` | 442 | Builds parent+child `OrderTicketGroup`s and forced-close orders (with early-close clamping) | `OrderTicketGroup`, `OrderTicketComposer`, `ORBOrderTicketComposer`, `ForcedCloseOrderComposer` |
-| `order/validator.py` | 390 | Pre-order & post-order checks via `validation_result` decorator | `OrderValidator`, `ORBLongOrderValidator` |
+| `order/order.py` | 706 | State enums, `OrderTicket` Pydantic model, and `OrderTicketManager` bookkeeping (including partial fills, MAE, MFE, and event emission) | `OrderState`, `OrderRole`, `PositionState`, `OrderTicket`, `OrderTicketManager` |
+| `order/composer.py` | 435 | Builds parent and child `OrderTicketGroup` objects and forced-close orders (with early-close clamping and account-wide deployed balance) | `OrderTicketGroup`, `OrderTicketComposer`, `ORBOrderTicketComposer`, `ForcedCloseOrderComposer` |
+| `order/validator.py` | 378 | Pre-order and post-order checks through the `validation_result` decorator | `OrderValidator`, `ORBLongOrderValidator` |
+| `order/helpers.py` | 61 | Shared intraday bar and PnL helpers used by composer and validator | `get_last_bar()`, `get_intraday_realized_profit()`, `get_intraday_unrealized_profit()` |
 | `order/registry.py` | 7 | Maps `"orb_order_composer"` and `"orb_long_order_validator"` | `ORDER_COMPOSER_REGISTRY`, `ORDER_VALIDATOR_REGISTRY` |
 
 ---
@@ -84,8 +85,8 @@ flowchart LR
 ### 1. `order/order.py` (692 lines)
 **Purpose:** Core state enums (`OrderState`, `OrderRole`, `PositionState`), `OrderTicket` DTO with custom `convert_data_type` serializer, and `OrderTicketManager` tracking the shared `order_ticket_book` (timestamps, filled price/qty, costs, realized PnL, MAE/MFE, and lifecycle events).
 - **Imports From This Repo:**
-  - `protocols.provider.ClockProvider` — stamps event/transition UTC timestamps.
-  - `event.manager.EventManager` & `event.schemas.*` — emits all `ORDER_*`, `POSITION_*`, and `OPPORTUNITY_DROPPED` events.
+  - `protocols.provider.ClockProvider`: stamps event/transition UTC timestamps.
+  - `event.manager.EventManager` & `event.schemas.*`: emits all `ORDER_*`, `POSITION_*`, and `OPPORTUNITY_DROPPED` events.
 - **External Libraries:** `enum`, `datetime`, `pandas`, `typing.Literal`, `decimal.Decimal`, `collections.defaultdict`, `pydantic`, `nautilus_trader.model` (`Order`, `InstrumentId`, `ClientOrderId`, `PositionId`, `Bar`, `OrderSide`, `OrderType`, `TimeInForce`, `Price`, `Quantity`, `Money`).
 - **Used By (Callers):** `order/composer.py` (line 21), `order/validator.py` (line 16), `runner.py` (line 36), `strategy/base.py` (line 30), `strategy/intraday.py` (line 6), `tests/backtesting/test_trading_engine_fixes.py` (line 31).
 
@@ -107,6 +108,12 @@ flowchart LR
 - **Used By (Callers):** `strategy/base.py` (line 29).
 
 ---
+
+### 5. `order/helpers.py` (61 lines)
+**Purpose:** Shared helper functions extracted from `order/composer.py` and `order/validator.py` for fetching the most recent bar and summing intraday realized and unrealized PnL (UTC trading date).
+- **Imports From This Repo:** `protocols.provider.CacheInfoProvider`, `trading_rule.schemas.TradingRule`.
+- **External Libraries:** `datetime`, `decimal.Decimal`, `nautilus_trader.core.datetime.unix_nanos_to_dt`, `nautilus_trader.model.{Bar, BarType, InstrumentId}`, `nautilus_trader.model.enums.PositionSide`.
+- **Used By (Callers):** `order/composer.py`, `order/validator.py`.
 
 ## Related Documentation
 - Subsystem overview: [order_position_lifecycle.md](../order_position_lifecycle.md)

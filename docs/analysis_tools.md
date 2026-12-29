@@ -1,6 +1,6 @@
-# Offline Analysis Tools (`analysis/`)
+# Offline analysis tools (`analysis/`)
 
-This document covers the standalone exploratory analysis utility under `analysis/`.
+This reference document describes the standalone exploratory analysis utility under `analysis/`.
 
 ---
 

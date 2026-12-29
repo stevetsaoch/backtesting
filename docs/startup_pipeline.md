@@ -1,13 +1,13 @@
-# System Startup Pipeline
+# System startup pipeline
 
-Entrypoints: `startup.py` / `python -m market_data.startup` (`market_data/startup.py`).
+Entrypoints: `startup.py` and `python -m market_data.startup` (`market_data/startup.py`).
 
-## Startup Flowchart
+## Startup flowchart
 
 ```mermaid
 flowchart TD
     A["system_startup()"] --> B["1. verify_volume_mounted(data_dir)"]
-    B -- "Not mounted / missing" --> E1["Raise StartupError\n(fail fast)"]
+    B -- "Not mounted or missing" --> E1["Raise StartupError\n(fail fast)"]
     B -- "Mounted" --> C["2 & 3. ensure_pgdata_dir(pgdata_dir)"]
     C -- "Does not exist" --> C1["mkdir pgdata_dir\n(fresh initdb on container boot)"]
     C -- "Contains PG_VERSION" --> C2["Reuse existing PG cluster"]
@@ -22,17 +22,19 @@ flowchart TD
     D3 --> S5["5. Sync market_data.assets\n(unless --skip-asset-sync)"]
     S5 --> S6["Sync market_data.market_calendar\n(unless --skip-calendar-sync)"]
     S6 --> S7["Sync market_data.corporate_actions\n(unless --skip-corporate-actions-sync)"]
-    S7 --> S8{"Audit flag?"}
+    S7 --> S8{"Audit or summary flags?"}
     S8 -- "--audit-data" --> A1["Run BarDataAuditor synchronously"]
     S8 -- "--audit-data-bg" --> A2["Spawn detached incremental audit\n(logs/audit_data.log)"]
-    S8 -- "--full-audit-bg" --> A3["Spawn detached FULL audit\n(logs/audit_data.log)"]
+    S8 -- "--full-audit-bg" --> A3["Spawn detached full audit\n(logs/audit_data.log)"]
+    S8 -- "--run-summary" --> SUM["Run MarketDataSummaryRunner synchronously"]
     S8 -- "None (default)" --> DONE["Return SystemStartupResult JSON"]
     A1 --> DONE
     A2 --> DONE
     A3 --> DONE
+    SUM --> DONE
 ```
 
-## Execution Sequence
+## Execution sequence
 
 ```mermaid
 sequenceDiagram
@@ -50,31 +52,27 @@ sequenceDiagram
     CLI->>DB: open() + init_schema(init.sql)
     CLI->>ALP: get_all_assets(US_EQUITY, ACTIVE + INACTIVE)
     ALP-->>DB: bulk COPY upsert market_data.assets
-    CLI->>ALP: get_calendar(2016-01-01 .. today + 365d)
+    CLI->>ALP: get_calendar(2016-01-01 to today + 365d)
     ALP-->>DB: bulk COPY upsert market_data.market_calendar
-    CLI->>ALP: get_corporate_actions(max_process_date - 7d .. today)
+    CLI->>ALP: get_corporate_actions(max_process_date - 7d to today)
     ALP-->>DB: bulk COPY upsert market_data.corporate_actions
 ```
 
----
-
-## Function Reference
+## Function reference
 
 | Module | Function | Responsibility |
 |---|---|---|
-| `market_data/db/compose.py` | `render_docker_compose(cfg)` | Renders YAML from `PostgresConfig` with safe double-quoting (`$` escaped as `$$`) and `pg_isready` healthcheck using `$$POSTGRES_USER` / `$$POSTGRES_DB` |
-| `market_data/db/compose.py` | `write_docker_compose(cfg, output_path)` | Atomically writes `docker-compose.yml` via temp file + `os.replace` with `0o600` permissions |
-| `market_data/startup.py` | `verify_volume_mounted(target_dir)` | Checks `/Volumes/<name>` mount status on macOS (or ancestor mount point) and fails fast with `StartupError` if unmounted |
-| `market_data/startup.py` | `ensure_pgdata_dir(pgdata_dir)` | Verifies volume mount, creates missing dir, reuses existing `PG_VERSION` cluster, cleans stray `.DS_Store`, or fails fast on unexpected non-empty dir |
-| `market_data/startup.py` | `start_database(cfg)` | Regenerates `docker-compose.yml`, verifies `docker info`, runs `docker compose -f ... up -d --wait` |
-| `market_data/startup.py` | `startup_sync_assets(db)` | Syncs US Equity assets (active + inactive) from Alpaca into `market_data.assets` |
-| `market_data/startup.py` | `startup_sync_calendar(db)` | Syncs US trading calendar into `market_data.market_calendar` |
+| `market_data/db/compose.py` | `render_docker_compose(cfg)` | Renders YAML from `PostgresConfig` with double-quoting (`$` escaped as `$$`) and a `pg_isready` healthcheck using `$$POSTGRES_USER` and `$$POSTGRES_DB` |
+| `market_data/db/compose.py` | `write_docker_compose(cfg, output_path)` | Writes `docker-compose.yml` atomically through a temp file and `os.replace` with `0o600` permissions |
+| `market_data/startup.py` | `verify_volume_mounted(target_dir)` | Checks `/Volumes/<name>` mount status on macOS (or ancestor mount point) and raises `StartupError` if unmounted |
+| `market_data/startup.py` | `ensure_pgdata_dir(pgdata_dir)` | Verifies volume mount, creates a missing directory, reuses an existing `PG_VERSION` cluster, cleans stray `.DS_Store`, or raises `StartupError` on an unexpected non-empty directory |
+| `market_data/startup.py` | `start_database(cfg)` | Regenerates `docker-compose.yml`, checks `docker info`, and runs `docker compose -f ... up -d --wait` |
+| `market_data/startup.py` | `startup_sync_assets(db)` | Syncs US equity assets (active and inactive) from Alpaca into `market_data.assets` |
+| `market_data/startup.py` | `startup_sync_calendar(db)` | Syncs the US trading calendar into `market_data.market_calendar` |
 | `market_data/startup.py` | `startup_sync_corporate_actions(db)` | Syncs corporate actions incrementally into `market_data.corporate_actions` |
-| `market_data/startup.py` | `system_startup(...)` | Orchestrates all startup steps and returns `SystemStartupResult` |
+| `market_data/startup.py` | `system_startup(...)` | Runs all startup steps and returns `SystemStartupResult` |
 
----
-
-## CLI Flags (`python startup.py`)
+## CLI flags (`python startup.py`)
 
 | Flag | Effect |
 |---|---|
@@ -85,3 +83,4 @@ sequenceDiagram
 | `--audit-data` | Run `BarDataAuditor` synchronously after startup syncs |
 | `--audit-data-bg` | Launch incremental `BarDataAuditor` detached (`logs/audit_data.log`) |
 | `--full-audit-bg` | Launch full `BarDataAuditor` (`--full-audit`) detached (`logs/audit_data.log`) |
+| `--run-summary` | Run incremental `market_data.summary` aggregation (`1Hour` and `1Day` ET bars) synchronously |

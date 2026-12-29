@@ -22,7 +22,7 @@ flowchart LR
         MAIN["main.py"]
         START["market_data/startup.py"]
         REPOS["market_data/{asset,calendar,corporate_actions,data,transformer,summary}/repository.py"]
-        MSTO["mission/store.py"]
+        MSTO["mission/store/"]
         TST["tests/market_data/test_startup.py"]
     end
 
@@ -55,9 +55,9 @@ flowchart LR
 
 ## Per-File Documentation & Connections
 
-- **`market_data/db/compose.py` (94L)** — imports `config.POSTGRES_CONFIG`, `schemas.PostgresConfig`. Used by `market_data/db/__init__.py`, `market_data/startup.py` (line 29), `tests/market_data/test_startup.py` (line 13).
-- **`market_data/db/init_db.py` (20L)** — imports `config.POSTGRES_CONFIG`, `market_data.db.pool.DatabasePool`. Used by `market_data/db/__init__.py` (line 6) and callers importing `init_schema`.
-- **`market_data/db/pool.py` (74L)** — imports `schemas.PostgresConfig`. Used by `main.py` (121), `mission/store.py` (11), and every repository under `market_data/*/repository.py`.
+- **`market_data/db/compose.py` (94L)**: imports `config.POSTGRES_CONFIG`, `schemas.PostgresConfig`. Used by `market_data/db/__init__.py`, `market_data/startup.py` (line 29), `tests/market_data/test_startup.py` (line 13).
+- **`market_data/db/init_db.py` (20L)**: imports `config.POSTGRES_CONFIG`, `market_data.db.pool.DatabasePool`. Used by `market_data/db/__init__.py` (line 6) and callers importing `init_schema`.
+- **`market_data/db/pool.py` (74L)** imports `schemas.PostgresConfig`. It is used by `main.py`, `mission/store/`, and every repository under `market_data/*/repository.py`.
 
 ---
 

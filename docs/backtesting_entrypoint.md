@@ -8,7 +8,7 @@ This document describes how `main.py` loads a preset, initializes or resumes a r
 
 ```mermaid
 flowchart TD
-    CLI["python main.py [flags]\n(build_parser -> run_backtest)"] --> CFG["config.py\n(env/config.toml resolved via __file__)"]
+    CLI["python main.py [flags]\n(build_parser -> run_backtest)"] --> CFG["config.py\n(lazy load of env/config.toml)"]
     CFG --> PR["preset/loader.py (lazy)\nload_preset(args.preset)\n(only invoked on new run;\nskipped on resume)"]
     CFG --> POOL["DatabasePool(POSTGRES_CONFIG).open()"]
 
@@ -99,7 +99,9 @@ After the IS mission loop ends, `BacktestingRunner` calls `MissionManager.finali
 - **If any `is` mission is still `pending`, `running`, or `failed`** (for example, you ran `--rounds 1` out of 24 IS missions): the run **stays `active`** so the next `main.py` call automatically resumes from the next unfinished mission.
 - **When all `is` missions are `completed`**:
   - With `--skip-oos`: `oos_status` is set to `'skipped'` and `runs.status` transitions to `'completed'`.
-  - Without `--skip-oos` (default): `OOSOrchestrator.run()` evaluates IS presets per cycle (hard quality gates + `plateau_risk` / `composite` / `sharpe` selector + Deflated Sharpe Ratio), materializes Top-K OOS missions (`c|<cycle>|oos|r|<rank>|prest|<preset_index>`) with fresh preset starting balances, executes them via `BacktestingRunner.oos_run()`, computes Walk-Forward Efficiency (WFE), and transitions `oos_status = 'completed'` and `runs.status = 'completed'`.
+  - Without `--skip-oos` (default): `OOSOrchestrator.run()` evaluates IS presets per cycle (hard quality gates, `plateau_risk`, `composite`, or `sharpe` selector, and Deflated Sharpe Ratio), materializes Top-K OOS missions (`c|<cycle>|oos|r|<rank>|prest|<preset_index>`) with fresh preset starting balances, executes them through `BacktestingRunner.oos_run()`, computes Walk-Forward Efficiency (WFE), persists cycle evaluations incrementally, and transitions `oos_status = 'completed'` and `runs.status = 'completed'`.
+  - `BacktestingRunner` flushes buffered event streams even when a mission raises an exception.
+  - `oos/metrics.py` guards annualized return calculation against overflow and reconciles the terminal equity point against mission `ending_balance`.
   - If no preset passes the IS quality gates in a cycle (and `--allow-fallback` is not set), that cycle records `status = 'no_qualifying_preset'` and skips OOS execution.
 - **Standalone OOS (`--oos-only --run-id <uuid>`):** Runs or re-runs `OOSOrchestrator` on any completed IS run without re-running IS missions.
 
@@ -118,11 +120,11 @@ After the IS mission loop ends, `BacktestingRunner` calls `MissionManager.finali
 | `backtesting.oos_selections` | `(run_id, cycle)` | Per-cycle OOS selection config, `selector`, `status`, `trials_count`, `selected_preset_indices`, and Walk-Forward Efficiency (`wfe_return_json`, `wfe_sharpe_json`). |
 
 ### Disk Output (`record_dir/<preset>/<run_id>/`)
-- `<mission_id>/events/events_<YYYY-MM-DD>_<chunk>.parquet` — Typed event chunks (lifecycle, funnel, orders, positions).
-- `<mission_id>/references/<name>.parquet` — Universe, signal, and watchlist reference DataFrames.
-- `reports/<mission_id>.html` — NautilusTrader tearsheet for each completed mission.
-- `oos_summary.json` — Full `OOSRunSummary` JSON (per-cycle selections, IS evaluations, OOS metrics, WFE).
-- `preset_evaluations.parquet` — Flattened IS + OOS preset evaluation table for Postgres-free GUI / DuckDB inspection.
+- `<mission_id>/events/events_<YYYY-MM-DD>_<chunk>.parquet`: Typed event chunks (lifecycle, funnel, orders, positions).
+- `<mission_id>/references/<name>.parquet`: Universe, signal, and watchlist reference DataFrames.
+- `reports/<mission_id>.html`: NautilusTrader tearsheet for each completed mission.
+- `oos_summary.json`: Full `OOSRunSummary` JSON (per-cycle selections, IS evaluations, OOS metrics, WFE).
+- `preset_evaluations.parquet`: Flattened IS + OOS preset evaluation table for Postgres-free GUI / DuckDB inspection.
 
 ---
 

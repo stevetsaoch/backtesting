@@ -24,7 +24,7 @@ flowchart LR
         MAIN["main.py"]
         MIS_M["mission/manager.py"]
         MIS_S["mission/schemas.py"]
-        MIS_ST["mission/store.py"]
+        MIS_ST["mission/store/"]
         TST["tests/backtesting/\ntest_preset_loader_and_expander.py\ntest_entry_point_and_runner.py\ntest_mission_refactor.py"]
     end
 

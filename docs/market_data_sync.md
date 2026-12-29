@@ -1,6 +1,6 @@
-# Market Data Sync Pipelines
+# Market data sync pipelines
 
-Covers the three reference-data sync pipelines executed on every `python startup.py` (and runnable standalone).
+This reference document describes the three reference-data sync pipelines run by `python startup.py` (and available standalone).
 
 ## Overview Flow
 
@@ -45,7 +45,7 @@ flowchart TD
 - **API**: Alpaca v2 `/v2/calendar` (`raw_data=True`), range `2016-01-01` → `today + 365 days`.
 - **ET → UTC conversion**:
   - `open`/`close` (`"09:30"`, `"16:00"`) and `session_open`/`session_close` (`"0400"`, `"2000"`) are parsed as naive `America/New_York` timestamps.
-  - `et_to_naive_utc()` converts them via `ZoneInfo("America/New_York")` → naive UTC (`open_utc`, `close_utc`, `session_open_utc`, `session_close_utc`), automatically handling EST (`-05:00`), EDT (`-04:00`), and early-close days (e.g., `13:00` ET → `18:00` UTC).
+  - `et_to_naive_utc()` converts them through `ZoneInfo("America/New_York")` to naive UTC (`open_utc`, `close_utc`, `session_open_utc`, `session_close_utc`). It handles EST (`-05:00`), EDT (`-04:00`), and early-close days (for example, `13:00` ET becomes `18:00` UTC).
 
 ### 3. Corporate Actions (`market_data.corporate_actions`)
 - **Modules**: `market_data/corporate_actions/manager.py`, `market_data/corporate_actions/repository.py`
@@ -59,4 +59,4 @@ flowchart TD
 - **Composite Primary Key `(id, symbol)`**:
   - `parse_corporate_action_items()` scans all keys matching `key == "symbol" or key.endswith("_symbol")` (`symbol`, `old_symbol`, `new_symbol`, `source_symbol`, `acquiree_symbol`, `acquirer_symbol`) and emits **1 row per involved symbol** sharing the same event `id` and full `payload JSONB`.
   - Example: `GLYC → CBIO` (`name_changes`) produces both `(id, 'GLYC')` and `(id, 'CBIO')`, so `WHERE symbol = 'CBIO'` directly returns all 9 `CBIO` events.
-- **Incremental lookback**: On normal runs, starts at `MAX(process_date) - 7 days` to catch new events and late revisions in ~1–2 seconds.
+- **Incremental lookback**: On normal runs, starts at `MAX(process_date) - 7 days` to catch new events and late revisions in ~1 to 2 seconds.

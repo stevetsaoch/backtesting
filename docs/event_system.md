@@ -55,7 +55,7 @@ flowchart TD
 |---|---|---|
 | `event/schemas.py` | Frozen Pydantic V2 `EventEnvelope` + all typed payload models, `EventType`, `EventRecordLevel`, `OpportunityDropStage`, JSON normalization/parsing | `SCHEMA_VERSION`, `EventRecordLevel`, `EventType`, `OpportunityDropStage`, `BaseEventPayload`, `EventEnvelope`, `should_record_event()`, `serialize_payload_json()`, `parse_payload_json()` |
 | `event/manager.py` | Run/mission-scoped buffered recorder assigning monotonic `seq`, filtering by `EventRecordLevel`, saving reference DataFrames, and flushing on buffer limit or daily rollover | `EventManager` |
-| `event/store.py` | Storage protocol + atomic PyArrow Parquet implementation (writes `.tmp` then `os.replace`) and in-memory test double | `EVENT_PARQUET_SCHEMA`, `EventStore`, `ParquetEventStore`, `InMemoryEventStore` |
+| `event/store.py` | Storage protocol, atomic PyArrow Parquet implementation (writes `.<name>.<pid>.<uuid>.tmp` then `os.replace`), and in-memory test double | `EVENT_PARQUET_SCHEMA`, `EventStore`, `ParquetEventStore`, `InMemoryEventStore` |
 | `event/reader.py` | Read-only analytical helper querying `EventStore` for filtered event lists, universe reference tables, and per-day funnel summaries | `EventReader` |
 
 ---

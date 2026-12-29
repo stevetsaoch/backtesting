@@ -40,7 +40,7 @@ flowchart TD
 
 | Module | Public API | Responsibility |
 |---|---|---|
-| `market_data/provider/calendar.py` | `TradingCalendarService`, `MarketSessionWindow`, `et_datetime_to_naive_utc`, `utc_to_ny_time`, `next_et_time_utc` | Cached trading-day queries, DST-aware ET↔UTC conversion and next-ET scheduling, early-close detection/clamping, and trading-day shifting for warmup windows. |
+| `market_data/provider/calendar.py` | `TradingCalendarService`, `MarketSessionWindow`, `et_datetime_to_naive_utc`, `utc_to_ny_time`, `next_et_time_utc` | Cached trading-day queries, DST-aware ET to UTC conversion and next-ET scheduling, early-close detection and clamping, and trading-day shifting for warmup windows (logs a warning when falling back to calendar days). |
 | `market_data/provider/corporate_actions.py` | `CorporateActionIndex` | Batched window queries over `CorporateActionsRepository.get_by_symbols_in_range()` grouped by symbol. |
 | `market_data/provider/universe.py` | `UniverseProvider`, `PostgresUniverseProvider`, `StaticUniverseProvider`, `iter_year_months` | Resolves tradable symbols with verified `nautilus_bar_index` status (`transformed`, `audited_match`, `replaced`) and optional corporate-action exclusion. |
 | `market_data/provider/catalog_loader.py` | `CatalogBarLoader`, `CatalogLoadResult`, `CatalogCoverageError` | Checks `nautilus_bar_index` coverage (warn or raise), prunes catalog parquet files by filename interval, decodes 128-bit fixed-point OHLCV columns via NumPy/PyArrow, and returns sorted Nautilus `Bar` objects. |

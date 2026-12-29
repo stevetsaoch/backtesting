@@ -19,7 +19,7 @@ The `market_data/asset/` subpackage syncs US equity asset metadata from Alpaca i
 flowchart LR
     subgraph Callers["Used By (Callers)"]
         ST["market_data/startup.py"]
-        AUD["market_data/data/auditor.py"]
+        AUD["market_data/data/auditor/"]
         MAIN["main.py"]
         TST["tests/market_data/test_asset_sync.py"]
     end
@@ -50,8 +50,8 @@ flowchart LR
 
 ## Per-File Documentation & Connections
 
-- **`market_data/asset/manager.py` (101L)** — imports `market_data.asset.repository.AssetRepository`, `market_data.schemas.{AssetFields, AssetSyncResult}`. Used by `market_data/startup.py` (16), `tests/market_data/test_asset_sync.py` (11).
-- **`market_data/asset/repository.py` (196L)** — imports `market_data.db.pool.DatabasePool`, `market_data.schemas.{AssetFields, AssetSyncResult}`. Used by `main.py` (118), `market_data/asset/manager.py` (12), `market_data/data/auditor.py` (31), `market_data/startup.py` (17), `tests/market_data/test_asset_sync.py` (12).
+- **`market_data/asset/manager.py` (101L)**: imports `market_data.asset.repository.AssetRepository`, `market_data.schemas.{AssetFields, AssetSyncResult}`. Used by `market_data/startup.py` (16), `tests/market_data/test_asset_sync.py` (11).
+- **`market_data/asset/repository.py` (196L)** imports `market_data.db.pool.DatabasePool` and `market_data.schemas.{AssetFields, AssetSyncResult}`. It is used by `main.py`, `market_data/asset/manager.py`, `market_data/data/auditor/`, `market_data/startup.py`, and `tests/market_data/test_asset_sync.py`.
 
 ---
 
