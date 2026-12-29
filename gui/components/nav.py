@@ -8,7 +8,7 @@ from nicegui import ui
 
 from gui.components.plotly_chart import BG_COLOR
 
-RoutePath = Literal["/", "/events"]
+RoutePath = Literal["/", "/events", "/summary"]
 
 VIEWER_SHARED_CSS = f"""
 <style>
@@ -115,17 +115,23 @@ def apply_viewer_theme() -> None:
 
 
 def render_top_nav(active_route: RoutePath, title: str) -> None:
-    """Render the shared slim top navigation bar for / and /events."""
+    """Render the shared slim top navigation bar for /, /events, and /summary."""
     with ui.row().classes("nav-bar w-full items-center justify-between px-4 py-2"):
         with ui.row().classes("items-center gap-2"):
             viewer_cls = "nav-link nav-link-active" if active_route == "/" else "nav-link"
             events_cls = (
                 "nav-link nav-link-active" if active_route == "/events" else "nav-link"
             )
+            summary_cls = (
+                "nav-link nav-link-active" if active_route == "/summary" else "nav-link"
+            )
             ui.link("Viewer", "/").classes(viewer_cls).props(
                 'aria-label="Candle Viewer page"'
             )
             ui.link("Events", "/events").classes(events_cls).props(
                 'aria-label="Run Events Dashboard page"'
+            )
+            ui.link("Summary", "/summary").classes(summary_cls).props(
+                'aria-label="Market Data Summary page"'
             )
         ui.label(title).classes("text-caption text-grey-4 font-medium")

@@ -13,7 +13,7 @@ The root directory hosts the 5 CLI entrypoints (`startup.py`, `audit_data.py`, `
 | `startup.py` | 6 | CLI shim → `market_data.startup:main` | — |
 | `audit_data.py` | 6 | CLI shim → `market_data.data.auditor:main` | — |
 | `transform_data.py` | 6 | CLI shim → `market_data.transformer.runner:main` | — |
-| `launch_gui.py` | 61 | CLI launcher for NiceGUI viewer (`/` and `/events`) | `parse_args()`, `main()` |
+| `launch_gui.py` | 68 | CLI launcher for NiceGUI viewer (`/`, `/events`, and `/summary`) | `parse_args()`, `main()` |
 | `config.py` | 57 | Eagerly loads `env/config.toml` into typed Pydantic singletons | `PROJECT_ROOT`, `ENV_PATH`, `*_CONFIG` |
 | `log_config.py` | 25 | Configures `loguru` stderr + rotating log + JSONL structured sinks | — |
 | `schemas.py` | 667 | Central Pydantic V2 schema library (env, IBKR legacy, Nautilus, unified preset/sweep DTOs, `Operator`) | `AlpacaConfig`, `PostgresConfig`, `Operator`, `SweepConfig`, `*Preset`, etc. |

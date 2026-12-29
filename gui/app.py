@@ -16,6 +16,31 @@ from gui.discovery import filter_symbols, list_bar_types
 from gui.events_page import register_events_page
 from gui.models import BarTypeRef
 from gui.settings import GuiSettings
+from gui.summary_page import register_summary_page
+
+
+def resolve_symbol_query_param(
+    bar_types: list[BarTypeRef],
+    raw_symbol: str | None,
+) -> tuple[str | None, str | None]:
+    """Match a URL ``symbol`` parameter (e.g. ``A`` or ``A.SIM``) to catalog refs.
+
+    Returns ``(instrument_id, preferred_bar_type_str)``.
+    """
+    if not raw_symbol or not raw_symbol.strip():
+        return None, None
+    needle = raw_symbol.strip().upper()
+    exact_id = [r for r in bar_types if r.instrument_id.upper() == needle]
+    matches = exact_id or [r for r in bar_types if r.symbol.upper() == needle]
+    if not matches:
+        return None, None
+    instrument_id = matches[0].instrument_id
+    inst_refs = [r for r in matches if r.instrument_id == instrument_id]
+    preferred = next(
+        (r for r in inst_refs if r.unit == "MINUTE" and r.step == 1),
+        inst_refs[0],
+    )
+    return instrument_id, preferred.bar_type_str
 
 
 def _default_date_range() -> tuple[str, str]:
@@ -54,8 +79,17 @@ def build_ui(settings: GuiSettings) -> None:
     """Register the NiceGUI root page for the fast Plotly viewer."""
 
     @ui.page("/")
-    def index_page() -> None:
+    def index_page(
+        symbol: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> None:
         state = ViewerState(settings)
+        if start and start.strip():
+            state.start_date = start.strip()
+        if end and end.strip():
+            state.end_date = end.strip()
+        initial_symbol_param = symbol.strip() if symbol and symbol.strip() else None
         apply_viewer_theme()
         render_top_nav("/", "Candle & Volume Viewer")
 
@@ -288,7 +322,29 @@ def build_ui(settings: GuiSettings) -> None:
                 "text-caption text-grey-5"
             )
 
+        async def initial_scan_and_maybe_load() -> None:
+            await rescan_catalog(force_refresh=False)
+            if not initial_symbol_param:
+                return
+            inst_id, bar_type_str = resolve_symbol_query_param(
+                state.bar_types, initial_symbol_param
+            )
+            if inst_id is None or bar_type_str is None:
+                status_label.set_text(
+                    f"Symbol '{initial_symbol_param}' not found in catalog {state.catalog_path}"
+                )
+                return
+            state.selected_symbol = inst_id
+            symbol_select.value = inst_id
+            symbol_select.update()
+            refresh_timeframe_options(inst_id)
+            state.selected_bar_type = bar_type_str
+            tf_select.value = bar_type_str
+            tf_select.update()
+            await load_data()
+
         # Initial catalog scan after page connects (uses process cache on refresh)
-        ui.timer(0.1, lambda: rescan_catalog(force_refresh=False), once=True)
+        ui.timer(0.1, initial_scan_and_maybe_load, once=True)
 
     register_events_page(settings)
+    register_summary_page(settings)

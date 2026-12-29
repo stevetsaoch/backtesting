@@ -115,3 +115,4 @@ python startup.py --run-summary
 - System architecture & `summary_index` ER schema: [architecture.md](../../architecture.md)
 - Startup pipeline: [startup_pipeline.md](../../startup_pipeline.md)
 - Database layer: [db.md](db.md)
+- Read-only GUI explorer (`/summary`): [gui_viewer.md](../../gui_viewer.md) & [gui.md](../gui.md)

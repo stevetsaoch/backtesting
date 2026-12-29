@@ -25,6 +25,12 @@ def parse_args() -> argparse.Namespace:
         help="Root directory containing backtest event runs (<preset>/<run_id>/<mission_id>).",
     )
     parser.add_argument(
+        "--summary-dir",
+        type=str,
+        default=None,
+        help="Root directory containing market_data summary Parquet files (1Day/, 1Hour/).",
+    )
+    parser.add_argument(
         "--host",
         type=str,
         default="127.0.0.1",
@@ -44,6 +50,7 @@ def main() -> None:
     settings = load_settings(
         catalog_override=args.catalog,
         events_dir_override=args.events_dir,
+        summary_dir_override=args.summary_dir,
     )
     settings.host = args.host
     settings.port = args.port

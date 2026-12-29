@@ -1,17 +1,18 @@
-# NiceGUI Viewer & Events Dashboard (`launch_gui.py`, `gui/`)
+# NiceGUI Viewer, Events & Summary Dashboard (`launch_gui.py`, `gui/`)
 
-The `gui/` package is a read-only, Postgres-independent local web application built with **NiceGUI** and **Plotly**. It provides two pages sharing a dark theme and top navigation bar (`gui/components/nav.py`):
+The `gui/` package is a read-only, Postgres-independent local web application built with **NiceGUI** and **Plotly**. It provides three pages sharing a dark theme and top navigation bar (`gui/components/nav.py`):
 
-1. **`/` — Candle & Volume Viewer**: inspects OHLCV candlesticks and volume directly from a Nautilus `ParquetDataCatalog`.
+1. **`/` — Candle & Volume Viewer**: inspects OHLCV candlesticks and volume directly from a Nautilus `ParquetDataCatalog` (supports URL deep-links `/?symbol=<SYM>&start=<YYYY-MM-DD>&end=<YYYY-MM-DD>`).
 2. **`/events` — Run Review Dashboard**: inspects backtesting event streams, opportunity funnel totals, order summaries, and connected order-to-position lifetime timelines.
+3. **`/summary` — Market Data Summary & Universe Sandbox**: inspects `1Day` and `1Hour` ET summary Parquet files across three tabs — **Coverage & Health** (Year × Month heatmap + cached symbol/session audit), **Universe Screener** (streaming multi-month coarse pre-filter sandbox with Filter Funnel, WebGL Pass/Fail scatter, and JSON/CSV export), and **Symbol Inspector** (OHLCV + pluggable VWAP/SMA/EMA overlays with automatic prior-month warm-up, Combined Daily vs. Per-Session mode, switchable sub-panes, and deep-link to `/`).
 
 ---
 
-## Two-Page Architecture
+## Three-Page Architecture
 
 ```mermaid
 flowchart TD
-    CLI["python launch_gui.py\n--catalog | --events-dir | --host | --port"] --> SET["gui/settings.py\n(defensive env/config.toml fallback)"]
+    CLI["python launch_gui.py\n--catalog | --events-dir | --summary-dir | --host | --port"] --> SET["gui/settings.py\n(defensive env/config.toml fallback)"]
     SET --> UI["gui/app.py\nbuild_ui(settings)"]
     UI --> NAV["gui/components/nav.py\napply_viewer_theme() | render_top_nav()"]
 
@@ -29,6 +30,13 @@ flowchart TD
     EL --> EF["gui/components/event_funnel.py\nbuild_event_funnel_figure()"]
     EL --> OL["gui/components/order_lifetime.py\nbuild_order_lifetime_figure()"]
     P2 --> ED["gui/components/event_detail_dialog.py\nEventDetailDialog"]
+
+    NAV --> P3["/summary Summary & Universe Sandbox\nSummaryPageState (gui/summary_page.py)"]
+    P3 --> SL["gui/summary_loader.py\ndiscover_summary_months() | inspect_summary_month()\naggregate_screener_universe() | apply_screener_filters()\nload_symbol_summary()"]
+    SL --> SI["gui/summary_indicators.py\nSUMMARY_INDICATOR_REGISTRY\n(VWAP, SMA, EMA + pluggable hooks)"]
+    SL --> SUM[("summary/{1Day,1Hour}/YYYY-MM.parquet\n+ optional indicators_<tf>/ sidecars")]
+    SL --> SC["gui/components/summary_charts.py\nheatmap | funnel | scattergl | symbol chart"]
+    P3 -. "deep-link /?symbol=&start=&end=" .-> P1
 ```
 
 ---
@@ -37,16 +45,20 @@ flowchart TD
 
 | File | Responsibility | Key Symbols |
 |---|---|---|
-| `launch_gui.py` | CLI entrypoint parsing `--catalog`, `--events-dir`, `--host`, `--port` and starting NiceGUI | `parse_args()`, `main()` |
-| `gui/settings.py` | Defensive settings loader; works even when `env/config.toml` is missing | `load_settings()` |
-| `gui/models.py` | Typed Pydantic V2 DTOs for both pages | `BarTypeRef`, `CandlePoint`, `IndicatorSeries`, `FilterRule`, `FilterSummary`, `MissionRef`, `FunnelTotals`, `EventsSummary`, `TraceFilter`, `EventRow`, `OrderLifecycleStep`, `OrderSummary`, `TradePositionSpan` |
+| `launch_gui.py` | CLI entrypoint parsing `--catalog`, `--events-dir`, `--summary-dir`, `--host`, `--port` and starting NiceGUI | `parse_args()`, `main()` |
+| `gui/settings.py` | Defensive settings loader; resolves catalog, events, and `[market-data]` summary directory even when `env/config.toml` is missing | `DEFAULT_SUMMARY_DIR`, `GuiSettings`, `load_settings()` |
+| `gui/models.py` | Typed Pydantic V2 DTOs for `/`, `/events`, and `/summary` | `BarTypeRef`, `IndicatorSeries`, `FilterRule`, `MissionRef`, `OrderSummary`, `TradePositionSpan`, `SummaryMonthMeta`, `SummaryMonthDetail`, `ScreenerFilterSpec`, `ScreenerSymbolRow`, `ScreenerResult` |
 | `gui/discovery.py` | Cached Nautilus catalog bar-type discovery & symbol filtering | `clear_bar_types_cache()`, `parse_instrument_symbol()`, `list_bar_types()`, `filter_symbols()` |
 | `gui/bar_loader.py` | Fast PyArrow bar loader with filename interval pruning (`catalog_codec.py`), vectorized fixed-point decode, and in-memory `RTH ↔ ETH` filtering | `load_bars_df()`, `filter_session_df()` |
 | `gui/event_loader.py` | Discovers missions on disk, loads `EventEnvelope` streams, formats ET/UTC timestamps, aggregates funnel totals, builds order summaries & connected position lifecycles | `LoadedMissionEvents`, `discover_missions()`, `load_mission_events()`, `aggregate_funnel_totals()`, `compute_summary()`, `build_order_summaries()`, `build_connected_lifecycle_steps()`, `filter_order_summaries()`, `filter_event_rows()` |
-| `gui/app.py` | Centralizes `ViewerState`, builds the `/` layout, wires reactive controls | `ViewerState`, `build_ui()` |
+| `gui/summary_indicators.py` | Pluggable indicator plugin registry (`SummaryIndicatorPlugin`) for main-pane overlays (`VWAP`, `SMA`, `EMA`) and future sub-pane indicators, with warm-up calculation | `IndicatorRequest`, `SummaryIndicatorPlugin`, `register_summary_indicator()`, `compute_indicator_series()`, `max_warmup_bars()` |
+| `gui/summary_loader.py` | Parquet-only footer discovery, cached symbol/session inspection, streaming multi-month screener aggregation (`1Day` & `1Hour`), registry-driven filtering, JSON/CSV export, sidecar join hook, and warm-up symbol loader | `SCREENER_METRIC_REGISTRY`, `discover_summary_months()`, `inspect_summary_month()`, `aggregate_screener_universe()`, `apply_screener_filters()`, `load_symbol_summary()`, `combine_daily_sessions_df()`, `export_screener_spec_json()`, `export_screener_rows_csv()` |
+| `gui/app.py` | Centralizes `ViewerState`, builds `/` with URL deep-link support, registers `/events` and `/summary` | `ViewerState`, `resolve_symbol_query_param()`, `build_ui()` |
 | `gui/events_page.py` | Centralizes `EventsState` and renders `/events` (run/mission selectors, funnel chart, Orders table, Order Lifetime visualizer, event filter table) | `EventsState`, `register_events_page()` |
-| `gui/components/nav.py` | Shared dark-theme CSS and uniform `36px` top toolbar navigation | `apply_viewer_theme()`, `render_top_nav()` |
+| `gui/summary_page.py` | Centralizes `SummaryPageState` and renders `/summary` 3-tab dashboard (Coverage, Screener, Symbol Inspector) | `SummaryPageState`, `register_summary_page()` |
+| `gui/components/nav.py` | Shared dark-theme CSS and uniform `36px` top toolbar navigation (`Viewer`, `Events`, `Summary`) | `apply_viewer_theme()`, `render_top_nav()` |
 | `gui/components/plotly_chart.py` | Dark-theme candlestick + optional volume subplot builder with US/Eastern display & rangebreaks | `PlotlyChart`, `build_plotly_figure()` |
+| `gui/components/summary_charts.py` | Dark-theme Plotly builders for `/summary` (Year×Month heatmap, screener funnel, WebGL pass/fail scatter, candlestick + overlays + extensible sub-panes) | `build_coverage_heatmap_figure()`, `build_screener_funnel_figure()`, `build_screener_scatter_figure()`, `build_symbol_summary_figure()` |
 | `gui/components/event_funnel.py` | Opportunity funnel visualization builder | `build_event_funnel_figure()` |
 | `gui/components/order_lifetime.py` | Timeline chart showing order milestones and linked position spans with anti-overlap milestone labels | `build_order_lifetime_figure()` |
 | `gui/components/event_detail_dialog.py` | Modal inspector displaying full event envelope metadata & JSON payload | `EventDetailDialog` |
@@ -59,12 +71,14 @@ flowchart TD
 python launch_gui.py \
   --catalog /Volumes/backtesting_main/catalog \
   --events-dir /path/to/record_dir \
+  --summary-dir /Volumes/backtesting_main/summary \
   --host 127.0.0.1 \
   --port 8080
 ```
 
 ## Design Invariants
-- **Read-only & Postgres-free**: neither page requires a running database.
-- **Non-blocking UI**: disk I/O and PyArrow loads stay off the NiceGUI event loop (see `gui/AGENTS.md`).
-- **In-memory toggles**: `RTH ↔ ETH` switching slices already-loaded DataFrames with zero disk I/O.
-- **UTC storage → US/Eastern display**: both catalog bars and event timestamps are converted to `America/New_York` for display.
+- **Read-only & Postgres-free**: none of the pages require a running database.
+- **Non-blocking UI**: disk I/O, PyArrow loads, and streaming screener aggregations stay off the NiceGUI event loop via `nicegui.run.io_bound` (see `gui/AGENTS.md`).
+- **In-memory toggles**: `RTH ↔ ETH` switching on `/` and Screener threshold tweaks on `/summary` operate strictly in memory with zero disk I/O.
+- **Expandable Summary Layer**: `summary/{1Day,1Hour}` stays pure OHLCV; custom indicators plug into `gui/summary_indicators.py`, custom screener rules plug into `ScreenerFilterSpec.extra_rules`, and optional pre-computed sidecar files (`summary/indicators_<timeframe>/YYYY-MM.parquet`) auto-join on `(symbol, date, session)` / `(symbol, started_at_et, session)`.
+- **UTC storage → US/Eastern display**: catalog bars, event timestamps, and ET summary bars display cleanly in `America/New_York`.

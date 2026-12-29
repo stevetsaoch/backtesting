@@ -1,0 +1,450 @@
+"""Unit tests for the /summary GUI loader, indicators, screener, charts, and settings."""
+
+from __future__ import annotations
+
+import datetime
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Literal
+
+import pandas as pd
+import plotly.graph_objects as go
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from gui.app import resolve_symbol_query_param
+from gui.components.summary_charts import (
+    build_coverage_heatmap_figure,
+    build_screener_funnel_figure,
+    build_screener_scatter_figure,
+    build_symbol_summary_figure,
+)
+from gui.models import (
+    BarTypeRef,
+    FilterRule,
+    IndicatorSeries,
+    ScreenerFilterSpec,
+)
+from gui.settings import DEFAULT_SUMMARY_DIR, load_settings
+from gui.summary_indicators import (
+    SUMMARY_INDICATOR_REGISTRY,
+    IndicatorRequest,
+    parse_periods,
+    register_summary_indicator,
+)
+from gui.summary_loader import (
+    aggregate_screener_universe,
+    apply_screener_filters,
+    clear_summary_caches,
+    combine_daily_sessions_df,
+    discover_summary_months,
+    export_screener_rows_csv,
+    export_screener_spec_json,
+    inspect_summary_month,
+    list_symbols_for_months,
+    load_symbol_summary,
+)
+from market_data.summary.protocol import BAR_SUMMARY_ARROW_SCHEMA
+
+
+def _make_summary_row(
+    *,
+    symbol: str,
+    day: datetime.date,
+    session: str = "rth",
+    start_hour: int = 9,
+    start_minute: int = 30,
+    end_hour: int = 16,
+    end_minute: int = 0,
+    o: float = 100.0,
+    h: float = 105.0,
+    l: float = 98.0,
+    c: float = 102.0,
+    volume: float = 1000.0,
+    vwap: float | None = 101.5,
+    trade_count: int = 50,
+    bar_count: int = 60,
+) -> dict[str, object]:
+    start_et = datetime.datetime(
+        day.year, day.month, day.day, start_hour, start_minute
+    )
+    end_et = datetime.datetime(day.year, day.month, day.day, end_hour, end_minute)
+    # EST (+5h) for deterministic unit test timestamps
+    start_utc = start_et + datetime.timedelta(hours=5)
+    end_utc = end_et + datetime.timedelta(hours=5)
+    dv = (vwap if vwap is not None else c) * volume
+    return {
+        "symbol": symbol,
+        "date": day,
+        "started_at_et": start_et,
+        "ended_at_et": end_et,
+        "started_at_utc": start_utc,
+        "ended_at_utc": end_utc,
+        "session": session,
+        "open": o,
+        "high": h,
+        "low": l,
+        "close": c,
+        "volume": volume,
+        "vwap": vwap,
+        "dollar_volume": dv,
+        "trade_count": trade_count,
+        "bar_count": bar_count,
+    }
+
+
+def _write_summary_parquet(path: Path, rows: list[dict[str, object]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pylist(rows, schema=BAR_SUMMARY_ARROW_SCHEMA)
+    pq.write_table(table, path)
+
+
+class TestSummarySettings(unittest.TestCase):
+    def test_summary_dir_resolution_and_override(self) -> None:
+        s_missing = load_settings(env_path=Path("/nonexistent/config.toml"))
+        self.assertEqual(s_missing.summary_dir, DEFAULT_SUMMARY_DIR)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Derived from [market-data].root_directory parent
+            env1 = Path(tmp) / "c1.toml"
+            env1.write_text('[market-data]\nroot_directory = "/data/raw"\n')
+            s1 = load_settings(env_path=env1)
+            self.assertEqual(s1.summary_dir, Path("/data/summary"))
+
+            # 2. Explicit [market-data].summary_directory wins over root_directory
+            env2 = Path(tmp) / "c2.toml"
+            env2.write_text(
+                '[market-data]\n'
+                'root_directory = "/data/raw"\n'
+                'summary_directory = "/custom/summaries"\n'
+            )
+            s2 = load_settings(env_path=env2)
+            self.assertEqual(s2.summary_dir, Path("/custom/summaries"))
+
+            # 3. CLI override wins over TOML
+            s3 = load_settings(
+                summary_dir_override="/cli/override", env_path=env2
+            )
+            self.assertEqual(s3.summary_dir, Path("/cli/override"))
+
+
+class TestSummaryCoverageAndDiscovery(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_summary_caches()
+
+    def test_discover_and_inspect_months(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows_jan = [
+                _make_summary_row(symbol="A", day=datetime.date(2016, 1, 4), session="pre", start_hour=4, start_minute=0, end_hour=9, end_minute=30),
+                _make_summary_row(symbol="A", day=datetime.date(2016, 1, 4), session="rth"),
+                _make_summary_row(symbol="AA", day=datetime.date(2016, 1, 4), session="rth"),
+            ]
+            _write_summary_parquet(root / "1Day" / "2016-01.parquet", rows_jan)
+            _write_summary_parquet(root / "1Hour" / "2016-01.parquet", rows_jan)
+            # Non-matching filename should be ignored cleanly
+            (root / "1Day" / "notes.parquet").write_bytes(b"not-a-month")
+
+            metas = discover_summary_months(root)
+            self.assertEqual(len(metas), 2)
+            day_meta = [m for m in metas if m.timeframe == "1Day"][0]
+            self.assertEqual(day_meta.month_key, "2016-01")
+            self.assertEqual(day_meta.row_count, 3)
+
+            detail = inspect_summary_month(day_meta)
+            self.assertEqual(detail.unique_symbols, 2)
+            self.assertEqual(detail.session_counts["rth"], 2)
+            self.assertEqual(detail.session_counts["pre"], 1)
+            self.assertEqual(detail.session_counts["post"], 0)
+            self.assertEqual(detail.date_min, "2016-01-04")
+            self.assertEqual(detail.date_max, "2016-01-04")
+
+            syms = list_symbols_for_months([day_meta])
+            self.assertEqual(syms, ["A", "AA"])
+
+
+class TestScreenerAndSidecarExpandability(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_summary_caches()
+
+    def test_streaming_screener_filters_funnel_and_exports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Month 1 (2016-01): liquid A ($50, $10M/day), penny B ($2, $10K/day)
+            jan_rows = [
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2016, 1, 4),
+                    o=50.0, h=52.0, l=49.0, c=51.0, volume=200_000.0, vwap=50.5, trade_count=500, bar_count=390,
+                ),
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2016, 1, 5),
+                    o=51.0, h=55.0, l=50.5, c=54.0, volume=250_000.0, vwap=53.0, trade_count=600, bar_count=390,
+                ),
+                _make_summary_row(
+                    symbol="B", day=datetime.date(2016, 1, 4),
+                    o=2.0, h=2.1, l=1.9, c=2.0, volume=5_000.0, vwap=2.0, trade_count=10, bar_count=20,
+                ),
+            ]
+            # Month 2 (2016-02): A rises to 60.0
+            feb_rows = [
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2016, 2, 1),
+                    o=54.0, h=61.0, l=53.5, c=60.0, volume=300_000.0, vwap=58.0, trade_count=700, bar_count=390,
+                ),
+                _make_summary_row(
+                    symbol="B", day=datetime.date(2016, 2, 1),
+                    o=2.0, h=2.05, l=1.95, c=1.95, volume=4_000.0, vwap=2.0, trade_count=8, bar_count=15,
+                ),
+            ]
+            _write_summary_parquet(root / "1Day" / "2016-01.parquet", jan_rows)
+            _write_summary_parquet(root / "1Day" / "2016-02.parquet", feb_rows)
+            # Also test 1Hour screening works identically
+            _write_summary_parquet(root / "1Hour" / "2016-01.parquet", jan_rows)
+
+            # Sidecar indicator file for 2016-01 & 2016-02 (expandability hook!)
+            sidecar_dir = root / "indicators_1Day"
+            sidecar_dir.mkdir(parents=True)
+            pq.write_table(
+                pa.table(
+                    {
+                        "symbol": ["A", "A", "B"],
+                        "date": pa.array(
+                            [datetime.date(2016, 1, 4), datetime.date(2016, 1, 5), datetime.date(2016, 1, 4)],
+                            type=pa.date32(),
+                        ),
+                        "session": ["rth", "rth", "rth"],
+                        "rs_score": [85.0, 90.0, 20.0],
+                    }
+                ),
+                sidecar_dir / "2016-01.parquet",
+            )
+
+            rows, extra_metrics = aggregate_screener_universe(
+                root, "1Day", "2016-01", "2016-02", ["rth"]
+            )
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(extra_metrics, ["rs_score"])
+
+            row_a = next(r for r in rows if r.symbol == "A")
+            self.assertEqual(row_a.active_days, 3)
+            self.assertAlmostEqual(row_a.return_pct, 20.0, places=4)  # (60 - 50) / 50 * 100
+            self.assertAlmostEqual(row_a.extra_metrics["rs_score"], 87.5, places=4)
+
+            spec = ScreenerFilterSpec(
+                timeframe="1Day",
+                start_month="2016-01",
+                end_month="2016-02",
+                sessions=["rth"],
+                min_close=10.0,
+                min_avg_dollar_volume=1_000_000.0,
+                extra_rules=[FilterRule(field="rs_score", operator=">=", threshold=80.0)],
+            )
+            result = apply_screener_filters(rows, spec, available_extra_metrics=extra_metrics)
+            self.assertEqual(result.total_symbols, 2)
+            self.assertEqual(result.passed_symbols, 1)
+            self.assertEqual([r.symbol for r in result.rows if r.passed], ["A"])
+            self.assertEqual(result.funnel[0].remaining, 2)
+            self.assertEqual(result.funnel[-1].remaining, 1)
+
+            # JSON & CSV exports
+            json_str = export_screener_spec_json(spec)
+            parsed = json.loads(json_str)
+            self.assertEqual(parsed["schema_version"], 1)
+            self.assertEqual(parsed["min_close"], 10.0)
+            self.assertEqual(parsed["extra_rules"][0]["field"], "rs_score")
+
+            csv_str = export_screener_rows_csv(result.rows, passed_only=True)
+            self.assertIn("rs_score", csv_str.splitlines()[0])
+            self.assertEqual(len(csv_str.splitlines()), 2)  # header + A only
+
+            # 1Hour screening smoke test
+            hr_rows, _ = aggregate_screener_universe(root, "1Hour", "2016-01", "2016-01", ["rth"])
+            self.assertEqual(len(hr_rows), 2)
+
+
+class TestSymbolInspectorAndIndicators(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_summary_caches()
+
+    def test_parse_periods_sanitization(self) -> None:
+        self.assertEqual(parse_periods("20, 50, 20, abc, 1, 999, 9"), [20, 50, 9])
+        self.assertEqual(parse_periods(""), [])
+
+    def test_warmup_lookback_and_combined_daily_rollup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 2016-01: 4 trading days (warm-up data for SMA(5))
+            jan_rows = [
+                _make_summary_row(symbol="A", day=datetime.date(2016, 1, d), c=float(100 + d), o=float(99 + d))
+                for d in (25, 26, 27, 28)
+            ]
+            # 2016-02: 2 trading days, day 1 has pre + rth to test Combined Daily rollup
+            feb_rows = [
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2016, 2, 1), session="pre",
+                    start_hour=4, start_minute=0, end_hour=9, end_minute=30,
+                    o=129.0, h=131.0, l=128.0, c=130.0, volume=100.0, vwap=129.5, trade_count=5, bar_count=10,
+                ),
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2016, 2, 1), session="rth",
+                    o=130.0, h=135.0, l=129.5, c=134.0, volume=900.0, vwap=132.0, trade_count=95, bar_count=390,
+                ),
+                _make_summary_row(
+                    symbol="A", day=datetime.date(2016, 2, 2), session="rth",
+                    o=134.0, h=138.0, l=133.0, c=136.0, volume=1000.0, vwap=135.0, trade_count=100, bar_count=390,
+                ),
+            ]
+            _write_summary_parquet(root / "1Day" / "2016-01.parquet", jan_rows)
+            _write_summary_parquet(root / "1Day" / "2016-02.parquet", feb_rows)
+
+            res = load_symbol_summary(
+                root,
+                "A",
+                "1Day",
+                "2016-02",
+                "2016-02",
+                ["pre", "rth"],
+                combine_daily=True,
+                indicator_requests=[
+                    IndicatorRequest(name="vwap"),
+                    IndicatorRequest(name="sma", params={"periods": [5]}),
+                    IndicatorRequest(name="ema", params={"periods": [3]}),
+                ],
+            )
+            self.assertTrue(res.combined_daily)
+            self.assertEqual(res.loaded_months, ("2016-02",))
+            self.assertEqual(res.warmup_months, ("2016-01",))
+            # Display trimmed strictly to Feb (2 combined trading days)
+            self.assertEqual(len(res.display_df), 2)
+            # Combined day 1 check: open from pre (129), high from rth (135), low from pre (128), close from rth (134)
+            day1 = res.display_df.iloc[0]
+            self.assertEqual(day1["session"], "pre+rth")
+            self.assertAlmostEqual(float(day1["open"]), 129.0)
+            self.assertAlmostEqual(float(day1["high"]), 135.0)
+            self.assertAlmostEqual(float(day1["low"]), 128.0)
+            self.assertAlmostEqual(float(day1["close"]), 134.0)
+            self.assertAlmostEqual(float(day1["volume"]), 1000.0)
+
+            # SMA(5) must ALREADY have a value on Feb 1 thanks to Jan warm-up (125, 126, 127, 128, 134 -> avg 128.0)
+            sma5 = next(ov for ov in res.overlays if ov.name == "sma_5")
+            self.assertEqual(len(sma5.values), 2)
+            self.assertAlmostEqual(sma5.values[0], (125 + 126 + 127 + 128 + 134) / 5.0, places=6)
+
+            # Per-session mode (combine_daily=False) keeps 3 rows in Feb
+            res_per_sess = load_symbol_summary(
+                root, "A", "1Day", "2016-02", "2016-02", ["pre", "rth"], combine_daily=False
+            )
+            self.assertFalse(res_per_sess.combined_daily)
+            self.assertEqual(len(res_per_sess.display_df), 3)
+
+    def test_custom_subpane_indicator_plugin_extensibility(self) -> None:
+        class _DummySubPlugin:
+            name: str = "_test_dummy_sub"
+            label: str = "Dummy Sub"
+            pane: Literal["main", "sub"] = "sub"
+            default_color: str = "#ab47bc"
+            unit: str = ""
+
+            def warmup_bars(self, params: dict[str, Any]) -> int:
+                _ = params
+                return 0
+
+            def compute(
+                self, df: pd.DataFrame, params: dict[str, Any]
+            ) -> list[IndicatorSeries]:
+                _ = params
+                ts_vals: list[datetime.datetime] = []
+                for v in df["timestamp"]:
+                    dt = pd.Timestamp(v).to_pydatetime()
+                    if isinstance(dt, datetime.datetime):
+                        ts_vals.append(dt)
+                return [
+                    IndicatorSeries(
+                        name=self.name,
+                        label=self.label,
+                        pane="sub",
+                        timestamps=ts_vals,
+                        values=[1.0] * len(ts_vals),
+                        color=self.default_color,
+                    )
+                ]
+
+        register_summary_indicator(_DummySubPlugin())
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rows = [_make_summary_row(symbol="A", day=datetime.date(2016, 1, 4))]
+                _write_summary_parquet(root / "1Day" / "2016-01.parquet", rows)
+                res = load_symbol_summary(
+                    root,
+                    "A",
+                    "1Day",
+                    "2016-01",
+                    "2016-01",
+                    ["rth"],
+                    indicator_requests=[IndicatorRequest(name="_test_dummy_sub")],
+                )
+                self.assertEqual(len(res.sub_indicators), 1)
+                fig = build_symbol_summary_figure(
+                    res.display_df,
+                    timeframe="1Day",
+                    combined_daily=False,
+                    sub_indicators=res.sub_indicators,
+                )
+                self.assertIsInstance(fig, go.Figure)
+                # Main candlestick + Volume sub-pane + custom sub indicator = 3 traces
+                self.assertGreaterEqual(len(tuple(fig.data)), 3)
+        finally:
+            SUMMARY_INDICATOR_REGISTRY.pop("_test_dummy_sub", None)
+
+
+class TestSummaryChartsAndDeepLink(unittest.TestCase):
+    def test_empty_chart_builders_never_crash(self) -> None:
+        self.assertIsInstance(build_coverage_heatmap_figure([], {}, "1Day"), go.Figure)
+        self.assertIsInstance(build_screener_funnel_figure([]), go.Figure)
+        self.assertIsInstance(build_screener_scatter_figure([]), go.Figure)
+        self.assertIsInstance(
+            build_symbol_summary_figure(pd.DataFrame(), timeframe="1Day", combined_daily=True),
+            go.Figure,
+        )
+
+    def test_combine_daily_empty_df(self) -> None:
+        self.assertTrue(combine_daily_sessions_df(pd.DataFrame()).empty)
+
+    def test_resolve_symbol_query_param(self) -> None:
+        refs = [
+            BarTypeRef(
+                bar_type_str="A.SIM-1-DAY-LAST-EXTERNAL",
+                instrument_id="A.SIM",
+                symbol="A",
+                venue="SIM",
+                step=1,
+                unit="DAY",
+            ),
+            BarTypeRef(
+                bar_type_str="A.SIM-1-MINUTE-LAST-EXTERNAL",
+                instrument_id="A.SIM",
+                symbol="A",
+                venue="SIM",
+                step=1,
+                unit="MINUTE",
+            ),
+        ]
+        # Raw ticker matches and prefers 1-MINUTE
+        self.assertEqual(
+            resolve_symbol_query_param(refs, "a"),
+            ("A.SIM", "A.SIM-1-MINUTE-LAST-EXTERNAL"),
+        )
+        # Exact instrument_id also matches
+        self.assertEqual(
+            resolve_symbol_query_param(refs, "A.SIM"),
+            ("A.SIM", "A.SIM-1-MINUTE-LAST-EXTERNAL"),
+        )
+        # Missing returns (None, None)
+        self.assertEqual(resolve_symbol_query_param(refs, "ZZZ"), (None, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

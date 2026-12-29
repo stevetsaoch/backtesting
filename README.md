@@ -44,8 +44,8 @@ python transform_data.py --symbols AAPL MSFT --force            # explicit symbo
 python -m market_data.summary.runner --workers 4
 python -m market_data.summary.runner --start-ym 2024-01 --end-ym 2024-12 --jobs 1Day
 
-# 8. Launch NiceGUI + Plotly Candle & Volume Viewer (+ /events run review dashboard)
-python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080
+# 8. Launch NiceGUI + Plotly Viewer (/, /events run review, /summary coverage & screener)
+python launch_gui.py --catalog /Volumes/backtesting_main/catalog --summary-dir /Volumes/backtesting_main/summary --host 127.0.0.1 --port 8080
 
 # 9. Run backtesting missions via the refactored CLI (IS + automatic post-IS OOS selection)
 python main.py --preset docs/examples/consolidation_and_breakout_example.toml --start-date 2024-01-02 --symbol-size 3 --rounds 5
@@ -54,16 +54,17 @@ python main.py --preset consolidation_and_breakout_v1 --new-run --skip-oos
 python main.py --preset consolidation_and_breakout_v1 --run-id <RUN_ID> --oos-only --oos-selector plateau_risk --oos-top-k 2
 ```
 
-## Candle & Volume Viewer + `/events` Dashboard (NiceGUI + Plotly)
+## Candle Viewer, `/events` & `/summary` Dashboard (NiceGUI + Plotly)
 
 A fast, read-only local web viewer under `gui/` (no Postgres required):
 
-- **`/` (Candle & Volume Viewer)**: fast PyArrow loader (`gui/bar_loader.py`) with filename interval pruning and vectorized 128-bit fixed-point decoding (`market_data/catalog_codec.py`), cached catalog index, instant `RTH ↔ ETH` toggling, US/Eastern display, and dark theme.
+- **`/` (Candle & Volume Viewer)**: fast PyArrow loader (`gui/bar_loader.py`) with filename interval pruning and vectorized 128-bit fixed-point decoding (`market_data/catalog_codec.py`), cached catalog index, instant `RTH ↔ ETH` toggling, URL deep-link support (`/?symbol=&start=&end=`), US/Eastern display, and dark theme.
 - **`/events` (Run Review Dashboard)**: inspects per-run Parquet event streams via `EventReader` (`gui/event_loader.py`), showing funnel totals, Orders table, Order Lifetime timeline with linked positions, and event payload inspection.
-- **Config**: reads `[nautilus].catalog_path` defensively from `env/config.toml` if present, otherwise defaults to `/Volumes/backtesting_main/catalog` (overridable via `--catalog` or `--events-dir`).
+- **`/summary` (Market Data Summary & Universe Sandbox)**: inspects `1Day` and `1Hour` ET summary Parquet files across three tabs — **Coverage & Health** (Year × Month heatmap + cached symbol/session audit), **Universe Screener** (streaming multi-month coarse pre-filter sandbox with Filter Funnel, WebGL Pass/Fail scatter, and JSON/CSV export), and **Symbol Inspector** (OHLCV + pluggable VWAP/SMA/EMA overlays with automatic prior-month warm-up, Combined Daily vs. Per-Session mode, switchable sub-panes, and deep-link to `/`).
+- **Config**: reads `[nautilus]` and `[market-data]` defensively from `env/config.toml` if present, otherwise falls back to `/Volumes/backtesting_main/{catalog,summary}` (overridable via `--catalog`, `--events-dir`, or `--summary-dir`).
 
 ```bash
-python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080
+python launch_gui.py --catalog /Volumes/backtesting_main/catalog --summary-dir /Volumes/backtesting_main/summary --host 127.0.0.1 --port 8080
 ```
 
 ## Documentation Index
@@ -95,7 +96,7 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 | Document | Contents |
 |---|---|
 | [docs/event_system.md](docs/event_system.md) | `event/` typed schemas, buffered `EventManager`, `ParquetEventStore`, `EventReader`, and opportunity funnel |
-| [docs/gui_viewer.md](docs/gui_viewer.md) | `launch_gui.py` and `gui/` two-page NiceGUI viewer (`/` candles & `/events` run review dashboard) |
+| [docs/gui_viewer.md](docs/gui_viewer.md) | `launch_gui.py` and `gui/` three-page NiceGUI viewer (`/` candles, `/events` run review, `/summary` coverage & universe screener) |
 | [docs/analysis_tools.md](docs/analysis_tools.md) | Standalone DuckDB/Streamlit filter analysis (`analysis/filter_analysis.py`) |
 
 ### Module Deep Dives (`docs/modules/`)
@@ -119,5 +120,5 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 
 ```bash
 source .venv/bin/activate
-python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/backtesting/test_entry_point_and_runner.py tests/backtesting/test_preset_loader_and_expander.py tests/backtesting/test_oos_selection_and_execution.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/market_data/test_summary.py tests/gui/test_gui_core.py tests/gui/test_events_gui.py -v
+python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/backtesting/test_entry_point_and_runner.py tests/backtesting/test_preset_loader_and_expander.py tests/backtesting/test_oos_selection_and_execution.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/market_data/test_summary.py tests/gui/test_gui_core.py tests/gui/test_events_gui.py tests/gui/test_summary_gui.py -v
 ```
