@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import math
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
@@ -81,6 +82,16 @@ class WatchListManager(ABC):
 
     @abstractmethod
     def _build_empty_dataframe(self) -> pd.DataFrame: ...
+
+
+def _is_missing_value(value: Any) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, float):
+        return math.isnan(value)
+    if pd.api.types.is_scalar(value):
+        return bool(pd.isna(value))
+    return False
 
 
 class ORBWatchListManager(WatchListManager):
@@ -178,24 +189,50 @@ class ORBWatchListManager(WatchListManager):
                     op = cfg.operator.to_operator()
                     if op is None:
                         raise ValueError(f"Unsupported operator: {cfg.operator!r}")
-                    result.append(bool(op(value, cfg.threshold)))
+                    if _is_missing_value(value):
+                        result.append(False)
+                    else:
+                        result.append(bool(op(value, cfg.threshold)))
                 wld[iid].extend(result)
 
         return [iid for iid, results in wld.items() if results and all(results)]
 
     def _build_dataframe(self) -> pd.DataFrame:
-        edf = self._build_empty_dataframe()
+        rows_by_iid: dict[str, dict[str, Any]] = {}
         for v in self._indicator_instrument_map.values():
             for iid, ind in v.items():
                 ind_any: Any = ind
                 data: dict[str, Any] = ind_any.get()
                 iid_str = str(iid)
-                if iid_str not in edf[self.COL_INSTRUMENT_ID].values:
-                    edf.loc[len(edf), self.COL_INSTRUMENT_ID] = iid_str
-                edf.loc[edf[self.COL_INSTRUMENT_ID] == iid_str, list(data.keys())] = (
-                    list(data.values())
-                )
-        return edf
+                row = rows_by_iid.get(iid_str)
+                if row is None:
+                    row = {self.COL_INSTRUMENT_ID: iid_str}
+                    rows_by_iid[iid_str] = row
+                row.update(data)
+
+        if not rows_by_iid:
+            return self._build_empty_dataframe()
+
+        edf = self._build_empty_dataframe()
+        target_columns = list(edf.columns)
+        target_dtypes = {col: edf[col].dtype for col in target_columns}
+
+        df = pd.DataFrame(list(rows_by_iid.values()))
+        for col in target_columns:
+            if col not in df.columns:
+                df[col] = pd.Series(dtype=target_dtypes[col])
+        extra_cols = [col for col in df.columns if col not in target_columns]
+        ordered_cols = target_columns + extra_cols
+        df = df.loc[:, ordered_cols]
+
+        for col, dtype in target_dtypes.items():
+            try:
+                df[col] = df[col].astype(dtype)
+            except (TypeError, ValueError):
+                # Preserve inferred dtype when a column contains missing values
+                # incompatible with the target numpy dtype (e.g., int with NaN).
+                pass
+        return df
 
     def _build_empty_dataframe(self) -> pd.DataFrame:
         fields: dict[str, pd.Series] = {
