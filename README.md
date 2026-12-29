@@ -40,9 +40,9 @@ python -m market_data.corporate_actions.manager --full-backfill
 python transform_data.py                                        # incremental (4 workers)
 python transform_data.py --symbols AAPL MSFT --force            # explicit symbols, force rewrite
 
-# 7b. Build incremental monthly ET bar summaries (1Hour & 1Day Parquet + market_data.summary_index)
+# 7b. Build incremental monthly ET bar summaries (1Hour & 1Day Parquet + market_data.summary_index / summary_symbols)
 python -m market_data.summary.runner --workers 4
-python -m market_data.summary.runner --start-ym 2024-01 --end-ym 2024-12 --jobs bar_1day_et
+python -m market_data.summary.runner --start-ym 2024-01 --end-ym 2024-12 --jobs 1Day
 
 # 8. Launch NiceGUI + Plotly Candle & Volume Viewer (+ /events run review dashboard)
 python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080

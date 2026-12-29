@@ -103,6 +103,7 @@ class _FakeCalendarRepo:
 class _InMemorySummaryIndexRepo:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, int, int], SummaryIndexRecord] = {}
+        self.symbols: dict[tuple[str, int, int], dict[str, int]] = {}
         self.upsert_calls: int = 0
 
     def get_by_month(
@@ -110,18 +111,26 @@ class _InMemorySummaryIndexRepo:
         year: int,
         month: int,
         *,
-        summary_names: Sequence[str] | None = None,
+        timeframes: Sequence[str] | None = None,
     ) -> dict[str, SummaryIndexRecord]:
         out: dict[str, SummaryIndexRecord] = {}
-        for (sname, y, m), rec in self.rows.items():
+        for (tf, y, m), rec in self.rows.items():
             if y == year and m == month:
-                if summary_names is None or sname in summary_names:
-                    out[sname] = rec
+                if timeframes is None or tf in timeframes:
+                    out[tf] = rec
         return out
 
-    def upsert(self, record: SummaryIndexRecord) -> None:
+    def upsert(
+        self,
+        record: SummaryIndexRecord,
+        *,
+        symbol_row_counts: Sequence[tuple[str, int]] | None = None,
+    ) -> None:
         self.upsert_calls += 1
-        self.rows[(record.summary_name, record.year, record.month)] = record
+        key = (record.timeframe, record.year, record.month)
+        self.rows[key] = record
+        if symbol_row_counts is not None:
+            self.symbols[key] = {sym: cnt for sym, cnt in symbol_row_counts}
 
 
 class _CountingBundle(ETBarSummaryBundle):
@@ -160,12 +169,13 @@ class _CustomStandaloneJob:
             }
         )
         return SummaryJobOutput(
-            summary_name=self.name,
+            timeframe=self.name,
             table=t,
             started_at_utc=datetime.datetime(context.year, context.month, 1, 13, 30),
             ended_at_utc=datetime.datetime(context.year, context.month, 1, 20, 0),
             row_count=1,
             symbol_count=1,
+            symbol_row_counts=(("AAPL", 1),),
         )
 
 
@@ -259,27 +269,34 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
         # Mon 09:30-10:00 rth, Mon 10:00-11:00 rth, Mon 16:00-17:00 post)
         h_df = hourly.to_pandas()
         self.assertEqual(len(h_df), 5)
-        self.assertEqual(str(h_df["bar_start"].dt.tz), ET_TIMEZONE)
-        self.assertTrue((h_df["trading_date"] == datetime.date(2024, 1, 15)).all())
+        for ts_col in ("started_at_et", "ended_at_et", "started_at_utc", "ended_at_utc"):
+            self.assertIsNone(h_df[ts_col].dt.tz)
+            self.assertEqual(hourly.schema.field(ts_col).type, pa.timestamp("us"))
+        self.assertTrue((h_df["date"] == datetime.date(2024, 1, 15)).all())
 
         # Check Sunday overnight row
         ov = h_df[h_df["session"] == MarketSession.OVERNIGHT.value].iloc[0]
-        self.assertEqual(ov["trading_date"], datetime.date(2024, 1, 15))
-        self.assertEqual(ov["bar_start"].hour, 21)
-        self.assertEqual(ov["bar_start"].day, 14)
-        self.assertEqual(ov["bar_end"].hour, 22)
+        self.assertEqual(ov["date"], datetime.date(2024, 1, 15))
+        self.assertEqual(ov["started_at_et"], pd.Timestamp(2024, 1, 14, 21, 0))
+        self.assertEqual(ov["ended_at_et"], pd.Timestamp(2024, 1, 14, 22, 0))
+        self.assertEqual(ov["started_at_utc"], pd.Timestamp(2024, 1, 15, 2, 0))
+        self.assertEqual(ov["ended_at_utc"], pd.Timestamp(2024, 1, 15, 3, 0))
 
         # Check PRE 09:00-09:30 clamped at 09:30
         pre = h_df[h_df["session"] == MarketSession.PRE.value].iloc[0]
-        self.assertEqual((pre["bar_start"].hour, pre["bar_start"].minute), (9, 0))
-        self.assertEqual((pre["bar_end"].hour, pre["bar_end"].minute), (9, 30))
+        self.assertEqual((pre["started_at_et"].hour, pre["started_at_et"].minute), (9, 0))
+        self.assertEqual((pre["ended_at_et"].hour, pre["ended_at_et"].minute), (9, 30))
+        self.assertEqual((pre["started_at_utc"].hour, pre["started_at_utc"].minute), (14, 0))
+        self.assertEqual((pre["ended_at_utc"].hour, pre["ended_at_utc"].minute), (14, 30))
 
         # Check RTH 09:30-10:00 (chronological open/close & exact VWAP)
-        rth_rows = h_df[h_df["session"] == MarketSession.RTH.value].sort_values("bar_start")
+        rth_rows = h_df[h_df["session"] == MarketSession.RTH.value].sort_values("started_at_utc")
         self.assertEqual(len(rth_rows), 2)
         rth0 = rth_rows.iloc[0]
-        self.assertEqual((rth0["bar_start"].hour, rth0["bar_start"].minute), (9, 30))
-        self.assertEqual((rth0["bar_end"].hour, rth0["bar_end"].minute), (10, 0))
+        self.assertEqual((rth0["started_at_et"].hour, rth0["started_at_et"].minute), (9, 30))
+        self.assertEqual((rth0["ended_at_et"].hour, rth0["ended_at_et"].minute), (10, 0))
+        self.assertEqual((rth0["started_at_utc"].hour, rth0["started_at_utc"].minute), (14, 30))
+        self.assertEqual((rth0["ended_at_utc"].hour, rth0["ended_at_utc"].minute), (15, 0))
         self.assertAlmostEqual(rth0["open"], 100.0)
         self.assertAlmostEqual(rth0["high"], 105.0)
         self.assertAlmostEqual(rth0["low"], 99.0)
@@ -303,8 +320,10 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
             {"overnight", "pre", "rth", "post"},
         )
         d_rth = d_df[d_df["session"] == "rth"].iloc[0]
-        self.assertEqual((d_rth["bar_start"].hour, d_rth["bar_start"].minute), (9, 30))
-        self.assertEqual((d_rth["bar_end"].hour, d_rth["bar_end"].minute), (16, 0))
+        self.assertEqual((d_rth["started_at_et"].hour, d_rth["started_at_et"].minute), (9, 30))
+        self.assertEqual((d_rth["ended_at_et"].hour, d_rth["ended_at_et"].minute), (16, 0))
+        self.assertEqual((d_rth["started_at_utc"].hour, d_rth["started_at_utc"].minute), (14, 30))
+        self.assertEqual((d_rth["ended_at_utc"].hour, d_rth["ended_at_utc"].minute), (21, 0))
         self.assertAlmostEqual(d_rth["open"], 100.0)
         self.assertAlmostEqual(d_rth["close"], 106.0)
         self.assertAlmostEqual(d_rth["volume"], 350.0)
@@ -346,9 +365,11 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
         d_jul_df = d_jul.to_pandas()
         rth_row = d_jul_df[d_jul_df["session"] == "rth"].iloc[0]
         post_row = d_jul_df[d_jul_df["session"] == "post"].iloc[0]
-        self.assertEqual(rth_row["bar_end"].hour, 13)
-        self.assertEqual(post_row["bar_start"].hour, 13)
-        self.assertEqual(post_row["bar_end"].hour, 20)
+        self.assertEqual(rth_row["ended_at_et"].hour, 13)
+        self.assertEqual(rth_row["ended_at_utc"].hour, 17)  # EDT = UTC-4
+        self.assertEqual(post_row["started_at_et"].hour, 13)
+        self.assertEqual(post_row["ended_at_et"].hour, 20)
+        self.assertEqual(post_row["ended_at_utc"], pd.Timestamp(2024, 7, 4, 0, 0))
 
         # DST Fall-Back on 2024-11-03: 01:30 EDT (fold=0) vs 01:30 EST (fold=1)
         fri_nov1 = _make_cal_day(datetime.date(2024, 11, 1))
@@ -386,10 +407,18 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
         # The two 01:00-02:00 hours across fall-back MUST remain two distinct 1-hour bars!
         self.assertEqual(len(h_nov_df), 2)
         self.assertEqual(list(h_nov_df["volume"]), [10.0, 20.0])
+        self.assertEqual(
+            list(h_nov_df["started_at_et"]),
+            [pd.Timestamp(2024, 11, 3, 1, 0), pd.Timestamp(2024, 11, 3, 1, 0)],
+        )
+        self.assertEqual(
+            list(h_nov_df["started_at_utc"]),
+            [pd.Timestamp(2024, 11, 3, 5, 0), pd.Timestamp(2024, 11, 3, 6, 0)],
+        )
         # Both roll into Monday 2024-11-04 overnight in 1Day.
         d_nov_df = d_nov.to_pandas()
         self.assertEqual(len(d_nov_df), 1)
-        self.assertEqual(d_nov_df.iloc[0]["trading_date"], datetime.date(2024, 11, 4))
+        self.assertEqual(d_nov_df.iloc[0]["date"], datetime.date(2024, 11, 4))
         self.assertEqual(d_nov_df.iloc[0]["session"], "overnight")
         self.assertAlmostEqual(d_nov_df.iloc[0]["volume"], 30.0)
 
@@ -531,16 +560,28 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
                 feb_df[feb_df["session"] == "overnight"].iloc[0]["volume"], 50.0
             )
 
-            # Verify UTC start/end timestamps are populated in summary_index!
+            # Verify exact ET calendar month bounds & symbol mappings in summary_index!
             jan_idx = idx_repo.rows[(JOB_BAR_1DAY_ET, 2024, 1)]
-            self.assertEqual(jan_idx.status, "completed")
+            self.assertEqual(jan_idx.source_file_count, 2)
+            self.assertEqual(
+                idx_repo.symbols[(JOB_BAR_1DAY_ET, 2024, 1)],
+                {"AAPL": 2},
+            )
+            self.assertEqual(
+                jan_idx.started_at_et,
+                datetime.datetime(2024, 1, 1, 0, 0),
+            )
+            self.assertEqual(
+                jan_idx.ended_at_et,
+                datetime.datetime(2024, 2, 1, 0, 0),
+            )
             self.assertEqual(
                 jan_idx.started_at_utc,
-                et_datetime_to_naive_utc(datetime.date(2024, 1, 31), datetime.time(9, 30)),
+                datetime.datetime(2024, 1, 1, 5, 0),
             )
             self.assertEqual(
                 jan_idx.ended_at_utc,
-                et_datetime_to_naive_utc(datetime.date(2024, 1, 31), datetime.time(20, 0)),
+                datetime.datetime(2024, 2, 1, 5, 0),
             )
             self.assertEqual(jan_idx.row_count, 2)
             self.assertEqual(jan_idx.symbol_count, 1)
@@ -572,6 +613,142 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
             )
             report4 = runner2.run(max_workers=1)
             self.assertEqual(report4.months_built, 4)
+
+    def test_dst_month_bounds_and_symbol_count_subset_protection(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_dir = root / "raw"
+            raw_dir.mkdir()
+            summary_dir = root / "summary"
+
+            mar01 = _make_cal_day(datetime.date(2024, 3, 1))
+            cal_repo = _FakeCalendarRepo([mar01])
+
+            aapl_file = raw_dir / "AAPL_2024-03.parquet"
+            msft_file = raw_dir / "MSFT_2024-03.parquet"
+            for sym, fpath, px in (
+                ("AAPL", aapl_file, 180.0),
+                ("MSFT", msft_file, 410.0),
+            ):
+                pd.DataFrame(
+                    [
+                        {
+                            "symbol": sym,
+                            "timestamp": _et_to_utc(datetime.date(2024, 3, 1), 10, 0),
+                            "open": px,
+                            "high": px + 1.0,
+                            "low": px - 1.0,
+                            "close": px + 0.5,
+                            "volume": 100.0,
+                            "trade_count": 5.0,
+                            "vwap": px + 0.2,
+                        }
+                    ]
+                ).to_parquet(fpath, index=False)
+
+            t_audit_1 = datetime.datetime(2024, 4, 1, 10, 0)
+            # Start with AAPL audited and MSFT unaudited
+            records = [
+                BarIndexRecord(
+                    symbol="AAPL",
+                    timeframe="1Min",
+                    year=2024,
+                    month=3,
+                    started_at=datetime.datetime(2024, 3, 1),
+                    ended_at=datetime.datetime(2024, 4, 1),
+                    file_path=str(aapl_file),
+                    is_checked=True,
+                    is_audited=True,
+                    audited_at=t_audit_1,
+                ),
+                BarIndexRecord(
+                    symbol="MSFT",
+                    timeframe="1Min",
+                    year=2024,
+                    month=3,
+                    started_at=datetime.datetime(2024, 3, 1),
+                    ended_at=datetime.datetime(2024, 4, 1),
+                    file_path=str(msft_file),
+                    is_checked=True,
+                    is_audited=False,
+                    audited_at=None,
+                ),
+            ]
+            idx_repo = _InMemorySummaryIndexRepo()
+            runner = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=_FakeBarIndexRepo(records),
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+            )
+
+            # 1) Build 2024-03 (DST spring-forward month: EST -5 -> EDT -4) with 1 symbol
+            r1 = runner.run(job_names=[JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET], max_workers=1)
+            self.assertEqual(r1.months_built, 2)
+            for tf in (JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET):
+                rec = idx_repo.rows[(tf, 2024, 3)]
+                self.assertEqual(rec.started_at_et, datetime.datetime(2024, 3, 1, 0, 0))
+                self.assertEqual(rec.ended_at_et, datetime.datetime(2024, 4, 1, 0, 0))
+                self.assertEqual(rec.started_at_utc, datetime.datetime(2024, 3, 1, 5, 0))
+                self.assertEqual(rec.ended_at_utc, datetime.datetime(2024, 4, 1, 4, 0))
+                self.assertEqual(rec.symbol_count, 1)
+                self.assertEqual(idx_repo.symbols[(tf, 2024, 3)], {"AAPL": 1})
+
+            # 2) Repeat unfiltered run -> skipped_up_to_date
+            r2 = runner.run(job_names=[JOB_BAR_1DAY_ET], max_workers=1)
+            self.assertEqual(r2.months_skipped_up_to_date, 1)
+
+            # 3) MSFT finishes auditing -> full run rebuilds to symbol_count=2
+            records[1] = records[1].model_copy(
+                update={"is_audited": True, "audited_at": datetime.datetime(2024, 4, 2, 8, 0)}
+            )
+            runner_full = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=_FakeBarIndexRepo(records),
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+            )
+            r3 = runner_full.run(job_names=[JOB_BAR_1DAY_ET], max_workers=1)
+            self.assertEqual(r3.months_built, 1)
+            rec_two = idx_repo.rows[(JOB_BAR_1DAY_ET, 2024, 3)]
+            self.assertEqual(rec_two.symbol_count, 2)
+            self.assertEqual(rec_two.source_file_count, 2)
+            self.assertEqual(
+                idx_repo.symbols[(JOB_BAR_1DAY_ET, 2024, 3)],
+                {"AAPL": 1, "MSFT": 1},
+            )
+
+            # 4) Smaller subset (--symbols AAPL, 1 < 2) without --force MUST be skipped_protected!
+            r4 = runner_full.run(
+                job_names=[JOB_BAR_1DAY_ET], symbols=["AAPL"], max_workers=1
+            )
+            self.assertEqual(r4.months_skipped_protected, 1)
+            self.assertEqual(r4.months_built, 0)
+            self.assertEqual(idx_repo.rows[(JOB_BAR_1DAY_ET, 2024, 3)].symbol_count, 2)
+            self.assertEqual(
+                idx_repo.symbols[(JOB_BAR_1DAY_ET, 2024, 3)],
+                {"AAPL": 1, "MSFT": 1},
+            )
+
+            # 5) Smaller subset WITH --force overrides protection and updates symbol_count=1
+            r5 = runner_full.run(
+                job_names=[JOB_BAR_1DAY_ET],
+                symbols=["AAPL"],
+                force=True,
+                max_workers=1,
+            )
+            self.assertEqual(r5.months_built, 1)
+            self.assertEqual(idx_repo.rows[(JOB_BAR_1DAY_ET, 2024, 3)].symbol_count, 1)
+            self.assertEqual(idx_repo.symbols[(JOB_BAR_1DAY_ET, 2024, 3)], {"AAPL": 1})
+
+            # 6) Equal-sized subset (--symbols MSFT, 1 == 1) rebuilds without --force!
+            r6 = runner_full.run(
+                job_names=[JOB_BAR_1DAY_ET], symbols=["MSFT"], max_workers=1
+            )
+            self.assertEqual(r6.months_built, 1)
+            self.assertEqual(idx_repo.symbols[(JOB_BAR_1DAY_ET, 2024, 3)], {"MSFT": 1})
 
     def test_pluggable_standalone_job_and_failure_isolation_and_dry_run(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -610,7 +787,7 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
             self.assertEqual(idx_repo.upsert_calls, 0)
             self.assertFalse((summary_dir / "custom_test_summary" / "2024-03.parquet").exists())
 
-            # Failing job records status='failed' in summary_index
+            # Failing job reports failure without writing broken rows to summary_index
             runner_fail = MarketDataSummaryRunner(
                 summary_dir=summary_dir,
                 bar_index_repo=bar_repo,
@@ -621,9 +798,8 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
             )
             fail_report = runner_fail.run(job_names=["custom_test_summary"])
             self.assertEqual(fail_report.months_failed, 1)
-            rec = idx_repo.rows[("custom_test_summary", 2024, 3)]
-            self.assertEqual(rec.status, "failed")
-            self.assertIn("boom in custom job", rec.error_message or "")
+            self.assertIn("boom in custom job", fail_report.failed_items[0])
+            self.assertNotIn(("custom_test_summary", 2024, 3), idx_repo.rows)
 
 
 class TestSummaryConfigAndHelpers(unittest.TestCase):
@@ -663,23 +839,32 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertEqual(pq.read_table(out).num_rows, 3)
 
-    def test_summary_index_repository_mock_db_utc_columns(self) -> None:
+    def test_summary_index_repository_mock_db_et_utc_and_symbol_mapping(self) -> None:
         executed: list[tuple[object, object]] = []
+        executemany_calls: list[tuple[object, list[object]]] = []
         stored_row: dict[str, Any] = {
-            "summary_name": JOB_BAR_1DAY_ET,
+            "timeframe": JOB_BAR_1DAY_ET,
             "source_timeframe": "1Min",
             "year": 2024,
             "month": 1,
-            "status": "completed",
-            "started_at_utc": datetime.datetime(2024, 1, 2, 14, 30),
-            "ended_at_utc": datetime.datetime(2024, 2, 1, 1, 0),
-            "output_file_path": "/Volumes/backtesting_main/summary/bar_1day_et/2024-01.parquet",
+            "started_at_et": datetime.datetime(2024, 1, 1, 0, 0),
+            "ended_at_et": datetime.datetime(2024, 2, 1, 0, 0),
+            "started_at_utc": datetime.datetime(2024, 1, 1, 5, 0),
+            "ended_at_utc": datetime.datetime(2024, 2, 1, 5, 0),
+            "output_file_path": "/Volumes/backtesting_main/summary/1Day/2024-01.parquet",
             "source_file_count": 5000,
             "source_max_audited_at": datetime.datetime(2024, 2, 2, 10, 0),
             "row_count": 120000,
             "symbol_count": 5000,
-            "error_message": None,
             "built_at": datetime.datetime(2024, 2, 3, 12, 0),
+            "updated_at": datetime.datetime(2024, 2, 3, 12, 0),
+        }
+        stored_symbol_row: dict[str, Any] = {
+            "timeframe": JOB_BAR_1DAY_ET,
+            "year": 2024,
+            "month": 1,
+            "symbol": "AAPL",
+            "row_count": 48,
             "updated_at": datetime.datetime(2024, 2, 3, 12, 0),
         }
 
@@ -690,10 +875,26 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
             def fetchall(self) -> list[dict[str, Any]]:
                 return self._rows
 
+        class _FakeCursor:
+            def executemany(self, query: object, params_seq: Sequence[object]) -> None:
+                executemany_calls.append((query, list(params_seq)))
+
+            def __enter__(self) -> _FakeCursor:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
         class _FakeConn:
             def execute(self, query: object, params: object = None) -> _FakeCursorResult:
                 executed.append((query, params))
+                q_str = str(query)
+                if "summary_symbols" in q_str:
+                    return _FakeCursorResult([stored_symbol_row])
                 return _FakeCursorResult([stored_row])
+
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor()
 
             def __enter__(self) -> _FakeConn:
                 return self
@@ -710,14 +911,15 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
 
         repo = SummaryIndexRepository(_FakePool())  # type: ignore[arg-type]
         rec = SummaryIndexRecord(
-            summary_name=JOB_BAR_1DAY_ET,
+            timeframe=JOB_BAR_1DAY_ET,
             source_timeframe="1Min",
             year=2024,
             month=1,
-            status="completed",
-            started_at_utc=datetime.datetime(2024, 1, 2, 14, 30, tzinfo=UTC_TZ),
-            ended_at_utc=datetime.datetime(2024, 2, 1, 1, 0, tzinfo=UTC_TZ),
-            output_file_path="/Volumes/backtesting_main/summary/bar_1day_et/2024-01.parquet",
+            started_at_et=datetime.datetime(2024, 1, 1, 0, 0, tzinfo=NY_TZ),
+            ended_at_et=datetime.datetime(2024, 2, 1, 0, 0, tzinfo=NY_TZ),
+            started_at_utc=datetime.datetime(2024, 1, 1, 5, 0, tzinfo=UTC_TZ),
+            ended_at_utc=datetime.datetime(2024, 2, 1, 5, 0, tzinfo=UTC_TZ),
+            output_file_path="/Volumes/backtesting_main/summary/1Day/2024-01.parquet",
             source_file_count=5000,
             source_max_audited_at=datetime.datetime(2024, 2, 2, 10, 0),
             row_count=120000,
@@ -725,28 +927,48 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
             built_at=datetime.datetime(2024, 2, 3, 12, 0),
             updated_at=datetime.datetime(2024, 2, 3, 12, 0),
         )
-        repo.upsert(rec)
-        # Verify upsert stripped tzinfo to naive UTC for started_at_utc & ended_at_utc
+        repo.upsert(rec, symbol_row_counts=[("AAPL", 48), ("MSFT", 46)])
+        # Verify upsert stripped tzinfo to naive ET & naive UTC and wrote summary_symbols
         upsert_params = executed[0][1]
         assert isinstance(upsert_params, tuple)
-        self.assertEqual(upsert_params[5], datetime.datetime(2024, 1, 2, 14, 30))
+        self.assertEqual(upsert_params[0], JOB_BAR_1DAY_ET)
+        self.assertEqual(upsert_params[4], datetime.datetime(2024, 1, 1, 0, 0))
+        self.assertIsNone(upsert_params[4].tzinfo)
+        self.assertEqual(upsert_params[5], datetime.datetime(2024, 2, 1, 0, 0))
         self.assertIsNone(upsert_params[5].tzinfo)
-        self.assertEqual(upsert_params[6], datetime.datetime(2024, 2, 1, 1, 0))
+        self.assertEqual(upsert_params[6], datetime.datetime(2024, 1, 1, 5, 0))
         self.assertIsNone(upsert_params[6].tzinfo)
+        self.assertEqual(upsert_params[7], datetime.datetime(2024, 2, 1, 5, 0))
+        self.assertIsNone(upsert_params[7].tzinfo)
+        self.assertEqual(len(executemany_calls), 1)
+        self.assertEqual(len(executemany_calls[0][1]), 2)
 
-        by_summary = repo.get_by_summary(JOB_BAR_1DAY_ET)
-        self.assertIn((2024, 1), by_summary)
-        loaded = by_summary[(2024, 1)]
-        self.assertEqual(loaded.started_at_utc, datetime.datetime(2024, 1, 2, 14, 30))
-        self.assertEqual(loaded.ended_at_utc, datetime.datetime(2024, 2, 1, 1, 0))
+        by_tf = repo.get_by_timeframe(JOB_BAR_1DAY_ET)
+        self.assertIn((2024, 1), by_tf)
+        loaded = by_tf[(2024, 1)]
+        self.assertEqual(loaded.timeframe, JOB_BAR_1DAY_ET)
+        self.assertEqual(loaded.symbol_count, 5000)
+        self.assertEqual(loaded.started_at_et, datetime.datetime(2024, 1, 1, 0, 0))
+        self.assertEqual(loaded.ended_at_et, datetime.datetime(2024, 2, 1, 0, 0))
+        self.assertEqual(loaded.started_at_utc, datetime.datetime(2024, 1, 1, 5, 0))
+        self.assertEqual(loaded.ended_at_utc, datetime.datetime(2024, 2, 1, 5, 0))
 
-        by_month = repo.get_by_month(2024, 1, summary_names=[JOB_BAR_1DAY_ET])
+        by_month = repo.get_by_month(2024, 1, timeframes=[JOB_BAR_1DAY_ET])
         self.assertIn(JOB_BAR_1DAY_ET, by_month)
 
         in_range = repo.get_range(
             JOB_BAR_1DAY_ET, start_ym=(2024, 1), end_ym=(2024, 1)
         )
         self.assertEqual(len(in_range), 1)
+
+        syms = repo.get_symbols_by_month(2024, 1, timeframe=JOB_BAR_1DAY_ET)
+        self.assertEqual(len(syms), 1)
+        self.assertEqual(syms[0].symbol, "AAPL")
+        self.assertEqual(syms[0].row_count, 48)
+
+        months = repo.get_months_by_symbol("AAPL", timeframe=JOB_BAR_1DAY_ET)
+        self.assertEqual(len(months), 1)
+        self.assertEqual((months[0].year, months[0].month), (2024, 1))
 
 
 if __name__ == "__main__":

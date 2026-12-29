@@ -18,9 +18,11 @@ ET_TIMEZONE = "America/New_York"
 BAR_SUMMARY_ARROW_SCHEMA = pa.schema(
     [
         pa.field("symbol", pa.string(), nullable=False),
-        pa.field("trading_date", pa.date32(), nullable=False),
-        pa.field("bar_start", pa.timestamp("us", tz=ET_TIMEZONE), nullable=False),
-        pa.field("bar_end", pa.timestamp("us", tz=ET_TIMEZONE), nullable=False),
+        pa.field("date", pa.date32(), nullable=False),
+        pa.field("started_at_et", pa.timestamp("us"), nullable=False),
+        pa.field("ended_at_et", pa.timestamp("us"), nullable=False),
+        pa.field("started_at_utc", pa.timestamp("us"), nullable=False),
+        pa.field("ended_at_utc", pa.timestamp("us"), nullable=False),
         pa.field("session", pa.string(), nullable=False),
         pa.field("open", pa.float64(), nullable=False),
         pa.field("high", pa.float64(), nullable=False),
@@ -61,12 +63,15 @@ class MonthSummaryContext:
 class SummaryJobOutput:
     """Result produced by a summary job for a single ET calendar month."""
 
-    summary_name: str
+    timeframe: str
     table: pa.Table
     started_at_utc: datetime.datetime | None
     ended_at_utc: datetime.datetime | None
     row_count: int
     symbol_count: int
+    started_at_et: datetime.datetime | None = None
+    ended_at_et: datetime.datetime | None = None
+    symbol_row_counts: tuple[tuple[str, int], ...] = ()
 
 
 @runtime_checkable

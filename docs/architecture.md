@@ -180,11 +180,12 @@ erDiagram
     }
 
     SUMMARY_INDEX {
-        text summary_name PK
+        text timeframe PK
         smallint year PK
         smallint month PK
         text source_timeframe
-        text status
+        timestamp started_at_et
+        timestamp ended_at_et
         timestamp started_at_utc
         timestamp ended_at_utc
         text output_file_path
@@ -192,8 +193,16 @@ erDiagram
         timestamp source_max_audited_at
         integer row_count
         integer symbol_count
-        text error_message
         timestamp built_at
+        timestamp updated_at
+    }
+
+    SUMMARY_SYMBOLS {
+        text timeframe PK, FK
+        smallint year PK, FK
+        smallint month PK, FK
+        text symbol PK
+        integer row_count
         timestamp updated_at
     }
 
@@ -202,6 +211,7 @@ erDiagram
     ASSETS ||--o{ CORPORATE_ACTIONS : "symbol"
     BAR_INDEX ||--o{ NAUTILUS_BAR_INDEX : "symbol, timeframe, year, month"
     BAR_INDEX ||--o{ SUMMARY_INDEX : "timeframe, year, month"
+    SUMMARY_INDEX ||--o{ SUMMARY_SYMBOLS : "timeframe, year, month (ON DELETE CASCADE)"
 ```
 
 #### `market_data` Indexes
@@ -209,7 +219,8 @@ erDiagram
 - `market_data.bar_index`: `UNIQUE (symbol, timeframe, year, month)`, `idx_bar_index_symbol (symbol)`, `idx_bar_index_ym (year, month)`
 - `market_data.corporate_actions`: `PRIMARY KEY (id, symbol)`, `idx_corporate_actions_symbol (symbol)`, `idx_corporate_actions_type_process_date (corporate_action_type, process_date)`, `idx_corporate_actions_ex_date (ex_date)`
 - `market_data.nautilus_bar_index`: `PRIMARY KEY (symbol, bar_type, year, month)`, `idx_nautilus_bar_index_symbol_tf (symbol, timeframe)`, `idx_nautilus_bar_index_ym (year, month)`, `idx_nautilus_bar_index_status (status)`
-- `market_data.summary_index`: `PRIMARY KEY (summary_name, year, month)`, `idx_summary_index_ym (year, month)`, `idx_summary_index_status (status)`, `idx_summary_index_utc_range (summary_name, started_at_utc, ended_at_utc)`
+- `market_data.summary_index`: `PRIMARY KEY (timeframe, year, month)`, `idx_summary_index_ym (year, month)`, `idx_summary_index_et_range (timeframe, started_at_et, ended_at_et)`, `idx_summary_index_utc_range (timeframe, started_at_utc, ended_at_utc)`
+- `market_data.summary_symbols`: `PRIMARY KEY (timeframe, year, month, symbol)`, `FOREIGN KEY (timeframe, year, month) REFERENCES market_data.summary_index (ON DELETE CASCADE)`, `idx_summary_symbols_ym (year, month)`, `idx_summary_symbols_symbol_tf (symbol, timeframe, year, month)`
 
 ### 2. `backtesting` Schema
 
@@ -303,8 +314,8 @@ All timestamp columns in Postgres use `TIMESTAMP WITHOUT TIME ZONE` (no offset s
 |---|---|---|
 | **System / audit metadata (`market_data`)** | `created_at`, `edited_at`, `checked_at`, `audited_at`, `last_checked_at`, `last_audited_at` | **Current local time** (`datetime.datetime.now()`) |
 | **Backtesting run & mission metadata (`backtesting`)** | `runs.created_at`, `runs.updated_at`, `missions.started_at`, `missions.finished_at` | **Current local time** (`_local_now_naive()`) |
-| **Market bar boundaries & parquet bars** | `bar_index.started_at`, `bar_index.ended_at`, `nautilus_bar_index.*_bar_at`, `summary_index.started_at_utc`, `summary_index.ended_at_utc`, raw & catalog parquet timestamps | **UTC** |
-| **Aggregated summary parquet bars (`market_data/summary/`)** | `bar_start`, `bar_end` (`timestamp[us, tz=America/New_York]`), `trading_date` (`date32`) | **US Eastern (`America/New_York`, tz-aware)** |
+| **Market bar boundaries & parquet bars** | `bar_index.started_at`, `bar_index.ended_at`, `nautilus_bar_index.*_bar_at`, `summary_index.started_at_utc`, `summary_index.ended_at_utc`, summary Parquet `started_at_utc` / `ended_at_utc`, raw & catalog parquet timestamps | **UTC (naive)** |
+| **Aggregated summary parquet bars & index (ET)** | `summary_index.started_at_et`, `summary_index.ended_at_et`, summary Parquet `started_at_et` / `ended_at_et` (`timestamp[us]`), `date` (`date32`) | **US Eastern (`America/New_York`, naive)** |
 | **Market calendar (original)** | `market_calendar.open`, `close`, `session_open`, `session_close` | **US Eastern (`America/New_York`)** |
 | **Market calendar (derived)** | `market_calendar.open_utc`, `close_utc`, `session_open_utc`, `session_close_utc` | **UTC** (DST-aware conversion from `America/New_York`) |
 | **Backtesting mission data windows** | `missions.data_start_datetime`, `missions.data_end_datetime` | **UTC** |

@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Protocol
 
+import numpy as np
 from loguru import logger
 
 from market_data.schemas import (
@@ -22,6 +23,7 @@ from market_data.summary.bar_aggregator import (
     JOB_BAR_1HOUR_ET,
     ETBarSummaryBundle,
     build_calendar_month_segments,
+    et_month_bounds,
 )
 from market_data.summary.protocol import (
     MonthSummaryContext,
@@ -32,8 +34,20 @@ from market_data.summary.protocol import (
 )
 
 DEFAULT_SUMMARY_JOBS: tuple[str, ...] = (JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET)
-_UP_TO_DATE_STATUSES: frozenset[str] = frozenset({"completed", "skipped_empty"})
 _CALENDAR_BUFFER_DAYS = 14
+
+
+def _extract_symbol_row_counts(output: SummaryJobOutput) -> tuple[tuple[str, int], ...]:
+    if output.symbol_row_counts:
+        return output.symbol_row_counts
+    if output.row_count == 0 or "symbol" not in output.table.column_names:
+        return ()
+    sym_arr = output.table["symbol"].to_numpy(zero_copy_only=False)
+    uniq_syms, uniq_cnts = np.unique(sym_arr, return_counts=True)
+    return tuple(
+        (str(sym), int(cnt))
+        for sym, cnt in zip(uniq_syms, uniq_cnts, strict=True)
+    )
 
 
 class RawBarIndexReader(Protocol):
@@ -61,10 +75,36 @@ class SummaryIndexStore(Protocol):
         year: int,
         month: int,
         *,
-        summary_names: Sequence[str] | None = None,
+        timeframes: Sequence[str] | None = None,
     ) -> dict[str, SummaryIndexRecord]: ...
 
-    def upsert(self, record: SummaryIndexRecord) -> None: ...
+    def upsert(
+        self,
+        record: SummaryIndexRecord,
+        *,
+        symbol_row_counts: Sequence[tuple[str, int]] | None = None,
+    ) -> None: ...
+
+
+class _NoOpSummaryIndexStore:
+    """Inert store used when writing to a custom ``--summary-dir`` outside Postgres tracking."""
+
+    def get_by_month(
+        self,
+        year: int,
+        month: int,
+        *,
+        timeframes: Sequence[str] | None = None,
+    ) -> dict[str, SummaryIndexRecord]:
+        return {}
+
+    def upsert(
+        self,
+        record: SummaryIndexRecord,
+        *,
+        symbol_row_counts: Sequence[tuple[str, int]] | None = None,
+    ) -> None:
+        return None
 
 
 def _prev_ym(year: int, month: int) -> tuple[int, int]:
@@ -109,7 +149,7 @@ def _is_up_to_date(
     source_file_count: int,
     source_max_audited_at: datetime.datetime | None,
 ) -> bool:
-    if existing is None or existing.status not in _UP_TO_DATE_STATUSES:
+    if existing is None:
         return False
     if existing.source_file_count != source_file_count:
         return False
@@ -121,9 +161,8 @@ def _is_up_to_date(
             return False
     elif existing.source_max_audited_at is not None:
         return False
-    if existing.status == "completed":
-        if existing.output_file_path is None or not Path(existing.output_file_path).is_file():
-            return False
+    if not Path(existing.output_file_path).is_file():
+        return False
     return True
 
 
@@ -140,6 +179,7 @@ class MarketDataSummaryRunner:
         source_timeframe: str = "1Min",
         bundles: Sequence[MultiOutputSummaryJob] | None = None,
         jobs: Sequence[SummaryJob] | None = None,
+        index_tracking_enabled: bool = True,
         now_fn: Callable[[], datetime.datetime] = datetime.datetime.now,
     ) -> None:
         self._summary_dir = Path(summary_dir)
@@ -147,6 +187,7 @@ class MarketDataSummaryRunner:
         self._calendar_repo = calendar_repo
         self._summary_index_repo = summary_index_repo
         self._source_timeframe = source_timeframe
+        self._index_tracking_enabled = index_tracking_enabled
         self._now_fn = now_fn
 
         self._bundles: dict[str, MultiOutputSummaryJob] = {}
@@ -191,8 +232,8 @@ class MarketDataSummaryRunner:
                 seen.add(name)
         return tuple(deduped)
 
-    def _output_path(self, summary_name: str, year: int, month: int) -> Path:
-        return self._summary_dir / summary_name / f"{year:04d}-{month:02d}.parquet"
+    def _output_path(self, timeframe: str, year: int, month: int) -> Path:
+        return self._summary_dir / timeframe / f"{year:04d}-{month:02d}.parquet"
 
     def run_month(
         self,
@@ -204,6 +245,7 @@ class MarketDataSummaryRunner:
         prev_records: Sequence[BarIndexRecord],
         next_records: Sequence[BarIndexRecord],
         calendar_days: Sequence[MarketCalendarFields],
+        is_subset: bool = False,
         max_workers: int = 4,
         force: bool = False,
         dry_run: bool = False,
@@ -221,14 +263,52 @@ class MarketDataSummaryRunner:
                 contributing.extend(next_records)
 
         source_file_count, source_max_audited_at = _compute_source_watermark(contributing)
+        candidate_symbol_count = len({r.symbol for r in contributing})
+
         existing_by_job = self._summary_index_repo.get_by_month(
-            year, month, summary_names=resolved_jobs
+            year, month, timeframes=resolved_jobs
         )
 
         results: list[MonthSummaryResult] = []
         pending_jobs: list[str] = []
         for jname in resolved_jobs:
             existing = existing_by_job.get(jname)
+            if is_subset:
+                if (
+                    existing is not None
+                    and existing.symbol_count > candidate_symbol_count
+                    and not force
+                ):
+                    logger.warning(
+                        "Skipping protected month {} {:04d}-{:02d} during subset run "
+                        "(existing symbol_count={} > subset symbol_count={}; pass --force, "
+                        "--dry-run, or a custom --summary-dir to override).",
+                        jname,
+                        year,
+                        month,
+                        existing.symbol_count,
+                        candidate_symbol_count,
+                    )
+                    results.append(
+                        MonthSummaryResult(
+                            timeframe=jname,
+                            year=year,
+                            month=month,
+                            status="skipped_protected",
+                            started_at_et=existing.started_at_et,
+                            ended_at_et=existing.ended_at_et,
+                            started_at_utc=existing.started_at_utc,
+                            ended_at_utc=existing.ended_at_utc,
+                            output_file_path=existing.output_file_path,
+                            source_file_count=existing.source_file_count,
+                            row_count=existing.row_count,
+                            symbol_count=existing.symbol_count,
+                        )
+                    )
+                    continue
+                pending_jobs.append(jname)
+                continue
+
             if not force and _is_up_to_date(
                 existing,
                 source_file_count=source_file_count,
@@ -236,10 +316,12 @@ class MarketDataSummaryRunner:
             ):
                 results.append(
                     MonthSummaryResult(
-                        summary_name=jname,
+                        timeframe=jname,
                         year=year,
                         month=month,
                         status="skipped_up_to_date",
+                        started_at_et=existing.started_at_et if existing else None,
+                        ended_at_et=existing.ended_at_et if existing else None,
                         started_at_utc=existing.started_at_utc if existing else None,
                         ended_at_utc=existing.ended_at_utc if existing else None,
                         output_file_path=existing.output_file_path if existing else None,
@@ -290,25 +372,10 @@ class MarketDataSummaryRunner:
                     target_names,
                     err_msg,
                 )
-                now_fail = self._now_fn()
                 for jname in target_names:
-                    if not dry_run:
-                        self._summary_index_repo.upsert(
-                            SummaryIndexRecord(
-                                summary_name=jname,
-                                source_timeframe=self._source_timeframe,
-                                year=year,
-                                month=month,
-                                status="failed",
-                                source_file_count=source_file_count,
-                                source_max_audited_at=source_max_audited_at,
-                                error_message=err_msg,
-                                updated_at=now_fail,
-                            )
-                        )
                     results.append(
                         MonthSummaryResult(
-                            summary_name=jname,
+                            timeframe=jname,
                             year=year,
                             month=month,
                             status="failed",
@@ -343,24 +410,9 @@ class MarketDataSummaryRunner:
                     month,
                     err_msg,
                 )
-                now_fail = self._now_fn()
-                if not dry_run:
-                    self._summary_index_repo.upsert(
-                        SummaryIndexRecord(
-                            summary_name=job.name,
-                            source_timeframe=self._source_timeframe,
-                            year=year,
-                            month=month,
-                            status="failed",
-                            source_file_count=source_file_count,
-                            source_max_audited_at=source_max_audited_at,
-                            error_message=err_msg,
-                            updated_at=now_fail,
-                        )
-                    )
                 results.append(
                     MonthSummaryResult(
-                        summary_name=job.name,
+                        timeframe=job.name,
                         year=year,
                         month=month,
                         status="failed",
@@ -393,47 +445,38 @@ class MarketDataSummaryRunner:
         source_max_audited_at: datetime.datetime | None,
         dry_run: bool,
     ) -> MonthSummaryResult:
-        now = self._now_fn()
         if output.row_count == 0:
-            if not dry_run:
-                self._summary_index_repo.upsert(
-                    SummaryIndexRecord(
-                        summary_name=output.summary_name,
-                        source_timeframe=self._source_timeframe,
-                        year=year,
-                        month=month,
-                        status="skipped_empty",
-                        started_at_utc=None,
-                        ended_at_utc=None,
-                        output_file_path=None,
-                        source_file_count=source_file_count,
-                        source_max_audited_at=source_max_audited_at,
-                        row_count=0,
-                        symbol_count=0,
-                        built_at=now,
-                        updated_at=now,
-                    )
-                )
             return MonthSummaryResult(
-                summary_name=output.summary_name,
+                timeframe=output.timeframe,
                 year=year,
                 month=month,
                 status="skipped_empty",
                 source_file_count=source_file_count,
             )
 
-        out_path = self._output_path(output.summary_name, year, month)
+        now = self._now_fn()
+        default_s_et, default_e_et, default_s_utc, default_e_utc = et_month_bounds(
+            year, month
+        )
+        started_at_et = output.started_at_et or default_s_et
+        ended_at_et = output.ended_at_et or default_e_et
+        started_at_utc = output.started_at_utc or default_s_utc
+        ended_at_utc = output.ended_at_utc or default_e_utc
+        symbol_row_counts = _extract_symbol_row_counts(output)
+
+        out_path = self._output_path(output.timeframe, year, month)
         if not dry_run:
             write_parquet_atomic(output.table, out_path)
             self._summary_index_repo.upsert(
                 SummaryIndexRecord(
-                    summary_name=output.summary_name,
+                    timeframe=output.timeframe,
                     source_timeframe=self._source_timeframe,
                     year=year,
                     month=month,
-                    status="completed",
-                    started_at_utc=output.started_at_utc,
-                    ended_at_utc=output.ended_at_utc,
+                    started_at_et=started_at_et,
+                    ended_at_et=ended_at_et,
+                    started_at_utc=started_at_utc,
+                    ended_at_utc=ended_at_utc,
                     output_file_path=str(out_path),
                     source_file_count=source_file_count,
                     source_max_audited_at=source_max_audited_at,
@@ -441,16 +484,19 @@ class MarketDataSummaryRunner:
                     symbol_count=output.symbol_count,
                     built_at=now,
                     updated_at=now,
-                )
+                ),
+                symbol_row_counts=symbol_row_counts,
             )
 
         return MonthSummaryResult(
-            summary_name=output.summary_name,
+            timeframe=output.timeframe,
             year=year,
             month=month,
             status="built",
-            started_at_utc=output.started_at_utc,
-            ended_at_utc=output.ended_at_utc,
+            started_at_et=started_at_et,
+            ended_at_et=ended_at_et,
+            started_at_utc=started_at_utc,
+            ended_at_utc=ended_at_utc,
             output_file_path=str(out_path),
             source_file_count=source_file_count,
             row_count=output.row_count,
@@ -471,11 +517,11 @@ class MarketDataSummaryRunner:
         dry_run: bool = False,
     ) -> SummaryRunReport:
         resolved_jobs = self._resolve_requested_jobs(job_names)
-        if symbols and not dry_run:
+        is_subset = bool(symbols or exchanges or statuses)
+        if is_subset and not dry_run and self._index_tracking_enabled:
             logger.warning(
-                "Running summary with --symbols subset ({} symbols) without --dry-run; "
-                "output monthly parquet files will only contain those symbols until rebuilt.",
-                len(symbols),
+                "Running subset summary filter without --dry-run or custom --summary-dir; "
+                "months with a larger existing symbol_count will be protected unless --force is set."
             )
 
         audited_rows = self._bar_index_repo.get_audited(
@@ -502,6 +548,7 @@ class MarketDataSummaryRunner:
             source_timeframe=self._source_timeframe,
             jobs=list(resolved_jobs),
             dry_run=dry_run,
+            index_tracking_enabled=self._index_tracking_enabled,
             months_total=len(target_yms) * len(resolved_jobs),
         )
         if not target_yms:
@@ -542,6 +589,7 @@ class MarketDataSummaryRunner:
                 prev_records=by_ym.get(prev_key, ()),
                 next_records=by_ym.get(next_key, ()),
                 calendar_days=month_cal,
+                is_subset=is_subset,
                 max_workers=max_workers,
                 force=force,
                 dry_run=dry_run,
@@ -551,25 +599,30 @@ class MarketDataSummaryRunner:
                 if res.status == "built":
                     report.months_built += 1
                     logger.info(
-                        "[{}/{}] Built {} {:04d}-{:02d}: rows={} symbols={} utc=[{}, {}]",
+                        "[{}/{}] Built {} {:04d}-{:02d}: rows={} symbols={} files={} et=[{}, {}] utc=[{}, {}]",
                         idx,
                         len(target_yms),
-                        res.summary_name,
+                        res.timeframe,
                         year,
                         month,
                         res.row_count,
                         res.symbol_count,
+                        res.source_file_count,
+                        res.started_at_et,
+                        res.ended_at_et,
                         res.started_at_utc,
                         res.ended_at_utc,
                     )
                 elif res.status == "skipped_up_to_date":
                     report.months_skipped_up_to_date += 1
+                elif res.status == "skipped_protected":
+                    report.months_skipped_protected += 1
                 elif res.status == "skipped_empty":
                     report.months_skipped_empty += 1
                 elif res.status == "failed":
                     report.months_failed += 1
                     report.failed_items.append(
-                        f"{res.summary_name} {year:04d}-{month:02d}: {res.error_message}"
+                        f"{res.timeframe} {year:04d}-{month:02d}: {res.error_message}"
                     )
 
         return report
@@ -597,11 +650,9 @@ def run_market_data_summary(
     from market_data.db import DatabasePool, init_schema
     from market_data.summary.repository import SummaryIndexRepository
 
-    target_dir = (
-        Path(summary_dir)
-        if summary_dir is not None
-        else MARKET_DATA_CONFIG.resolved_summary_directory
-    )
+    default_dir = MARKET_DATA_CONFIG.resolved_summary_directory
+    target_dir = Path(summary_dir) if summary_dir is not None else default_dir
+    index_tracking_enabled = target_dir.resolve() == default_dir.resolve()
 
     owns_pool = db is None
     pool: DatabasePool
@@ -614,13 +665,26 @@ def run_market_data_summary(
         pool = db
 
     try:
-        init_schema(pool)
+        index_store: SummaryIndexStore
+        if index_tracking_enabled:
+            init_schema(pool)
+            index_store = SummaryIndexRepository(pool)
+        else:
+            logger.info(
+                "Custom --summary-dir ({}) differs from configured default ({}); "
+                "skipping Postgres market_data.summary_index / summary_symbols reads and writes.",
+                target_dir,
+                default_dir,
+            )
+            index_store = _NoOpSummaryIndexStore()
+
         runner = MarketDataSummaryRunner(
             summary_dir=target_dir,
             bar_index_repo=BarIndexRepository(pool),
             calendar_repo=MarketCalendarRepository(pool),
-            summary_index_repo=SummaryIndexRepository(pool),
+            summary_index_repo=index_store,
             source_timeframe=source_timeframe,
+            index_tracking_enabled=index_tracking_enabled,
         )
         return runner.run(
             job_names=job_names,
@@ -642,14 +706,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Build incremental monthly market_data Parquet summaries "
-            "(default: 1-Hour and 1-Day ET bars from audited 1Min data)."
+            "(default: 1Hour and 1Day ET bars from audited 1Min data)."
         )
     )
     parser.add_argument(
         "--jobs",
         nargs="+",
         default=list(DEFAULT_SUMMARY_JOBS),
-        help=f"Summary job names to run (default: {' '.join(DEFAULT_SUMMARY_JOBS)}).",
+        help=f"Summary timeframe/job names to run (default: {' '.join(DEFAULT_SUMMARY_JOBS)}).",
     )
     parser.add_argument(
         "--timeframe",
@@ -660,7 +724,10 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--summary-dir",
         type=Path,
         default=None,
-        help="Override output summary directory (defaults to MARKET_DATA_CONFIG.resolved_summary_directory).",
+        help=(
+            "Override output summary directory (defaults to MARKET_DATA_CONFIG.resolved_summary_directory; "
+            "using a custom directory skips Postgres summary_index tracking)."
+        ),
     )
     parser.add_argument(
         "--start-ym",
@@ -678,19 +745,19 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--symbols",
         nargs="+",
         default=None,
-        help="Optional symbol filter (recommended with --dry-run or custom --summary-dir).",
+        help="Optional symbol subset filter (protects months with a larger existing symbol_count unless --force).",
     )
     parser.add_argument(
         "--exchanges",
         nargs="+",
         default=None,
-        help="Optional exchange filter (e.g. AMEX NASDAQ NYSE).",
+        help="Optional exchange subset filter (e.g. AMEX NASDAQ NYSE).",
     )
     parser.add_argument(
         "--statuses",
         nargs="+",
         default=None,
-        help="Optional asset status filter (e.g. active inactive).",
+        help="Optional asset status subset filter (e.g. active inactive).",
     )
     parser.add_argument(
         "--workers",
@@ -701,7 +768,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Rebuild target months even if summary_index indicates they are up-to-date.",
+        help="Rebuild target months even if summary_index indicates they are up-to-date or have more symbols.",
     )
     parser.add_argument(
         "--dry-run",

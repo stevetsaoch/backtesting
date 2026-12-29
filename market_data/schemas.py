@@ -250,32 +250,46 @@ class AggregatedDataRawMonthlyFields(BaseModel):
     edited_at: datetime.datetime | None = None
 
 
-SummaryStatus = Literal["completed", "skipped_empty", "failed"]
-
-
 class SummaryIndexRecord(BaseModel):
-    summary_name: str
+    timeframe: str
     source_timeframe: str
     year: int
     month: int
-    status: SummaryStatus
-    started_at_utc: datetime.datetime | None = None
-    ended_at_utc: datetime.datetime | None = None
-    output_file_path: str | None = None
+    started_at_et: datetime.datetime
+    ended_at_et: datetime.datetime
+    started_at_utc: datetime.datetime
+    ended_at_utc: datetime.datetime
+    output_file_path: str
     source_file_count: int = 0
     source_max_audited_at: datetime.datetime | None = None
     row_count: int = 0
     symbol_count: int = 0
-    error_message: str | None = None
-    built_at: datetime.datetime | None = None
+    built_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+    updated_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+
+
+class SummarySymbolRecord(BaseModel):
+    timeframe: str
+    year: int
+    month: int
+    symbol: str
+    row_count: int = 0
     updated_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
 
 
 class MonthSummaryResult(BaseModel):
-    summary_name: str
+    timeframe: str
     year: int
     month: int
-    status: Literal["built", "skipped_up_to_date", "skipped_empty", "failed"]
+    status: Literal[
+        "built",
+        "skipped_up_to_date",
+        "skipped_protected",
+        "skipped_empty",
+        "failed",
+    ]
+    started_at_et: datetime.datetime | None = None
+    ended_at_et: datetime.datetime | None = None
     started_at_utc: datetime.datetime | None = None
     ended_at_utc: datetime.datetime | None = None
     output_file_path: str | None = None
@@ -290,9 +304,11 @@ class SummaryRunReport(BaseModel):
     source_timeframe: str
     jobs: list[str] = Field(default_factory=list)
     dry_run: bool = False
+    index_tracking_enabled: bool = True
     months_total: int = 0
     months_built: int = 0
     months_skipped_up_to_date: int = 0
+    months_skipped_protected: int = 0
     months_skipped_empty: int = 0
     months_failed: int = 0
     failed_items: list[str] = Field(default_factory=list)

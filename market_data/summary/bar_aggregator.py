@@ -22,8 +22,8 @@ from market_data.summary.protocol import (
     empty_bar_summary_table,
 )
 
-JOB_BAR_1HOUR_ET = "bar_1hour_et"
-JOB_BAR_1DAY_ET = "bar_1day_et"
+JOB_BAR_1HOUR_ET = "1Hour"
+JOB_BAR_1DAY_ET = "1Day"
 
 _EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 _HOUR_US = 3_600 * 1_000_000
@@ -59,6 +59,16 @@ def _epoch_us_to_naive_utc(us: int) -> datetime.datetime:
     )
 
 
+def _epoch_us_to_naive_et_arrow(us_arr: np.ndarray) -> pa.Array:
+    """Convert UTC int64 epoch microseconds to a timezone-naive ET Arrow timestamp array."""
+    dt_et_naive = (
+        pd.to_datetime(us_arr, unit="us", utc=True)
+        .tz_convert(ET_TIMEZONE)
+        .tz_localize(None)
+    )
+    return pa.array(dt_et_naive.to_numpy(dtype="datetime64[us]"), type=pa.timestamp("us"))
+
+
 def _month_utc_bounds(year: int, month: int) -> tuple[datetime.datetime, datetime.datetime]:
     start = datetime.datetime(year, month, 1)
     if month == 12:
@@ -66,6 +76,20 @@ def _month_utc_bounds(year: int, month: int) -> tuple[datetime.datetime, datetim
     else:
         end = datetime.datetime(year, month + 1, 1)
     return start, end
+
+
+def et_month_bounds(
+    year: int,
+    month: int,
+) -> tuple[datetime.datetime, datetime.datetime, datetime.datetime, datetime.datetime]:
+    """Return ``(started_at_et, ended_at_et, started_at_utc, ended_at_utc)`` for an ET calendar month.
+
+    Bounds cover ``[YYYY-MM-01 00:00:00 ET, next-month-01 00:00:00 ET)`` with DST-adjusted naive UTC.
+    """
+    started_at_et, ended_at_et = _month_utc_bounds(year, month)
+    started_at_utc = et_datetime_to_naive_utc(started_at_et.date(), datetime.time(0, 0))
+    ended_at_utc = et_datetime_to_naive_utc(ended_at_et.date(), datetime.time(0, 0))
+    return started_at_et, ended_at_et, started_at_utc, ended_at_utc
 
 
 def _resolve_session_open_utc(cal: MarketCalendarFields) -> datetime.datetime:
@@ -228,12 +252,10 @@ def _build_arrow_table_from_groups(
     positive_vol = volumes > 0.0
     vwaps[positive_vol] = dollar_volumes[positive_vol] / volumes[positive_vol]
 
-    bar_start_et = pa.array(
-        bucket_starts_us, type=pa.timestamp("us", tz="UTC")
-    ).cast(pa.timestamp("us", tz=ET_TIMEZONE))
-    bar_end_et = pa.array(
-        bucket_ends_us, type=pa.timestamp("us", tz="UTC")
-    ).cast(pa.timestamp("us", tz=ET_TIMEZONE))
+    started_at_et = _epoch_us_to_naive_et_arrow(bucket_starts_us)
+    ended_at_et = _epoch_us_to_naive_et_arrow(bucket_ends_us)
+    started_at_utc = pa.array(bucket_starts_us, type=pa.timestamp("us"))
+    ended_at_utc = pa.array(bucket_ends_us, type=pa.timestamp("us"))
 
     vwap_arr = pa.array(vwaps, type=pa.float64(), from_pandas=True)
 
@@ -241,8 +263,10 @@ def _build_arrow_table_from_groups(
         [
             pa.array([symbol] * n, type=pa.string()),
             pa.array(dates_list, type=pa.date32()),
-            bar_start_et,
-            bar_end_et,
+            started_at_et,
+            ended_at_et,
+            started_at_utc,
+            ended_at_utc,
             pa.array(sessions_list, type=pa.string()),
             pa.array(opens, type=pa.float64()),
             pa.array(highs, type=pa.float64()),
@@ -553,45 +577,56 @@ def read_symbol_month_window(
 
 
 def _finalize_month_table(
-    summary_name: str,
+    timeframe: str,
+    year: int,
+    month: int,
     tables: Sequence[pa.Table],
 ) -> SummaryJobOutput:
     non_empty = [t for t in tables if t.num_rows > 0]
     if not non_empty:
         return SummaryJobOutput(
-            summary_name=summary_name,
+            timeframe=timeframe,
             table=empty_bar_summary_table(),
             started_at_utc=None,
             ended_at_utc=None,
+            started_at_et=None,
+            ended_at_et=None,
             row_count=0,
             symbol_count=0,
+            symbol_row_counts=(),
         )
 
     combined = pa.concat_tables(non_empty) if len(non_empty) > 1 else non_empty[0]
     combined = combined.sort_by(
         [
             ("symbol", "ascending"),
-            ("trading_date", "ascending"),
-            ("bar_start", "ascending"),
+            ("date", "ascending"),
+            ("started_at_utc", "ascending"),
             ("session", "ascending"),
         ]
     )
 
-    start_utc_col = combined["bar_start"].cast(pa.timestamp("us", tz="UTC"))
-    end_utc_col = combined["bar_end"].cast(pa.timestamp("us", tz="UTC"))
-    start_us = start_utc_col.to_numpy(zero_copy_only=False).view("int64")
-    end_us = end_utc_col.to_numpy(zero_copy_only=False).view("int64")
-    started_at_utc = _epoch_us_to_naive_utc(int(np.min(start_us)))
-    ended_at_utc = _epoch_us_to_naive_utc(int(np.max(end_us)))
-    symbol_count = len(combined["symbol"].unique())
+    started_at_et, ended_at_et, started_at_utc, ended_at_utc = et_month_bounds(
+        year, month
+    )
+
+    sym_arr = combined["symbol"].to_numpy(zero_copy_only=False)
+    uniq_syms, uniq_cnts = np.unique(sym_arr, return_counts=True)
+    symbol_row_counts = tuple(
+        (str(sym), int(cnt))
+        for sym, cnt in zip(uniq_syms, uniq_cnts, strict=True)
+    )
 
     return SummaryJobOutput(
-        summary_name=summary_name,
+        timeframe=timeframe,
         table=combined,
         started_at_utc=started_at_utc,
         ended_at_utc=ended_at_utc,
+        started_at_et=started_at_et,
+        ended_at_et=ended_at_et,
         row_count=combined.num_rows,
-        symbol_count=symbol_count,
+        symbol_count=len(symbol_row_counts),
+        symbol_row_counts=symbol_row_counts,
     )
 
 
@@ -628,12 +663,15 @@ class ETBarSummaryBundle:
             empty_outputs: dict[str, SummaryJobOutput] = {}
             for name in target_names:
                 empty_outputs[name] = SummaryJobOutput(
-                    summary_name=name,
+                    timeframe=name,
                     table=empty_bar_summary_table(),
                     started_at_utc=None,
                     ended_at_utc=None,
+                    started_at_et=None,
+                    ended_at_et=None,
                     row_count=0,
                     symbol_count=0,
+                    symbol_row_counts=(),
                 )
             return empty_outputs
 
@@ -689,11 +727,11 @@ class ETBarSummaryBundle:
         outputs: dict[str, SummaryJobOutput] = {}
         if build_hourly:
             outputs[JOB_BAR_1HOUR_ET] = _finalize_month_table(
-                JOB_BAR_1HOUR_ET, hourly_tables
+                JOB_BAR_1HOUR_ET, context.year, context.month, hourly_tables
             )
         if build_daily:
             outputs[JOB_BAR_1DAY_ET] = _finalize_month_table(
-                JOB_BAR_1DAY_ET, daily_tables
+                JOB_BAR_1DAY_ET, context.year, context.month, daily_tables
             )
         return outputs
 

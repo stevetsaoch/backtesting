@@ -249,27 +249,74 @@ CREATE INDEX IF NOT EXISTS idx_nautilus_bar_index_status
     ON market_data.nautilus_bar_index (status);
 
 CREATE TABLE IF NOT EXISTS market_data.summary_index (
-    summary_name          TEXT NOT NULL,
+    timeframe             TEXT NOT NULL,
     source_timeframe      TEXT NOT NULL,
     year                  SMALLINT NOT NULL,
     month                 SMALLINT NOT NULL,
-    status                TEXT NOT NULL,
-    started_at_utc        TIMESTAMP WITHOUT TIME ZONE,
-    ended_at_utc          TIMESTAMP WITHOUT TIME ZONE,
-    output_file_path      TEXT,
+    started_at_et         TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    ended_at_et           TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    started_at_utc        TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    ended_at_utc          TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    output_file_path      TEXT NOT NULL,
     source_file_count     INTEGER NOT NULL DEFAULT 0,
     source_max_audited_at TIMESTAMP WITHOUT TIME ZONE,
     row_count             INTEGER NOT NULL DEFAULT 0,
     symbol_count          INTEGER NOT NULL DEFAULT 0,
-    error_message         TEXT,
-    built_at              TIMESTAMP WITHOUT TIME ZONE,
+    built_at              TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     updated_at            TIMESTAMP WITHOUT TIME ZONE NOT NULL,
-    PRIMARY KEY (summary_name, year, month)
+    PRIMARY KEY (timeframe, year, month)
 );
+
+-- Idempotently migrate legacy summary_index columns
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'summary_index'
+          AND column_name = 'summary_name'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'summary_index'
+          AND column_name = 'timeframe'
+    ) THEN
+        ALTER TABLE market_data.summary_index RENAME COLUMN summary_name TO timeframe;
+    END IF;
+END $$;
+
+DROP INDEX IF EXISTS market_data.idx_summary_index_status;
+
+ALTER TABLE market_data.summary_index
+    ADD COLUMN IF NOT EXISTS started_at_et TIMESTAMP WITHOUT TIME ZONE,
+    ADD COLUMN IF NOT EXISTS ended_at_et TIMESTAMP WITHOUT TIME ZONE,
+    DROP COLUMN IF EXISTS status,
+    DROP COLUMN IF EXISTS expected_source_file_count,
+    DROP COLUMN IF EXISTS error_message;
 
 CREATE INDEX IF NOT EXISTS idx_summary_index_ym
     ON market_data.summary_index (year, month);
-CREATE INDEX IF NOT EXISTS idx_summary_index_status
-    ON market_data.summary_index (status);
+CREATE INDEX IF NOT EXISTS idx_summary_index_et_range
+    ON market_data.summary_index (timeframe, started_at_et, ended_at_et);
 CREATE INDEX IF NOT EXISTS idx_summary_index_utc_range
-    ON market_data.summary_index (summary_name, started_at_utc, ended_at_utc);
+    ON market_data.summary_index (timeframe, started_at_utc, ended_at_utc);
+
+CREATE TABLE IF NOT EXISTS market_data.summary_symbols (
+    timeframe   TEXT NOT NULL,
+    year        SMALLINT NOT NULL,
+    month       SMALLINT NOT NULL,
+    symbol      TEXT NOT NULL,
+    row_count   INTEGER NOT NULL DEFAULT 0,
+    updated_at  TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    PRIMARY KEY (timeframe, year, month, symbol),
+    FOREIGN KEY (timeframe, year, month)
+        REFERENCES market_data.summary_index (timeframe, year, month)
+        ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_summary_symbols_ym
+    ON market_data.summary_symbols (year, month);
+CREATE INDEX IF NOT EXISTS idx_summary_symbols_symbol_tf
+    ON market_data.summary_symbols (symbol, timeframe, year, month);

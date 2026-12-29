@@ -10,7 +10,7 @@ The top-level files of `market_data/` provide the system startup orchestrator (`
 |---|---|---|---|
 | `market_data/catalog_codec.py` | 70 | Interval filename parser & vectorized Arrow `fixed_size_binary[16]` decoder | `FIXED_POINT_SCALE`, `TWO_POW_64`, `parse_iso_ns()`, `parse_interval_filename()`, `decode_fixed128_column()` |
 | `market_data/rate_limiter.py` | 151 | Adaptive token/header-aware Alpaca API rate limiter | `AlpacaRateLimiter` |
-| `market_data/schemas.py` | 316 | All `market_data` Pydantic V2 DTOs & sync/audit/transform/summary models | `MarketSession` (`overnight`/`pre`/`rth`/`post`), `AssetFields`, `AssetSyncResult`, `SystemStartupResult`, `MarketCalendarFields`, `CorporateActionFields`, `BarIndexRecord`, `SymbolAuditState`, `DataAuditSummary`, `NautilusBarIndexRecord`, `CatalogTransformSummary`, `SummaryIndexRecord`, `MonthSummaryResult`, `SummaryRunReport`, etc. |
+| `market_data/schemas.py` | 337 | All `market_data` Pydantic V2 DTOs & sync/audit/transform/summary models | `MarketSession` (`overnight`/`pre`/`rth`/`post`), `AssetFields`, `AssetSyncResult`, `SystemStartupResult`, `MarketCalendarFields`, `CorporateActionFields`, `BarIndexRecord`, `SymbolAuditState`, `DataAuditSummary`, `NautilusBarIndexRecord`, `CatalogTransformSummary`, `SummaryIndexRecord`, `SummarySymbolRecord`, `MonthSummaryResult`, `SummaryRunReport`, etc. |
 | `market_data/startup.py` | 461 | End-to-end startup orchestration (volume check → `pgdata` → compose → Postgres → assets/calendar/corporate actions → optional bg audit / `--run-summary`) | `StartupError`, `verify_volume_mounted()`, `ensure_pgdata_dir()`, `start_database()`, `startup_sync_*()`, `launch_background_data_audit()`, `system_startup()`, `main()` |
 
 ---
