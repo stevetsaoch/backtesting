@@ -12,6 +12,7 @@ flowchart LR
     CFG --> START["startup.py\n(system_startup)"]
     CFG --> AUDIT["audit_data.py\n(BarDataAuditor)"]
     CFG --> TRANS["transform_data.py\n(CatalogTransformRunner)"]
+    CFG --> SUM["market_data.summary.runner\n(MarketDataSummaryRunner)"]
     CFG --> MAIN["main.py\n(backtesting CLI)"]
     CFG -. "optional fallback" .-> GUI["launch_gui.py\n(NiceGUI Viewer)"]
 
@@ -20,6 +21,7 @@ flowchart LR
     VOL["/Volumes/backtesting_main\n(external volume)"] --> PGDATA["pgdata/"]
     VOL --> RAW["data/<SYMBOL>/<TF>/*.parquet\n(raw monthly bars)"]
     VOL --> CAT["catalog/\n(Nautilus ParquetDataCatalog)"]
+    VOL --> SUMDIR["summary/<job>/YYYY-MM.parquet\n(1Hour & 1Day ET summaries)"]
     PGDATA --> PG
 
     ALP["Alpaca APIs\n(Trading + Market Data + Corp Actions)"] --> START
@@ -31,6 +33,11 @@ flowchart LR
     RAW --> TRANS
     TRANS --> CAT
     TRANS --> PG
+
+    RAW --> SUM
+    PG --> SUM
+    SUM --> SUMDIR
+    SUM --> PG
 
     PG --> MAIN
     CAT --> MAIN
@@ -56,7 +63,7 @@ flowchart TD
     ORCH["Orchestration\npreset/ | mission/ | oos/ | runner.py"]
     ENG["Trading Engine\nactor/ | strategy/ | indicator/ | watchlist/\ntrading_signal/ | candidate/ | trading_rule/\norder/ | position/ | fee/"]
     OBS["Observability & Analysis\nevent/ | gui/ | analysis/"]
-    DATA["Data Platform\nmarket_data/\n(db, asset, calendar, corporate_actions, data, transformer, provider, catalog_codec)"]
+    DATA["Data Platform\nmarket_data/\n(db, asset, calendar, corporate_actions, data, transformer, summary, provider, catalog_codec)"]
     FOUND["Foundation\nconfig.py | log_config.py | schemas.py | util.py\nprotocols/provider.py | mixin/mixin.py"]
 
     ENT --> ORCH
@@ -172,10 +179,29 @@ erDiagram
         timestamp updated_at
     }
 
+    SUMMARY_INDEX {
+        text summary_name PK
+        smallint year PK
+        smallint month PK
+        text source_timeframe
+        text status
+        timestamp started_at_utc
+        timestamp ended_at_utc
+        text output_file_path
+        integer source_file_count
+        timestamp source_max_audited_at
+        integer row_count
+        integer symbol_count
+        text error_message
+        timestamp built_at
+        timestamp updated_at
+    }
+
     ASSETS ||--o{ BAR_INDEX : "symbol"
     ASSETS ||--o{ SYMBOL_AUDIT_STATE : "symbol"
     ASSETS ||--o{ CORPORATE_ACTIONS : "symbol"
     BAR_INDEX ||--o{ NAUTILUS_BAR_INDEX : "symbol, timeframe, year, month"
+    BAR_INDEX ||--o{ SUMMARY_INDEX : "timeframe, year, month"
 ```
 
 #### `market_data` Indexes
@@ -183,6 +209,7 @@ erDiagram
 - `market_data.bar_index`: `UNIQUE (symbol, timeframe, year, month)`, `idx_bar_index_symbol (symbol)`, `idx_bar_index_ym (year, month)`
 - `market_data.corporate_actions`: `PRIMARY KEY (id, symbol)`, `idx_corporate_actions_symbol (symbol)`, `idx_corporate_actions_type_process_date (corporate_action_type, process_date)`, `idx_corporate_actions_ex_date (ex_date)`
 - `market_data.nautilus_bar_index`: `PRIMARY KEY (symbol, bar_type, year, month)`, `idx_nautilus_bar_index_symbol_tf (symbol, timeframe)`, `idx_nautilus_bar_index_ym (year, month)`, `idx_nautilus_bar_index_status (status)`
+- `market_data.summary_index`: `PRIMARY KEY (summary_name, year, month)`, `idx_summary_index_ym (year, month)`, `idx_summary_index_status (status)`, `idx_summary_index_utc_range (summary_name, started_at_utc, ended_at_utc)`
 
 ### 2. `backtesting` Schema
 
@@ -276,7 +303,8 @@ All timestamp columns in Postgres use `TIMESTAMP WITHOUT TIME ZONE` (no offset s
 |---|---|---|
 | **System / audit metadata (`market_data`)** | `created_at`, `edited_at`, `checked_at`, `audited_at`, `last_checked_at`, `last_audited_at` | **Current local time** (`datetime.datetime.now()`) |
 | **Backtesting run & mission metadata (`backtesting`)** | `runs.created_at`, `runs.updated_at`, `missions.started_at`, `missions.finished_at` | **Current local time** (`_local_now_naive()`) |
-| **Market bar boundaries & parquet bars** | `bar_index.started_at`, `bar_index.ended_at`, `nautilus_bar_index.*_bar_at`, raw & catalog parquet timestamps | **UTC** |
+| **Market bar boundaries & parquet bars** | `bar_index.started_at`, `bar_index.ended_at`, `nautilus_bar_index.*_bar_at`, `summary_index.started_at_utc`, `summary_index.ended_at_utc`, raw & catalog parquet timestamps | **UTC** |
+| **Aggregated summary parquet bars (`market_data/summary/`)** | `bar_start`, `bar_end` (`timestamp[us, tz=America/New_York]`), `trading_date` (`date32`) | **US Eastern (`America/New_York`, tz-aware)** |
 | **Market calendar (original)** | `market_calendar.open`, `close`, `session_open`, `session_close` | **US Eastern (`America/New_York`)** |
 | **Market calendar (derived)** | `market_calendar.open_utc`, `close_utc`, `session_open_utc`, `session_close_utc` | **UTC** (DST-aware conversion from `America/New_York`) |
 | **Backtesting mission data windows** | `missions.data_start_datetime`, `missions.data_end_datetime` | **UTC** |

@@ -247,3 +247,29 @@ CREATE INDEX IF NOT EXISTS idx_nautilus_bar_index_ym
     ON market_data.nautilus_bar_index (year, month);
 CREATE INDEX IF NOT EXISTS idx_nautilus_bar_index_status
     ON market_data.nautilus_bar_index (status);
+
+CREATE TABLE IF NOT EXISTS market_data.summary_index (
+    summary_name          TEXT NOT NULL,
+    source_timeframe      TEXT NOT NULL,
+    year                  SMALLINT NOT NULL,
+    month                 SMALLINT NOT NULL,
+    status                TEXT NOT NULL,
+    started_at_utc        TIMESTAMP WITHOUT TIME ZONE,
+    ended_at_utc          TIMESTAMP WITHOUT TIME ZONE,
+    output_file_path      TEXT,
+    source_file_count     INTEGER NOT NULL DEFAULT 0,
+    source_max_audited_at TIMESTAMP WITHOUT TIME ZONE,
+    row_count             INTEGER NOT NULL DEFAULT 0,
+    symbol_count          INTEGER NOT NULL DEFAULT 0,
+    error_message         TEXT,
+    built_at              TIMESTAMP WITHOUT TIME ZONE,
+    updated_at            TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    PRIMARY KEY (summary_name, year, month)
+);
+
+CREATE INDEX IF NOT EXISTS idx_summary_index_ym
+    ON market_data.summary_index (year, month);
+CREATE INDEX IF NOT EXISTS idx_summary_index_status
+    ON market_data.summary_index (status);
+CREATE INDEX IF NOT EXISTS idx_summary_index_utc_range
+    ON market_data.summary_index (summary_name, started_at_utc, ended_at_utc);

@@ -33,11 +33,25 @@ class MarketDataConfig(BaseModel):
     index_file: str
     aggregated_data_monthly_file: str
     aggregated_data_daily_file: str
+    summary_directory: Path | None = None
 
     @field_validator("root_directory", mode="before")
     @classmethod
-    def _transfer_root_directory(cls, v: Any):
+    def _transfer_root_directory(cls, v: Any) -> Path:
         return Path(v)
+
+    @field_validator("summary_directory", mode="before")
+    @classmethod
+    def _transfer_summary_directory(cls, v: Any) -> Path | None:
+        if v is None or v == "":
+            return None
+        return Path(v)
+
+    @property
+    def resolved_summary_directory(self) -> Path:
+        if self.summary_directory is not None:
+            return self.summary_directory
+        return self.root_directory.parent / "summary"
 
 
 class DataAuditConfig(BaseModel):

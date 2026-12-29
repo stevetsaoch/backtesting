@@ -40,6 +40,10 @@ python -m market_data.corporate_actions.manager --full-backfill
 python transform_data.py                                        # incremental (4 workers)
 python transform_data.py --symbols AAPL MSFT --force            # explicit symbols, force rewrite
 
+# 7b. Build incremental monthly ET bar summaries (1Hour & 1Day Parquet + market_data.summary_index)
+python -m market_data.summary.runner --workers 4
+python -m market_data.summary.runner --start-ym 2024-01 --end-ym 2024-12 --jobs bar_1day_et
+
 # 8. Launch NiceGUI + Plotly Candle & Volume Viewer (+ /events run review dashboard)
 python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.1 --port 8080
 
@@ -100,7 +104,7 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 | **Trading Engine** | [actor](docs/modules/actor.md), [strategy](docs/modules/strategy.md), [indicator](docs/modules/indicator.md), [watchlist](docs/modules/watchlist.md), [trading_signal](docs/modules/trading_signal.md), [candidate](docs/modules/candidate.md), [trading_rule](docs/modules/trading_rule.md), [order](docs/modules/order.md), [position](docs/modules/position.md), [fee](docs/modules/fee.md) |
 | **Orchestration & Events** | [preset](docs/modules/preset.md), [mission](docs/modules/mission.md), [oos](docs/modules/oos.md), [event](docs/modules/event.md) |
 | **Foundation & Root** | [protocols](docs/modules/protocols.md), [mixin](docs/modules/mixin.md), [root_entrypoints](docs/modules/root_entrypoints.md) |
-| **Market Data (`market_data/`)** | [core](docs/modules/market_data/core.md), [db](docs/modules/market_data/db.md), [asset](docs/modules/market_data/asset.md), [calendar](docs/modules/market_data/calendar.md), [corporate_actions](docs/modules/market_data/corporate_actions.md), [data](docs/modules/market_data/data.md), [transformer](docs/modules/market_data/transformer.md), [provider](docs/modules/market_data/provider.md) |
+| **Market Data (`market_data/`)** | [core](docs/modules/market_data/core.md), [db](docs/modules/market_data/db.md), [asset](docs/modules/market_data/asset.md), [calendar](docs/modules/market_data/calendar.md), [corporate_actions](docs/modules/market_data/corporate_actions.md), [data](docs/modules/market_data/data.md), [transformer](docs/modules/market_data/transformer.md), [summary](docs/modules/market_data/summary.md), [provider](docs/modules/market_data/provider.md) |
 | **GUI & Analysis** | [gui](docs/modules/gui.md), [analysis](docs/modules/analysis.md) |
 
 ### Historical / Refactor Context
@@ -115,5 +119,5 @@ python launch_gui.py --catalog /Volumes/backtesting_main/catalog --host 127.0.0.
 
 ```bash
 source .venv/bin/activate
-python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/backtesting/test_entry_point_and_runner.py tests/backtesting/test_preset_loader_and_expander.py tests/backtesting/test_oos_selection_and_execution.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/gui/test_gui_core.py tests/gui/test_events_gui.py -v
+python -m unittest tests/backtesting/test_session_alignment.py tests/backtesting/test_mission_refactor.py tests/backtesting/test_entry_point_and_runner.py tests/backtesting/test_preset_loader_and_expander.py tests/backtesting/test_oos_selection_and_execution.py tests/market_data/test_provider.py tests/market_data/test_startup.py tests/market_data/test_data_auditor.py tests/market_data/test_calendar_and_corporate_actions.py tests/market_data/test_asset_sync.py tests/market_data/test_catalog_transformer.py tests/market_data/test_summary.py tests/gui/test_gui_core.py tests/gui/test_events_gui.py -v
 ```

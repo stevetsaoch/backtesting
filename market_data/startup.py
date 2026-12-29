@@ -32,8 +32,10 @@ from market_data.schemas import (
     CorporateActionsSyncResult,
     DataAuditSummary,
     MarketCalendarSyncResult,
+    SummaryRunReport,
     SystemStartupResult,
 )
+from market_data.summary.runner import run_market_data_summary
 from schemas import PostgresConfig, ProjectConfig
 
 
@@ -287,6 +289,7 @@ def system_startup(
     audit_data: bool = False,
     audit_data_bg: bool = False,
     full_audit_bg: bool = False,
+    run_summary: bool = False,
     asset_class: AssetClass = AssetClass.US_EQUITY,
     is_mount_fn: Callable[[Path], bool] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -299,6 +302,7 @@ def system_startup(
     ] = startup_sync_corporate_actions,
     audit_fn: Callable[..., DataAuditSummary] = run_data_audit,
     audit_bg_fn: Callable[..., int] = launch_background_data_audit,
+    summary_fn: Callable[..., SummaryRunReport] = run_market_data_summary,
 ) -> SystemStartupResult:
     """Run all 5 system startup checks and initialization steps in order:
 
@@ -365,6 +369,11 @@ def system_startup(
         elif audit_data_bg:
             logger.info("[6/6] Launching background market data audit & update process")
             audit_bg_fn(full_audit=False)
+
+        summary_result: SummaryRunReport | None = None
+        if run_summary:
+            logger.info("Running market data summary aggregation pipeline")
+            summary_result = summary_fn(db=pool)
     finally:
         pool.close()
 
@@ -380,6 +389,7 @@ def system_startup(
         calendar_sync=calendar_result,
         corporate_actions_sync=ca_result,
         data_audit=audit_result,
+        data_summary=summary_result,
     )
 
 
@@ -422,6 +432,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Launch a FULL market data audit (every symbol-month) in a detached background process (logs/audit_data.log).",
     )
+    parser.add_argument(
+        "--run-summary",
+        action="store_true",
+        help="Run incremental market_data summary aggregation (1Hour & 1Day ET bars) synchronously.",
+    )
     args = parser.parse_args(argv)
 
     if args.compose_only:
@@ -436,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
         audit_data=args.audit_data,
         audit_data_bg=args.audit_data_bg,
         full_audit_bg=args.full_audit_bg,
+        run_summary=args.run_summary,
     )
     print(result.model_dump_json(indent=2))
     return 0

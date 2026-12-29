@@ -1,0 +1,753 @@
+from __future__ import annotations
+
+import datetime
+import tempfile
+import unittest
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from market_data.provider.calendar import et_datetime_to_naive_utc
+from market_data.schemas import (
+    BarIndexRecord,
+    MarketCalendarFields,
+    MarketSession,
+    SummaryIndexRecord,
+)
+from market_data.summary.bar_aggregator import (
+    JOB_BAR_1DAY_ET,
+    JOB_BAR_1HOUR_ET,
+    ETBarSummaryBundle,
+    aggregate_symbol_bars,
+    build_calendar_month_segments,
+)
+from market_data.summary.protocol import (
+    BAR_SUMMARY_ARROW_SCHEMA,
+    ET_TIMEZONE,
+    MonthSummaryContext,
+    SummaryJobOutput,
+    write_parquet_atomic,
+)
+from market_data.summary.repository import SummaryIndexRepository
+from market_data.summary.runner import MarketDataSummaryRunner, parse_year_month
+from schemas import MarketDataConfig
+
+NY_TZ = ZoneInfo(ET_TIMEZONE)
+UTC_TZ = datetime.timezone.utc
+
+
+def _make_cal_day(
+    d: datetime.date,
+    *,
+    open_t: datetime.time = datetime.time(9, 30),
+    close_t: datetime.time = datetime.time(16, 0),
+    sess_open_t: datetime.time = datetime.time(4, 0),
+    sess_close_t: datetime.time = datetime.time(20, 0),
+) -> MarketCalendarFields:
+    return MarketCalendarFields(
+        date=d,
+        open=datetime.datetime.combine(d, open_t),
+        close=datetime.datetime.combine(d, close_t),
+        open_utc=et_datetime_to_naive_utc(d, open_t),
+        close_utc=et_datetime_to_naive_utc(d, close_t),
+        session_open=datetime.datetime.combine(d, sess_open_t),
+        session_close=datetime.datetime.combine(d, sess_close_t),
+        session_open_utc=et_datetime_to_naive_utc(d, sess_open_t),
+        session_close_utc=et_datetime_to_naive_utc(d, sess_close_t),
+    )
+
+
+def _et_to_utc(d: datetime.date, h: int, m: int, *, fold: int = 0) -> datetime.datetime:
+    dt_et = datetime.datetime(d.year, d.month, d.day, h, m, tzinfo=NY_TZ, fold=fold)
+    return dt_et.astimezone(UTC_TZ).replace(tzinfo=None)
+
+
+class _FakeBarIndexRepo:
+    def __init__(self, records: Sequence[BarIndexRecord]) -> None:
+        self._records = list(records)
+
+    def get_audited(
+        self,
+        *,
+        timeframe: str | None = None,
+        symbols: Sequence[str] | None = None,
+        exchanges: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+    ) -> list[BarIndexRecord]:
+        out = [r for r in self._records if r.is_audited]
+        if timeframe is not None:
+            out = [r for r in out if r.timeframe == timeframe]
+        if symbols is not None:
+            sym_set = set(symbols)
+            out = [r for r in out if r.symbol in sym_set]
+        return out
+
+
+class _FakeCalendarRepo:
+    def __init__(self, days: Sequence[MarketCalendarFields]) -> None:
+        self._days = sorted(days, key=lambda c: c.date)
+
+    def get_range(
+        self,
+        start_date: datetime.date,
+        end_date: datetime.date,
+    ) -> list[MarketCalendarFields]:
+        return [c for c in self._days if start_date <= c.date <= end_date]
+
+
+class _InMemorySummaryIndexRepo:
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, int, int], SummaryIndexRecord] = {}
+        self.upsert_calls: int = 0
+
+    def get_by_month(
+        self,
+        year: int,
+        month: int,
+        *,
+        summary_names: Sequence[str] | None = None,
+    ) -> dict[str, SummaryIndexRecord]:
+        out: dict[str, SummaryIndexRecord] = {}
+        for (sname, y, m), rec in self.rows.items():
+            if y == year and m == month:
+                if summary_names is None or sname in summary_names:
+                    out[sname] = rec
+        return out
+
+    def upsert(self, record: SummaryIndexRecord) -> None:
+        self.upsert_calls += 1
+        self.rows[(record.summary_name, record.year, record.month)] = record
+
+
+class _CountingBundle(ETBarSummaryBundle):
+    def __init__(self) -> None:
+        super().__init__(source_timeframe="1Min")
+        self.batch_calls: list[tuple[int, int, tuple[str, ...]]] = []
+
+    def run_month_batch(
+        self,
+        context: MonthSummaryContext,
+        target_names: Sequence[str],
+    ) -> dict[str, SummaryJobOutput]:
+        self.batch_calls.append((context.year, context.month, tuple(target_names)))
+        return super().run_month_batch(context, target_names)
+
+
+class _CustomStandaloneJob:
+    def __init__(self, *, should_fail: bool = False) -> None:
+        self._should_fail = should_fail
+
+    @property
+    def name(self) -> str:
+        return "custom_test_summary"
+
+    @property
+    def source_timeframe(self) -> str:
+        return "1Min"
+
+    def run_month(self, context: MonthSummaryContext) -> SummaryJobOutput:
+        if self._should_fail:
+            raise RuntimeError("boom in custom job")
+        t = pa.table(
+            {
+                "symbol": pa.array(["AAPL"], type=pa.string()),
+                "score": pa.array([1.5], type=pa.float64()),
+            }
+        )
+        return SummaryJobOutput(
+            summary_name=self.name,
+            table=t,
+            started_at_utc=datetime.datetime(context.year, context.month, 1, 13, 30),
+            ended_at_utc=datetime.datetime(context.year, context.month, 1, 20, 0),
+            row_count=1,
+            symbol_count=1,
+        )
+
+
+class TestMarketDataSummaryAggregation(unittest.TestCase):
+    def test_session_pure_1hour_and_1day_aggregation_with_vwap_and_unsorted_input(
+        self,
+    ) -> None:
+        prev_day = _make_cal_day(datetime.date(2024, 1, 12))  # Friday
+        mon = _make_cal_day(datetime.date(2024, 1, 15))  # Monday (simulated trading day)
+        segments = build_calendar_month_segments(2024, 1, [prev_day, mon])
+        self.assertIsNotNone(segments)
+        assert segments is not None
+
+        # Unsorted input spanning Sunday overnight, pre (09:05, 09:29), rth (09:30, 09:59, 10:15), post (16:05)
+        rows = [
+            # RTH 09:30-10:00 (intentionally out of order)
+            {
+                "timestamp": _et_to_utc(datetime.date(2024, 1, 15), 9, 59),
+                "open": 102.0,
+                "high": 105.0,
+                "low": 101.0,
+                "close": 104.0,
+                "volume": 200.0,
+                "trade_count": 20.0,
+                "vwap": 103.0,
+            },
+            {
+                "timestamp": _et_to_utc(datetime.date(2024, 1, 15), 9, 30),
+                "open": 100.0,
+                "high": 103.0,
+                "low": 99.0,
+                "close": 102.0,
+                "volume": 100.0,
+                "trade_count": 10.0,
+                "vwap": 101.0,
+            },
+            # RTH 10:00-11:00 with NaN vwap -> falls back to close (106.0)
+            {
+                "timestamp": _et_to_utc(datetime.date(2024, 1, 15), 10, 15),
+                "open": 104.0,
+                "high": 107.0,
+                "low": 103.5,
+                "close": 106.0,
+                "volume": 50.0,
+                "trade_count": 5.0,
+                "vwap": float("nan"),
+            },
+            # PRE 09:00-09:30 (session-pure 30-min bucket, must NOT merge with 09:30 RTH)
+            {
+                "timestamp": _et_to_utc(datetime.date(2024, 1, 15), 9, 10),
+                "open": 98.0,
+                "high": 99.5,
+                "low": 97.5,
+                "close": 99.0,
+                "volume": 40.0,
+                "trade_count": 4.0,
+                "vwap": 98.5,
+            },
+            # OVERNIGHT Sunday 21:00 ET -> must attach to Monday 2024-01-15!
+            {
+                "timestamp": _et_to_utc(datetime.date(2024, 1, 14), 21, 15),
+                "open": 97.0,
+                "high": 97.5,
+                "low": 96.5,
+                "close": 97.2,
+                "volume": 10.0,
+                "trade_count": 2.0,
+                "vwap": 97.1,
+            },
+            # POST 16:00-17:00 with 0 volume -> vwap should be None/null
+            {
+                "timestamp": _et_to_utc(datetime.date(2024, 1, 15), 16, 5),
+                "open": 106.0,
+                "high": 106.0,
+                "low": 106.0,
+                "close": 106.0,
+                "volume": 0.0,
+                "trade_count": 0.0,
+                "vwap": 0.0,
+            },
+        ]
+        df = pd.DataFrame(rows)
+        hourly, daily = aggregate_symbol_bars(
+            df, symbol="AAPL", segments=segments, build_hourly=True, build_daily=True
+        )
+        assert hourly is not None and daily is not None
+        self.assertEqual(hourly.schema, BAR_SUMMARY_ARROW_SCHEMA)
+        self.assertEqual(daily.schema, BAR_SUMMARY_ARROW_SCHEMA)
+
+        # Verify hourly rows (5 buckets: Sun 21:00 overnight, Mon 09:00-09:30 pre,
+        # Mon 09:30-10:00 rth, Mon 10:00-11:00 rth, Mon 16:00-17:00 post)
+        h_df = hourly.to_pandas()
+        self.assertEqual(len(h_df), 5)
+        self.assertEqual(str(h_df["bar_start"].dt.tz), ET_TIMEZONE)
+        self.assertTrue((h_df["trading_date"] == datetime.date(2024, 1, 15)).all())
+
+        # Check Sunday overnight row
+        ov = h_df[h_df["session"] == MarketSession.OVERNIGHT.value].iloc[0]
+        self.assertEqual(ov["trading_date"], datetime.date(2024, 1, 15))
+        self.assertEqual(ov["bar_start"].hour, 21)
+        self.assertEqual(ov["bar_start"].day, 14)
+        self.assertEqual(ov["bar_end"].hour, 22)
+
+        # Check PRE 09:00-09:30 clamped at 09:30
+        pre = h_df[h_df["session"] == MarketSession.PRE.value].iloc[0]
+        self.assertEqual((pre["bar_start"].hour, pre["bar_start"].minute), (9, 0))
+        self.assertEqual((pre["bar_end"].hour, pre["bar_end"].minute), (9, 30))
+
+        # Check RTH 09:30-10:00 (chronological open/close & exact VWAP)
+        rth_rows = h_df[h_df["session"] == MarketSession.RTH.value].sort_values("bar_start")
+        self.assertEqual(len(rth_rows), 2)
+        rth0 = rth_rows.iloc[0]
+        self.assertEqual((rth0["bar_start"].hour, rth0["bar_start"].minute), (9, 30))
+        self.assertEqual((rth0["bar_end"].hour, rth0["bar_end"].minute), (10, 0))
+        self.assertAlmostEqual(rth0["open"], 100.0)
+        self.assertAlmostEqual(rth0["high"], 105.0)
+        self.assertAlmostEqual(rth0["low"], 99.0)
+        self.assertAlmostEqual(rth0["close"], 104.0)
+        self.assertAlmostEqual(rth0["volume"], 300.0)
+        expected_dv = 100.0 * 101.0 + 200.0 * 103.0
+        self.assertAlmostEqual(rth0["dollar_volume"], expected_dv)
+        self.assertAlmostEqual(rth0["vwap"], expected_dv / 300.0)
+        self.assertEqual(rth0["trade_count"], 30)
+        self.assertEqual(rth0["bar_count"], 2)
+
+        # Check POST 0-volume vwap is NaN/null
+        post = h_df[h_df["session"] == MarketSession.POST.value].iloc[0]
+        self.assertTrue(pd.isna(post["vwap"]))
+
+        # Verify daily rows (4 normalized sessions: overnight, pre, rth, post)
+        d_df = daily.to_pandas()
+        self.assertEqual(len(d_df), 4)
+        self.assertEqual(
+            set(d_df["session"]),
+            {"overnight", "pre", "rth", "post"},
+        )
+        d_rth = d_df[d_df["session"] == "rth"].iloc[0]
+        self.assertEqual((d_rth["bar_start"].hour, d_rth["bar_start"].minute), (9, 30))
+        self.assertEqual((d_rth["bar_end"].hour, d_rth["bar_end"].minute), (16, 0))
+        self.assertAlmostEqual(d_rth["open"], 100.0)
+        self.assertAlmostEqual(d_rth["close"], 106.0)
+        self.assertAlmostEqual(d_rth["volume"], 350.0)
+        self.assertEqual(d_rth["bar_count"], 3)
+
+        # 100% volume conservation across raw, hourly, and daily
+        self.assertAlmostEqual(df["volume"].sum(), h_df["volume"].sum())
+        self.assertAlmostEqual(df["volume"].sum(), d_df["volume"].sum())
+
+    def test_early_close_and_dst_fallback_distinct_overnight_hours(self) -> None:
+        # Early close day: 2024-07-03 closes at 13:00 ET
+        early_day = _make_cal_day(
+            datetime.date(2024, 7, 3), close_t=datetime.time(13, 0)
+        )
+        segs_jul = build_calendar_month_segments(2024, 7, [early_day])
+        assert segs_jul is not None
+        df_jul = pd.DataFrame(
+            [
+                {
+                    "timestamp": _et_to_utc(datetime.date(2024, 7, 3), 12, 45),
+                    "open": 10.0,
+                    "high": 11.0,
+                    "low": 9.5,
+                    "close": 10.5,
+                    "volume": 100.0,
+                },
+                {
+                    "timestamp": _et_to_utc(datetime.date(2024, 7, 3), 13, 15),
+                    "open": 10.5,
+                    "high": 10.8,
+                    "low": 10.4,
+                    "close": 10.7,
+                    "volume": 50.0,
+                },
+            ]
+        )
+        h_jul, d_jul = aggregate_symbol_bars(df_jul, symbol="SPY", segments=segs_jul)
+        assert h_jul is not None and d_jul is not None
+        d_jul_df = d_jul.to_pandas()
+        rth_row = d_jul_df[d_jul_df["session"] == "rth"].iloc[0]
+        post_row = d_jul_df[d_jul_df["session"] == "post"].iloc[0]
+        self.assertEqual(rth_row["bar_end"].hour, 13)
+        self.assertEqual(post_row["bar_start"].hour, 13)
+        self.assertEqual(post_row["bar_end"].hour, 20)
+
+        # DST Fall-Back on 2024-11-03: 01:30 EDT (fold=0) vs 01:30 EST (fold=1)
+        fri_nov1 = _make_cal_day(datetime.date(2024, 11, 1))
+        mon_nov4 = _make_cal_day(datetime.date(2024, 11, 4))
+        segs_nov = build_calendar_month_segments(2024, 11, [fri_nov1, mon_nov4])
+        assert segs_nov is not None
+
+        ts_edt = _et_to_utc(datetime.date(2024, 11, 3), 1, 30, fold=0)  # 05:30 UTC
+        ts_est = _et_to_utc(datetime.date(2024, 11, 3), 1, 30, fold=1)  # 06:30 UTC
+        self.assertEqual((ts_est - ts_edt).total_seconds(), 3600)
+
+        df_nov = pd.DataFrame(
+            [
+                {
+                    "timestamp": ts_edt,
+                    "open": 50.0,
+                    "high": 51.0,
+                    "low": 49.0,
+                    "close": 50.5,
+                    "volume": 10.0,
+                },
+                {
+                    "timestamp": ts_est,
+                    "open": 50.5,
+                    "high": 52.0,
+                    "low": 50.0,
+                    "close": 51.5,
+                    "volume": 20.0,
+                },
+            ]
+        )
+        h_nov, d_nov = aggregate_symbol_bars(df_nov, symbol="SPY", segments=segs_nov)
+        assert h_nov is not None and d_nov is not None
+        h_nov_df = h_nov.to_pandas()
+        # The two 01:00-02:00 hours across fall-back MUST remain two distinct 1-hour bars!
+        self.assertEqual(len(h_nov_df), 2)
+        self.assertEqual(list(h_nov_df["volume"]), [10.0, 20.0])
+        # Both roll into Monday 2024-11-04 overnight in 1Day.
+        d_nov_df = d_nov.to_pandas()
+        self.assertEqual(len(d_nov_df), 1)
+        self.assertEqual(d_nov_df.iloc[0]["trading_date"], datetime.date(2024, 11, 4))
+        self.assertEqual(d_nov_df.iloc[0]["session"], "overnight")
+        self.assertAlmostEqual(d_nov_df.iloc[0]["volume"], 30.0)
+
+
+class TestMarketDataSummaryRunner(unittest.TestCase):
+    def test_utc_month_boundary_spillover_and_incremental_skip_and_staleness(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_dir = root / "raw"
+            raw_dir.mkdir()
+            summary_dir = root / "summary"
+
+            # Jan 2024 ends Wed Jan 31 (post ends 20:00 EST = Feb 1 01:00 UTC!)
+            # Feb 2024 starts Thu Feb 1 (overnight starts Jan 31 20:00 EST = Feb 1 01:00 UTC)
+            jan31 = _make_cal_day(datetime.date(2024, 1, 31))
+            feb01 = _make_cal_day(datetime.date(2024, 2, 1))
+            cal_repo = _FakeCalendarRepo([jan31, feb01])
+
+            jan_file = raw_dir / "AAPL_2024-01.parquet"
+            feb_file = raw_dir / "AAPL_2024-02.parquet"
+
+            # Jan raw UTC file has RTH bar on Jan 31
+            pd.DataFrame(
+                [
+                    {
+                        "symbol": "AAPL",
+                        "timestamp": _et_to_utc(datetime.date(2024, 1, 31), 10, 0),
+                        "open": 180.0,
+                        "high": 182.0,
+                        "low": 179.0,
+                        "close": 181.0,
+                        "volume": 1000.0,
+                        "trade_count": 50.0,
+                        "vwap": 180.5,
+                    }
+                ]
+            ).to_parquet(jan_file, index=False)
+
+            # Feb raw UTC file contains:
+            # 1) Jan 31 19:30 EST (= Feb 1 00:30 UTC) -> belongs to JAN post-market!
+            # 2) Feb 1 02:30 EST (= Feb 1 07:30 UTC) -> belongs to FEB overnight!
+            # 3) Feb 1 09:35 EST (= Feb 1 14:35 UTC) -> belongs to FEB rth!
+            pd.DataFrame(
+                [
+                    {
+                        "symbol": "AAPL",
+                        "timestamp": _et_to_utc(datetime.date(2024, 1, 31), 19, 30),
+                        "open": 181.0,
+                        "high": 181.5,
+                        "low": 180.8,
+                        "close": 181.2,
+                        "volume": 200.0,
+                        "trade_count": 10.0,
+                        "vwap": 181.1,
+                    },
+                    {
+                        "symbol": "AAPL",
+                        "timestamp": _et_to_utc(datetime.date(2024, 2, 1), 2, 30),
+                        "open": 181.3,
+                        "high": 181.6,
+                        "low": 181.1,
+                        "close": 181.5,
+                        "volume": 50.0,
+                        "trade_count": 3.0,
+                        "vwap": 181.4,
+                    },
+                    {
+                        "symbol": "AAPL",
+                        "timestamp": _et_to_utc(datetime.date(2024, 2, 1), 9, 35),
+                        "open": 182.0,
+                        "high": 183.0,
+                        "low": 181.5,
+                        "close": 182.5,
+                        "volume": 500.0,
+                        "trade_count": 25.0,
+                        "vwap": 182.2,
+                    },
+                ]
+            ).to_parquet(feb_file, index=False)
+
+            t_audit_1 = datetime.datetime(2024, 2, 5, 12, 0)
+            bar_records = [
+                BarIndexRecord(
+                    symbol="AAPL",
+                    timeframe="1Min",
+                    year=2024,
+                    month=1,
+                    started_at=datetime.datetime(2024, 1, 1),
+                    ended_at=datetime.datetime(2024, 2, 1),
+                    file_path=str(jan_file),
+                    is_checked=True,
+                    is_audited=True,
+                    audited_at=t_audit_1,
+                ),
+                BarIndexRecord(
+                    symbol="AAPL",
+                    timeframe="1Min",
+                    year=2024,
+                    month=2,
+                    started_at=datetime.datetime(2024, 2, 1),
+                    ended_at=datetime.datetime(2024, 3, 1),
+                    file_path=str(feb_file),
+                    is_checked=True,
+                    is_audited=True,
+                    audited_at=t_audit_1,
+                ),
+            ]
+            bar_repo = _FakeBarIndexRepo(bar_records)
+            idx_repo = _InMemorySummaryIndexRepo()
+            bundle = _CountingBundle()
+
+            runner = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=bar_repo,
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+                bundles=[bundle],
+            )
+
+            # 1) First run builds both 1Hour & 1Day in ONE batch call per month!
+            report1 = runner.run(max_workers=2)
+            self.assertEqual(report1.months_built, 4)  # 2 months x 2 jobs
+            self.assertEqual(report1.months_failed, 0)
+            self.assertEqual(len(bundle.batch_calls), 2)  # single pass per month!
+
+            # Verify Jan 2024 captured the 19:30 EST bar from Feb's UTC file!
+            jan_day_path = summary_dir / JOB_BAR_1DAY_ET / "2024-01.parquet"
+            feb_day_path = summary_dir / JOB_BAR_1DAY_ET / "2024-02.parquet"
+            jan_df = pq.read_table(jan_day_path).to_pandas()
+            feb_df = pq.read_table(feb_day_path).to_pandas()
+            self.assertEqual(set(jan_df["session"]), {"rth", "post"})
+            self.assertAlmostEqual(
+                jan_df[jan_df["session"] == "post"].iloc[0]["volume"], 200.0
+            )
+            self.assertEqual(set(feb_df["session"]), {"overnight", "rth"})
+            self.assertAlmostEqual(
+                feb_df[feb_df["session"] == "overnight"].iloc[0]["volume"], 50.0
+            )
+
+            # Verify UTC start/end timestamps are populated in summary_index!
+            jan_idx = idx_repo.rows[(JOB_BAR_1DAY_ET, 2024, 1)]
+            self.assertEqual(jan_idx.status, "completed")
+            self.assertEqual(
+                jan_idx.started_at_utc,
+                et_datetime_to_naive_utc(datetime.date(2024, 1, 31), datetime.time(9, 30)),
+            )
+            self.assertEqual(
+                jan_idx.ended_at_utc,
+                et_datetime_to_naive_utc(datetime.date(2024, 1, 31), datetime.time(20, 0)),
+            )
+            self.assertEqual(jan_idx.row_count, 2)
+            self.assertEqual(jan_idx.symbol_count, 1)
+
+            # 2) Re-run without changes -> 100% skipped_up_to_date, zero bundle calls!
+            report2 = runner.run(max_workers=2)
+            self.assertEqual(report2.months_skipped_up_to_date, 4)
+            self.assertEqual(report2.months_built, 0)
+            self.assertEqual(len(bundle.batch_calls), 2)
+
+            # 3) If output file is deleted, only that job rebuilds!
+            jan_day_path.unlink()
+            report3 = runner.run(start_ym=(2024, 1), end_ym=(2024, 1), max_workers=1)
+            self.assertEqual(report3.months_built, 1)
+            self.assertEqual(report3.months_skipped_up_to_date, 1)
+            self.assertTrue(jan_day_path.is_file())
+
+            # 4) If Feb file gets re-audited later, BOTH Jan (boundary spillover!) & Feb rebuild!
+            bar_records[1] = bar_records[1].model_copy(
+                update={"audited_at": datetime.datetime(2024, 2, 10, 8, 0)}
+            )
+            bar_repo_updated = _FakeBarIndexRepo(bar_records)
+            runner2 = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=bar_repo_updated,
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+                bundles=[bundle],
+            )
+            report4 = runner2.run(max_workers=1)
+            self.assertEqual(report4.months_built, 4)
+
+    def test_pluggable_standalone_job_and_failure_isolation_and_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            summary_dir = root / "summary"
+            cal_repo = _FakeCalendarRepo([_make_cal_day(datetime.date(2024, 3, 1))])
+            bar_repo = _FakeBarIndexRepo(
+                [
+                    BarIndexRecord(
+                        symbol="AAPL",
+                        timeframe="1Min",
+                        year=2024,
+                        month=3,
+                        started_at=datetime.datetime(2024, 3, 1),
+                        ended_at=datetime.datetime(2024, 4, 1),
+                        file_path=str(root / "unused.parquet"),
+                        is_checked=True,
+                        is_audited=True,
+                        audited_at=datetime.datetime(2024, 4, 2),
+                    )
+                ]
+            )
+            idx_repo = _InMemorySummaryIndexRepo()
+
+            # Dry run does not write files or upsert index
+            runner_ok = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=bar_repo,
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+                bundles=(),
+                jobs=[_CustomStandaloneJob(should_fail=False)],
+            )
+            dry_report = runner_ok.run(job_names=["custom_test_summary"], dry_run=True)
+            self.assertEqual(dry_report.months_built, 1)
+            self.assertEqual(idx_repo.upsert_calls, 0)
+            self.assertFalse((summary_dir / "custom_test_summary" / "2024-03.parquet").exists())
+
+            # Failing job records status='failed' in summary_index
+            runner_fail = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=bar_repo,
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+                bundles=(),
+                jobs=[_CustomStandaloneJob(should_fail=True)],
+            )
+            fail_report = runner_fail.run(job_names=["custom_test_summary"])
+            self.assertEqual(fail_report.months_failed, 1)
+            rec = idx_repo.rows[("custom_test_summary", 2024, 3)]
+            self.assertEqual(rec.status, "failed")
+            self.assertIn("boom in custom job", rec.error_message or "")
+
+
+class TestSummaryConfigAndHelpers(unittest.TestCase):
+    def test_market_data_config_summary_directory_default_and_override(self) -> None:
+        cfg_default = MarketDataConfig(
+            root_directory=Path("/Volumes/backtesting_main/data"),
+            assets_file="_assets.parquet",
+            index_file="_index.parquet",
+            aggregated_data_monthly_file="_m.parquet",
+            aggregated_data_daily_file="_d.parquet",
+        )
+        self.assertEqual(
+            cfg_default.resolved_summary_directory,
+            Path("/Volumes/backtesting_main/summary"),
+        )
+        cfg_override = MarketDataConfig(
+            root_directory=Path("/Volumes/backtesting_main/data"),
+            assets_file="_assets.parquet",
+            index_file="_index.parquet",
+            aggregated_data_monthly_file="_m.parquet",
+            aggregated_data_daily_file="_d.parquet",
+            summary_directory=Path("/custom/summary"),
+        )
+        self.assertEqual(cfg_override.resolved_summary_directory, Path("/custom/summary"))
+
+    def test_parse_year_month_and_atomic_write(self) -> None:
+        self.assertEqual(parse_year_month("2024-07"), (2024, 7))
+        with self.assertRaises(ValueError):
+            parse_year_month("2024-13")
+        with self.assertRaises(ValueError):
+            parse_year_month("2024")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "nested" / "2024-01.parquet"
+            tbl = pa.table({"a": [1, 2, 3]})
+            write_parquet_atomic(tbl, out)
+            self.assertTrue(out.is_file())
+            self.assertEqual(pq.read_table(out).num_rows, 3)
+
+    def test_summary_index_repository_mock_db_utc_columns(self) -> None:
+        executed: list[tuple[object, object]] = []
+        stored_row: dict[str, Any] = {
+            "summary_name": JOB_BAR_1DAY_ET,
+            "source_timeframe": "1Min",
+            "year": 2024,
+            "month": 1,
+            "status": "completed",
+            "started_at_utc": datetime.datetime(2024, 1, 2, 14, 30),
+            "ended_at_utc": datetime.datetime(2024, 2, 1, 1, 0),
+            "output_file_path": "/Volumes/backtesting_main/summary/bar_1day_et/2024-01.parquet",
+            "source_file_count": 5000,
+            "source_max_audited_at": datetime.datetime(2024, 2, 2, 10, 0),
+            "row_count": 120000,
+            "symbol_count": 5000,
+            "error_message": None,
+            "built_at": datetime.datetime(2024, 2, 3, 12, 0),
+            "updated_at": datetime.datetime(2024, 2, 3, 12, 0),
+        }
+
+        class _FakeCursorResult:
+            def __init__(self, rows: list[dict[str, Any]]) -> None:
+                self._rows = rows
+
+            def fetchall(self) -> list[dict[str, Any]]:
+                return self._rows
+
+        class _FakeConn:
+            def execute(self, query: object, params: object = None) -> _FakeCursorResult:
+                executed.append((query, params))
+                return _FakeCursorResult([stored_row])
+
+            def __enter__(self) -> _FakeConn:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakePool:
+            def connection(self) -> _FakeConn:
+                return _FakeConn()
+
+            def transaction(self) -> _FakeConn:
+                return _FakeConn()
+
+        repo = SummaryIndexRepository(_FakePool())  # type: ignore[arg-type]
+        rec = SummaryIndexRecord(
+            summary_name=JOB_BAR_1DAY_ET,
+            source_timeframe="1Min",
+            year=2024,
+            month=1,
+            status="completed",
+            started_at_utc=datetime.datetime(2024, 1, 2, 14, 30, tzinfo=UTC_TZ),
+            ended_at_utc=datetime.datetime(2024, 2, 1, 1, 0, tzinfo=UTC_TZ),
+            output_file_path="/Volumes/backtesting_main/summary/bar_1day_et/2024-01.parquet",
+            source_file_count=5000,
+            source_max_audited_at=datetime.datetime(2024, 2, 2, 10, 0),
+            row_count=120000,
+            symbol_count=5000,
+            built_at=datetime.datetime(2024, 2, 3, 12, 0),
+            updated_at=datetime.datetime(2024, 2, 3, 12, 0),
+        )
+        repo.upsert(rec)
+        # Verify upsert stripped tzinfo to naive UTC for started_at_utc & ended_at_utc
+        upsert_params = executed[0][1]
+        assert isinstance(upsert_params, tuple)
+        self.assertEqual(upsert_params[5], datetime.datetime(2024, 1, 2, 14, 30))
+        self.assertIsNone(upsert_params[5].tzinfo)
+        self.assertEqual(upsert_params[6], datetime.datetime(2024, 2, 1, 1, 0))
+        self.assertIsNone(upsert_params[6].tzinfo)
+
+        by_summary = repo.get_by_summary(JOB_BAR_1DAY_ET)
+        self.assertIn((2024, 1), by_summary)
+        loaded = by_summary[(2024, 1)]
+        self.assertEqual(loaded.started_at_utc, datetime.datetime(2024, 1, 2, 14, 30))
+        self.assertEqual(loaded.ended_at_utc, datetime.datetime(2024, 2, 1, 1, 0))
+
+        by_month = repo.get_by_month(2024, 1, summary_names=[JOB_BAR_1DAY_ET])
+        self.assertIn(JOB_BAR_1DAY_ET, by_month)
+
+        in_range = repo.get_range(
+            JOB_BAR_1DAY_ET, start_ym=(2024, 1), end_ym=(2024, 1)
+        )
+        self.assertEqual(len(in_range), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

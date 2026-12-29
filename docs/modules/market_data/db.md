@@ -21,7 +21,7 @@ flowchart LR
     subgraph Callers["Used By (Callers)"]
         MAIN["main.py"]
         START["market_data/startup.py"]
-        REPOS["market_data/{asset,calendar,corporate_actions,data,transformer}/repository.py"]
+        REPOS["market_data/{asset,calendar,corporate_actions,data,transformer,summary}/repository.py"]
         MSTO["mission/store.py"]
         TST["tests/market_data/test_startup.py"]
     end

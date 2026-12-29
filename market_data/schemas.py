@@ -10,8 +10,9 @@ from alpaca.trading.enums import AssetClass, AssetStatus
 
 
 class MarketSession(str, enum.Enum):
-    RTH = "rth"
+    OVERNIGHT = "overnight"
     PRE = "pre"
+    RTH = "rth"
     POST = "post"
 
 
@@ -48,6 +49,7 @@ class SystemStartupResult(BaseModel):
     calendar_sync: MarketCalendarSyncResult | None = None
     corporate_actions_sync: CorporateActionsSyncResult | None = None
     data_audit: DataAuditSummary | None = None
+    data_summary: SummaryRunReport | None = None
 
 
 class MarketCalendarFields(BaseModel):
@@ -246,6 +248,54 @@ class AggregatedDataRawMonthlyFields(BaseModel):
     avg_trading_volume: float
     created_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
     edited_at: datetime.datetime | None = None
+
+
+SummaryStatus = Literal["completed", "skipped_empty", "failed"]
+
+
+class SummaryIndexRecord(BaseModel):
+    summary_name: str
+    source_timeframe: str
+    year: int
+    month: int
+    status: SummaryStatus
+    started_at_utc: datetime.datetime | None = None
+    ended_at_utc: datetime.datetime | None = None
+    output_file_path: str | None = None
+    source_file_count: int = 0
+    source_max_audited_at: datetime.datetime | None = None
+    row_count: int = 0
+    symbol_count: int = 0
+    error_message: str | None = None
+    built_at: datetime.datetime | None = None
+    updated_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+
+
+class MonthSummaryResult(BaseModel):
+    summary_name: str
+    year: int
+    month: int
+    status: Literal["built", "skipped_up_to_date", "skipped_empty", "failed"]
+    started_at_utc: datetime.datetime | None = None
+    ended_at_utc: datetime.datetime | None = None
+    output_file_path: str | None = None
+    source_file_count: int = 0
+    row_count: int = 0
+    symbol_count: int = 0
+    error_message: str | None = None
+
+
+class SummaryRunReport(BaseModel):
+    summary_dir: str
+    source_timeframe: str
+    jobs: list[str] = Field(default_factory=list)
+    dry_run: bool = False
+    months_total: int = 0
+    months_built: int = 0
+    months_skipped_up_to_date: int = 0
+    months_skipped_empty: int = 0
+    months_failed: int = 0
+    failed_items: list[str] = Field(default_factory=list)
 
 
 class AggregatedDataRawDailyFields(BaseModel):
