@@ -195,6 +195,7 @@ class OOSOrchestrator:
                     continue
 
                 oos_metrics_list: list[PresetMetrics] = []
+                cycle_oos_evaluations: list[PresetEvaluation] = []
                 wfe_return: dict[int, float | None] = {}
                 wfe_sharpe: dict[int, float | None] = {}
 
@@ -231,12 +232,13 @@ class OOSOrchestrator:
                         is_fallback=False,
                         sweep_coords=dict(sweep_coords.get(p_idx, {})),
                     )
-                    all_oos_evaluations.append(oos_eval)
+                    cycle_oos_evaluations.append(oos_eval)
 
-                if all_oos_evaluations:
+                if cycle_oos_evaluations:
                     self._mission_manager.save_preset_evaluations(
-                        self._run_id, all_oos_evaluations
+                        self._run_id, cycle_oos_evaluations
                     )
+                    all_oos_evaluations.extend(cycle_oos_evaluations)
 
                 report = OOSCycleReport(
                     run_id=self._run_id,

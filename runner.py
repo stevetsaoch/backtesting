@@ -228,6 +228,7 @@ class BacktestingRunner:
                 self._mission_manager.mark_running(self._run_id, mission_config.mission)
                 engine.run()
                 ending_balance = Decimal(str(trading_rule.portfolio_info.balance))
+                total_trades = self._resolve_total_trades(self._strategy)
                 ended_ts = (
                     mission_config.catalog.data_end_datetime
                     or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
@@ -238,7 +239,7 @@ class BacktestingRunner:
                     payload=MissionEndedPayload(
                         status="completed",
                         ending_balance=ending_balance,
-                        total_trades=len(order_ticket_book),
+                        total_trades=total_trades,
                     ),
                 )
                 event_manager.save_and_reset()
@@ -257,19 +258,28 @@ class BacktestingRunner:
                     mission_config.catalog.data_end_datetime
                     or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
                 )
+                total_trades = self._resolve_total_trades(self._strategy)
                 if isinstance(exc, KeyboardInterrupt):
-                    event_manager.emit(
-                        event_type=EventType.MISSION_ENDED,
-                        timestamp_utc=ended_ts,
-                        payload=MissionEndedPayload(
-                            status="interrupted",
-                            ending_balance=Decimal(
-                                str(trading_rule.portfolio_info.balance)
+                    try:
+                        event_manager.emit(
+                            event_type=EventType.MISSION_ENDED,
+                            timestamp_utc=ended_ts,
+                            payload=MissionEndedPayload(
+                                status="interrupted",
+                                ending_balance=Decimal(
+                                    str(trading_rule.portfolio_info.balance)
+                                ),
+                                total_trades=total_trades,
+                                error="KeyboardInterrupt",
                             ),
-                            error="KeyboardInterrupt",
-                        ),
-                    )
-                    event_manager.save_and_reset()
+                        )
+                        event_manager.save_and_reset()
+                    except Exception:
+                        logger.exception(
+                            "Failed to flush events for interrupted mission {} in run {}",
+                            mission_config.mission,
+                            self._run_id,
+                        )
                     self._mission_manager.mark_pending(
                         self._run_id, mission_config.mission
                     )
@@ -279,18 +289,26 @@ class BacktestingRunner:
                         self._run_id,
                     )
                 else:
-                    event_manager.emit(
-                        event_type=EventType.MISSION_ENDED,
-                        timestamp_utc=ended_ts,
-                        payload=MissionEndedPayload(
-                            status="failed",
-                            ending_balance=Decimal(
-                                str(trading_rule.portfolio_info.balance)
+                    try:
+                        event_manager.emit(
+                            event_type=EventType.MISSION_ENDED,
+                            timestamp_utc=ended_ts,
+                            payload=MissionEndedPayload(
+                                status="failed",
+                                ending_balance=Decimal(
+                                    str(trading_rule.portfolio_info.balance)
+                                ),
+                                total_trades=total_trades,
+                                error=str(exc),
                             ),
-                            error=str(exc),
-                        ),
-                    )
-                    event_manager.save_and_reset()
+                        )
+                        event_manager.save_and_reset()
+                    except Exception:
+                        logger.exception(
+                            "Failed to flush events for failed mission {} in run {}",
+                            mission_config.mission,
+                            self._run_id,
+                        )
                     self._mission_manager.mark_failed(
                         self._run_id, mission_config.mission, str(exc)
                     )
@@ -405,6 +423,18 @@ class BacktestingRunner:
             calendar_service=self._calendar_service,
         )
         return strategy
+
+    @staticmethod
+    def _resolve_total_trades(strategy: BaseCustomStrategy | None) -> int:
+        if strategy is None:
+            return 0
+        otm = getattr(strategy, "_order_ticket_manager", None)
+        if otm is None:
+            return 0
+        count = getattr(otm, "closed_position_count", 0)
+        if isinstance(count, int) and not isinstance(count, bool):
+            return max(count, 0)
+        return 0
 
     def _save_report(
         self, engine: BacktestEngine, output_dir: Path, mission: str

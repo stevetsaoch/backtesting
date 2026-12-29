@@ -23,6 +23,32 @@ _STD_NORMAL: NormalDist = NormalDist(0.0, 1.0)
 _MAX_CALMAR_CAP: float = 5.0
 _MAX_PROFIT_FACTOR_CAP: float = 5.0
 _MAX_SORTINO_CAP: float = 10.0
+_MAX_ANNUALIZED_RETURN: float = 100.0
+
+
+def _compute_annualized_return(
+    total_return: float,
+    trading_days: int,
+    annualization_days: int,
+) -> float:
+    """Compute annualized return with log-space overflow and short-window guards."""
+    if trading_days <= 0 or annualization_days <= 0:
+        return 0.0
+    if total_return <= -1.0:
+        return -1.0
+    if not math.isfinite(total_return):
+        return _MAX_ANNUALIZED_RETURN if total_return > 0.0 else -1.0
+    exponent = annualization_days / trading_days
+    log_growth = math.log1p(total_return) * exponent
+    if log_growth >= math.log1p(_MAX_ANNUALIZED_RETURN):
+        return _MAX_ANNUALIZED_RETURN
+    try:
+        result = math.expm1(log_growth)
+    except OverflowError:
+        return _MAX_ANNUALIZED_RETURN
+    if not math.isfinite(result):
+        return _MAX_ANNUALIZED_RETURN if result > 0.0 else -1.0
+    return max(result, -1.0)
 
 
 def _mission_chrono_key(mission: MissionRecord) -> tuple[datetime.datetime, int, str]:
@@ -137,12 +163,18 @@ def compute_preset_metrics(
 
     # Build chronological equity curve
     sorted_dates = sorted(daily_balances.keys())
-    curve: list[float] = [float(starting_balance)]
+    start_f = float(starting_balance)
+    end_f = float(ending_balance)
+    curve: list[float] = [start_f]
     if sorted_dates:
         for d in sorted_dates:
             curve.append(float(daily_balances[d]))
+        # Reconcile terminal equity point when mission/MISSION_ENDED ending_balance
+        # differs from the last SESSION_ENDED balance so return/risk metrics stay aligned.
+        if abs(curve[-1] - end_f) > 1e-9:
+            curve[-1] = end_f
     elif ending_balance != starting_balance:
-        curve.append(float(ending_balance))
+        curve.append(end_f)
 
     daily_returns: list[float] = []
     for prev_bal, curr_bal in zip(curve, curve[1:]):
@@ -150,19 +182,10 @@ def compute_preset_metrics(
             daily_returns.append((curr_bal - prev_bal) / prev_bal)
 
     trading_days = len(sorted_dates) if sorted_dates else len(daily_returns)
-    start_f = float(starting_balance)
-    end_f = float(ending_balance)
     total_return = (end_f - start_f) / start_f if start_f > 0.0 else 0.0
-
-    if trading_days > 0:
-        if total_return <= -1.0:
-            annualized_return = -1.0
-        else:
-            annualized_return = (1.0 + total_return) ** (
-                annualization_days / trading_days
-            ) - 1.0
-    else:
-        annualized_return = 0.0
+    annualized_return = _compute_annualized_return(
+        total_return, trading_days, annualization_days
+    )
 
     max_drawdown = _compute_max_drawdown(curve)
     mean_r, std_r, skew, kurt = _compute_moments(daily_returns)

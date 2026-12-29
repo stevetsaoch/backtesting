@@ -180,6 +180,7 @@ class OrderTicketManager:
         self._instrument_ids: set[InstrumentId] = set()
         self._event_manager: EventManager = event_manager
         self._clock_provider: ClockProvider = clock_provider
+        self._closed_position_count: int = 0
 
     @property
     def open_order_count(self):
@@ -189,6 +190,10 @@ class OrderTicketManager:
                 oot += 1
 
         return oot
+
+    @property
+    def closed_position_count(self) -> int:
+        return self._closed_position_count
 
     def reset(self):
         if self._books:
@@ -572,8 +577,11 @@ class OrderTicketManager:
         exit_reason: str | None = None,
     ):
         ticket = self._books[client_order_id]
+        already_closed = ticket.position_state == PositionState.CLOSED
         ticket.position_state = PositionState.CLOSED
         ticket.position_closed_at = datetime
+        if not already_closed:
+            self._closed_position_count += 1
 
         duration_s: float | None = None
         holding_days: int | None = None
