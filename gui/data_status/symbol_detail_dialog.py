@@ -6,11 +6,17 @@ from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlencode
 
+from loguru import logger
 from nicegui import run, ui
 
 from gui.components.ui_helpers import UiTone, render_status_badge
-from gui.data_status.loader import build_symbol_month_matrix, verify_symbol_disk_status
+from gui.data_status.loader import (
+    build_symbol_month_matrix,
+    load_symbol_status_files,
+    verify_symbol_disk_status,
+)
 from gui.data_status.state import DataStatusState
+from gui.models import CatalogFileStatusRow, RawFileStatusRow
 
 _MATRIX_COLUMNS: list[dict[str, Any]] = [
     {"name": "ym_label", "label": "Month", "field": "ym_label", "align": "left", "sortable": True},
@@ -54,10 +60,12 @@ class SymbolDetailDialog:
         snap = self._state.snapshot
         if snap is None:
             return
-        asset = next((a for a in snap.assets if a.symbol == symbol), None)
-        sym_raw = [r for r in snap.raw_files if r.symbol == symbol]
-        sym_cat = [c for c in snap.catalog_files if c.symbol == symbol]
-        cells = build_symbol_month_matrix(symbol, snap.timeframe, sym_raw, sym_cat)
+        asset = next(
+            (a for a in self._state.assets_page_rows if a.symbol == symbol),
+            next((a for a in snap.assets if a.symbol == symbol), None),
+        )
+        sym_raw: list[RawFileStatusRow] = []
+        sym_cat: list[CatalogFileStatusRow] = []
 
         self._container.clear()
         with self._container:
@@ -95,11 +103,12 @@ class SymbolDetailDialog:
                         "Verify Symbol Disk",
                         icon="fact_check",
                     ).props("dense outline no-caps color=secondary").classes("btn-icon-left")
+                    verify_btn.disable()
                     verify_spinner = ui.spinner(size="sm", color="secondary")
                     verify_spinner.set_visibility(False)
-                    verify_msg = ui.label("").classes("text-caption font-mono").style(
-                        "color: var(--text-muted);"
-                    )
+                    verify_msg = ui.label("Loading symbol months…").classes(
+                        "text-caption font-mono"
+                    ).style("color: var(--text-muted);")
 
                 with ui.row().classes("items-center gap-2"):
                     qs = urlencode({"symbol": symbol})
@@ -117,21 +126,7 @@ class SymbolDetailDialog:
             matrix_table = (
                 ui.table(
                     columns=_MATRIX_COLUMNS,
-                    rows=[
-                        {
-                            "ym_label": cell.ym_label,
-                            "raw_audit_status": cell.raw_audit_status,
-                            "transform_status": cell.transform_status,
-                            "raw_disk_status": self._state.raw_disk_status.get(
-                                cell.raw_file_path or "", cell.raw_disk_status
-                            ),
-                            "catalog_disk_status": self._state.catalog_disk_status.get(
-                                cell.catalog_file_path or "", cell.catalog_disk_status
-                            ),
-                            "issue": cell.error_message or cell.mismatch_reason or "—",
-                        }
-                        for cell in cells
-                    ],
+                    rows=[],
                     row_key="ym_label",
                     pagination={"rowsPerPage": 24, "sortBy": "ym_label", "descending": True},
                 )
@@ -179,10 +174,55 @@ class SymbolDetailDialog:
                 """,
             )
 
+            def _matrix_rows() -> list[dict[str, Any]]:
+                cells = build_symbol_month_matrix(symbol, snap.timeframe, sym_raw, sym_cat)
+                return [
+                    {
+                        "ym_label": cell.ym_label,
+                        "raw_audit_status": cell.raw_audit_status,
+                        "transform_status": cell.transform_status,
+                        "raw_disk_status": self._state.raw_disk_status.get(
+                            cell.raw_file_path or "", cell.raw_disk_status
+                        ),
+                        "catalog_disk_status": self._state.catalog_disk_status.get(
+                            cell.catalog_file_path or "", cell.catalog_disk_status
+                        ),
+                        "issue": cell.error_message or cell.mismatch_reason or "—",
+                    }
+                    for cell in cells
+                ]
+
+            async def _load_symbol_rows() -> None:
+                nonlocal sym_raw, sym_cat
+                verify_spinner.set_visibility(True)
+                try:
+                    if snap.source == "postgres_live":
+                        sym_raw, sym_cat = await run.io_bound(
+                            load_symbol_status_files,
+                            self._state.settings,
+                            symbol=symbol,
+                            timeframe=snap.timeframe,
+                        )
+                    else:
+                        sym_raw = [r for r in snap.raw_files if r.symbol == symbol]
+                        sym_cat = [c for c in snap.catalog_files if c.symbol == symbol]
+                    matrix_table.rows = _matrix_rows()
+                    matrix_table.update()
+                    verify_msg.set_text(
+                        f"Loaded {len(sym_raw)} raw / {len(sym_cat)} catalog months"
+                    )
+                    verify_btn.set_enabled(bool(sym_raw or sym_cat))
+                except Exception as exc:
+                    logger.exception("Failed loading symbol detail for {}", symbol)
+                    verify_msg.set_text(f"Load failed: {exc}")
+                    ui.notify(f"Failed to load {symbol}: {exc}", type="negative")
+                finally:
+                    verify_spinner.set_visibility(False)
+
             async def _run_symbol_disk_check() -> None:
                 verify_btn.disable()
                 verify_spinner.set_visibility(True)
-                verify_msg.set_text("Checking files...")
+                verify_msg.set_text("Checking files…")
                 try:
                     raw_ym_map, cat_ym_map = await run.io_bound(
                         verify_symbol_disk_status, sym_raw, sym_cat
@@ -197,21 +237,7 @@ class SymbolDetailDialog:
                             self._state.catalog_disk_status[
                                 c.catalog_file_path
                             ] = cat_ym_map.get((c.year, c.month), "missing")
-                    matrix_table.rows = [
-                        {
-                            "ym_label": cell.ym_label,
-                            "raw_audit_status": cell.raw_audit_status,
-                            "transform_status": cell.transform_status,
-                            "raw_disk_status": self._state.raw_disk_status.get(
-                                cell.raw_file_path or "", "unchecked"
-                            ),
-                            "catalog_disk_status": self._state.catalog_disk_status.get(
-                                cell.catalog_file_path or "", "unchecked"
-                            ),
-                            "issue": cell.error_message or cell.mismatch_reason or "—",
-                        }
-                        for cell in cells
-                    ]
+                    matrix_table.rows = _matrix_rows()
                     matrix_table.update()
                     missing_cnt = sum(
                         1 for v in raw_ym_map.values() if v == "missing"
@@ -220,6 +246,10 @@ class SymbolDetailDialog:
                         f"Checked {len(raw_ym_map)} raw / {len(cat_ym_map)} catalog ({missing_cnt} missing)"
                     )
                     self._on_disk_updated()
+                except Exception as exc:
+                    logger.exception("Symbol disk verification failed for {}", symbol)
+                    verify_msg.set_text(f"Verify failed: {exc}")
+                    ui.notify(f"Disk verification failed: {exc}", type="negative")
                 finally:
                     verify_btn.enable()
                     verify_spinner.set_visibility(False)
@@ -227,3 +257,4 @@ class SymbolDetailDialog:
             verify_btn.on_click(_run_symbol_disk_check)
 
         self._dialog.open()
+        ui.timer(0.01, _load_symbol_rows, once=True)

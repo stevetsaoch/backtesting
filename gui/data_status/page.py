@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from typing import Any
+
 from loguru import logger
 from nicegui import run, ui
 
@@ -14,7 +16,13 @@ from gui.components.ui_helpers import (
 )
 from gui.data_status.assets_tab import build_assets_tab
 from gui.data_status.catalog_files_tab import build_catalog_files_tab
-from gui.data_status.loader import load_data_status_snapshot, verify_paths_on_disk
+from gui.data_status.loader import (
+    load_data_status_snapshot,
+    query_assets_page,
+    query_catalog_files_page,
+    query_raw_files_page,
+    verify_paths_on_disk,
+)
 from gui.data_status.raw_files_tab import build_raw_files_tab
 from gui.data_status.state import DataStatusState
 from gui.data_status.symbol_detail_dialog import SymbolDetailDialog
@@ -87,7 +95,7 @@ def register_data_status_page(settings: GuiSettings) -> None:
                 if snap is None:
                     render_kpi_card("Assets", "—", tone="slate", stagger_class="stagger-1")
                     render_kpi_card("Raw Audited", "—", tone="slate", stagger_class="stagger-1")
-                    render_kpi_card("Pending Transform", "—", tone="slate", stagger_class="stagger-2")
+                    render_kpi_card("Pending / Stale", "—", tone="slate", stagger_class="stagger-2")
                     render_kpi_card("Catalog Verified", "—", tone="slate", stagger_class="stagger-2")
                     render_kpi_card("Errors / Missing", "—", tone="slate", stagger_class="stagger-3")
                     return
@@ -179,9 +187,138 @@ def register_data_status_page(settings: GuiSettings) -> None:
             snap = state.snapshot
             if snap is None:
                 return
-            assets_tab.props(f'label="Assets ({len(snap.assets):,})"')
-            raw_tab.props(f'label="Raw Files ({len(snap.raw_files):,})"')
-            catalog_tab.props(f'label="Catalog Files ({len(snap.catalog_files):,})"')
+            assets_tab.props(f'label="Assets ({snap.summary.total_assets:,})"')
+            raw_tab.props(f'label="Raw Files ({snap.summary.raw_total_files:,})"')
+            catalog_tab.props(
+                f'label="Catalog Files ({snap.summary.catalog_total_files:,})"'
+            )
+
+        async def load_assets_page(offset: int) -> None:
+            snap = state.snapshot
+            if snap is None or snap.source != "postgres_live":
+                return
+            state.assets_generation += 1
+            gen = state.assets_generation
+            assets_ctrl.set_loading(True)
+            try:
+                rows, total = await run.io_bound(
+                    query_assets_page,
+                    state.settings,
+                    timeframe=state.timeframe,
+                    exchanges=state.selected_exchanges,
+                    asset_status=state.selected_asset_status,
+                    symbol_query=state.symbol_query,
+                    limit=state.page_limit,
+                    offset=max(0, offset),
+                )
+                if gen != state.assets_generation:
+                    return
+                state.assets_page_rows = rows
+                state.assets_total = total
+                state.assets_offset = max(0, offset)
+                assets_ctrl.refresh()
+            except Exception as exc:
+                if gen != state.assets_generation:
+                    return
+                logger.exception("Failed loading assets page")
+                ui.notify(f"Failed to load assets page: {exc}", type="negative")
+            finally:
+                if gen == state.assets_generation:
+                    assets_ctrl.set_loading(False)
+
+        async def load_raw_page(offset: int) -> None:
+            snap = state.snapshot
+            if snap is None or snap.source != "postgres_live":
+                return
+            state.raw_generation += 1
+            gen = state.raw_generation
+            raw_ctrl.set_loading(True)
+            try:
+                rows, total = await run.io_bound(
+                    query_raw_files_page,
+                    state.settings,
+                    timeframe=state.timeframe,
+                    exchanges=state.selected_exchanges,
+                    asset_status=state.selected_asset_status,
+                    symbol_query=state.symbol_query,
+                    audit_status=state.raw_audit_filter,
+                    transform_status=state.raw_transform_filter,
+                    year=state.raw_year_filter,
+                    month=state.raw_month_filter,
+                    limit=state.page_limit,
+                    offset=max(0, offset),
+                )
+                if gen != state.raw_generation:
+                    return
+                state.raw_page_rows = rows
+                state.raw_total = total
+                state.raw_offset = max(0, offset)
+                state.raw_loaded = True
+                raw_ctrl.refresh()
+            except Exception as exc:
+                if gen != state.raw_generation:
+                    return
+                logger.exception("Failed loading raw files page")
+                ui.notify(f"Failed to load raw files: {exc}", type="negative")
+            finally:
+                if gen == state.raw_generation:
+                    raw_ctrl.set_loading(False)
+
+        async def load_catalog_page(offset: int) -> None:
+            snap = state.snapshot
+            if snap is None or snap.source != "postgres_live":
+                return
+            state.catalog_generation += 1
+            gen = state.catalog_generation
+            cat_ctrl.set_loading(True)
+            try:
+                rows, total = await run.io_bound(
+                    query_catalog_files_page,
+                    state.settings,
+                    timeframe=state.timeframe,
+                    exchanges=state.selected_exchanges,
+                    asset_status=state.selected_asset_status,
+                    symbol_query=state.symbol_query,
+                    statuses=state.catalog_status_filter,
+                    mismatch_only=state.catalog_mismatch_only,
+                    year=state.catalog_year_filter,
+                    month=state.catalog_month_filter,
+                    limit=state.page_limit,
+                    offset=max(0, offset),
+                )
+                if gen != state.catalog_generation:
+                    return
+                state.catalog_page_rows = rows
+                state.catalog_total = total
+                state.catalog_offset = max(0, offset)
+                cat_ctrl.refresh()
+            except Exception as exc:
+                if gen != state.catalog_generation:
+                    return
+                logger.exception("Failed loading catalog files page")
+                ui.notify(f"Failed to load catalog files: {exc}", type="negative")
+            finally:
+                if gen == state.catalog_generation:
+                    cat_ctrl.set_loading(False)
+
+        async def _apply_shared_filters() -> None:
+            if state.snapshot is None or state.snapshot.source != "postgres_live":
+                return
+            await load_assets_page(0)
+            await load_catalog_page(0)
+            if state.active_tab == "raw" or state.raw_loaded:
+                await load_raw_page(0)
+
+        async def _on_tab_change(e: Any) -> None:
+            new_tab = e.value
+            state.active_tab = new_tab
+            if (
+                new_tab == "raw"
+                and not state.raw_loaded
+                and state.snapshot is not None
+                and state.snapshot.source == "postgres_live"
+            ):
+                await load_raw_page(0)
 
         async def refresh_snapshot() -> None:
             state.load_generation += 1
@@ -194,17 +331,33 @@ def register_data_status_page(settings: GuiSettings) -> None:
                     load_data_status_snapshot,
                     state.settings,
                     timeframe=state.timeframe,
+                    page_limit=state.page_limit,
                 )
                 if gen != state.load_generation:
                     return
                 state.snapshot = snap
                 state.timeframe = snap.timeframe
+                state.assets_page_rows = list(snap.assets)
+                state.assets_total = snap.summary.total_assets
+                state.assets_offset = 0
+                state.catalog_page_rows = list(snap.catalog_files)
+                state.catalog_total = snap.summary.catalog_total_files
+                state.catalog_offset = 0
+                state.raw_page_rows = []
+                state.raw_total = snap.summary.raw_total_files
+                state.raw_offset = 0
+                state.raw_loaded = False
+
                 _render_source_pill()
                 _render_offline_banner()
                 _render_kpis()
                 _sync_shared_options()
                 _refresh_all_tabs()
                 _update_tab_labels()
+
+                if snap.source == "postgres_live" and state.active_tab == "raw":
+                    await load_raw_page(0)
+
                 ms = (time.perf_counter() - t0) * 1000.0
                 status_label.set_text(f"{snap.status_message} ({ms:.0f} ms)")
             except Exception as exc:
@@ -223,12 +376,14 @@ def register_data_status_page(settings: GuiSettings) -> None:
                 ui.notify("Load a live Postgres snapshot first.", type="warning")
                 return
             if state.active_tab == "raw":
-                raw_rows = state.filtered_raw_files()[:500]
-                paths = [r.file_path for r in raw_rows if r.file_path]
+                paths = [r.file_path for r in state.raw_page_rows if r.file_path]
                 target = "raw"
             elif state.active_tab == "catalog":
-                cat_rows = state.filtered_catalog_files()[:500]
-                paths = [c.catalog_file_path for c in cat_rows if c.catalog_file_path]
+                paths = [
+                    c.catalog_file_path
+                    for c in state.catalog_page_rows
+                    if c.catalog_file_path
+                ]
                 target = "catalog"
             else:
                 ui.notify(
@@ -238,7 +393,7 @@ def register_data_status_page(settings: GuiSettings) -> None:
                 return
 
             if not paths:
-                ui.notify("No filtered files to verify.", type="info")
+                ui.notify("No visible files on this page to verify.", type="info")
                 return
 
             verify_disk_btn.disable()
@@ -265,7 +420,6 @@ def register_data_status_page(settings: GuiSettings) -> None:
 
         # -------------------- Layout --------------------
         with ui.column().classes("w-full gap-3 p-3"):
-            # Top Control Bar
             with ui.card().classes("viewer-card stagger-1 w-full p-2.5"):
                 with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
                     source_pill_box = ui.row().classes("items-center mr-1")
@@ -297,7 +451,7 @@ def register_data_status_page(settings: GuiSettings) -> None:
                                     "selected_exchanges",
                                     list(e.value) if e.value else [],
                                 ),
-                                _refresh_all_tabs(),
+                                ui.timer(0.01, _apply_shared_filters, once=True),
                             ),
                         )
                         .props("dense outlined stack-label options-dense use-chips clearable")
@@ -310,18 +464,32 @@ def register_data_status_page(settings: GuiSettings) -> None:
                         value=None,
                         on_change=lambda e: (
                             setattr(state, "selected_asset_status", e.value),
-                            _refresh_all_tabs(),
+                            ui.timer(0.01, _apply_shared_filters, once=True),
                         ),
                     ).props("dense outlined stack-label options-dense clearable").classes("w-32")
 
-                    ui.input(
-                        placeholder="Search symbol or name…",
-                        value=state.symbol_query,
-                        on_change=lambda e: (
-                            setattr(state, "symbol_query", e.value or ""),
-                            _refresh_all_tabs(),
+                    search_input = (
+                        ui.input(
+                            placeholder="Search symbol or name… (Enter to filter)",
+                            value=state.symbol_query,
+                        )
+                        .props("dense outlined clearable")
+                        .classes("flex-1 min-w-[200px]")
+                    )
+                    search_input.on(
+                        "keydown.enter",
+                        lambda _: (
+                            setattr(state, "symbol_query", search_input.value or ""),
+                            ui.timer(0.01, _apply_shared_filters, once=True),
                         ),
-                    ).props("dense outlined clearable").classes("flex-1 min-w-[180px]")
+                    )
+                    search_input.on(
+                        "clear",
+                        lambda _: (
+                            setattr(state, "symbol_query", ""),
+                            ui.timer(0.01, _apply_shared_filters, once=True),
+                        ),
+                    )
 
                     verify_disk_btn = (
                         ui.button(
@@ -346,17 +514,14 @@ def register_data_status_page(settings: GuiSettings) -> None:
                     loading_spinner = ui.spinner(size="sm", color="primary")
                     loading_spinner.set_visibility(False)
 
-            # Offline Fallback Banner (shown only when DB offline)
             offline_banner = ui.column().classes("w-full")
             offline_banner.set_visibility(False)
 
-            # KPI Strip
             kpi_strip = ui.row().classes("stagger-2 w-full gap-2.5 wrap")
             _render_kpis()
 
-            # Tabs
             with ui.tabs(
-                on_change=lambda e: setattr(state, "active_tab", e.value),
+                on_change=_on_tab_change,
             ).props(
                 "dense align=left active-color=primary indicator-color=primary no-caps"
             ).classes("viewer-card stagger-3 w-full px-2") as tabs:
@@ -369,14 +534,21 @@ def register_data_status_page(settings: GuiSettings) -> None:
             ):
                 with ui.tab_panel("assets").classes("w-full p-0 flex flex-col gap-2"):
                     assets_ctrl = build_assets_tab(
-                        state, on_open_symbol=symbol_dialog.open_for
+                        state,
+                        on_open_symbol=symbol_dialog.open_for,
+                        on_page_change=load_assets_page,
                     )
                 with ui.tab_panel("raw").classes("w-full p-0 flex flex-col gap-2"):
                     raw_ctrl = build_raw_files_tab(
-                        state, on_open_symbol=symbol_dialog.open_for
+                        state,
+                        on_open_symbol=symbol_dialog.open_for,
+                        on_query_change=load_raw_page,
                     )
                 with ui.tab_panel("catalog").classes("w-full p-0 flex flex-col gap-2"):
-                    cat_ctrl = build_catalog_files_tab(state)
+                    cat_ctrl = build_catalog_files_tab(
+                        state,
+                        on_query_change=load_catalog_page,
+                    )
 
             status_label = ui.label("Initializing…").classes(
                 "text-caption font-mono"

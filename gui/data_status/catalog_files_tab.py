@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +13,7 @@ from gui.data_status.state import (
     DataStatusState,
     ROWS_PER_PAGE_OPTIONS,
     catalog_files_to_table_dicts,
+    format_page_range,
 )
 
 
@@ -20,19 +21,24 @@ from gui.data_status.state import (
 class CatalogFilesTabController:
     refresh: Callable[[], None]
     sync_options: Callable[[], None]
+    set_loading: Callable[[bool], None]
 
 
 def build_catalog_files_tab(
     state: DataStatusState,
+    *,
+    on_query_change: Callable[[int], Awaitable[None]],
 ) -> CatalogFilesTabController:
-    """Render the Transformed Catalog Files tab (nautilus_bar_index)."""
+    """Render the Transformed Catalog Files tab with server-side pagination."""
     status_select: ui.select
     mismatch_switch: ui.switch
     year_select: ui.select
     month_select: ui.select
     filter_status: ui.label
+    prev_btn: ui.button
+    next_btn: ui.button
+    tab_spinner: ui.spinner
 
-    # Issue inspection modal
     issue_dialog = ui.dialog()
     issue_container = ui.column().classes("w-full gap-2")
     with issue_dialog:
@@ -95,7 +101,7 @@ def build_catalog_files_tab(
                             "catalog_status_filter",
                             list(e.value) if e.value else [],
                         ),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 )
                 .props("dense outlined stack-label options-dense use-chips clearable")
@@ -108,7 +114,7 @@ def build_catalog_files_tab(
                     value=None,
                     on_change=lambda e: (
                         setattr(state, "catalog_year_filter", e.value),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 )
                 .props("dense outlined stack-label options-dense clearable")
@@ -121,7 +127,7 @@ def build_catalog_files_tab(
                     value=None,
                     on_change=lambda e: (
                         setattr(state, "catalog_month_filter", e.value),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 )
                 .props("dense outlined stack-label options-dense clearable")
@@ -133,11 +139,11 @@ def build_catalog_files_tab(
                     value=state.catalog_mismatch_only,
                     on_change=lambda e: (
                         setattr(state, "catalog_mismatch_only", bool(e.value)),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 ).props("dense color=amber")
 
-            def _clear() -> None:
+            async def _clear() -> None:
                 state.catalog_status_filter = []
                 state.catalog_mismatch_only = False
                 state.catalog_year_filter = None
@@ -150,15 +156,30 @@ def build_catalog_files_tab(
                 mismatch_switch.update()
                 year_select.update()
                 month_select.update()
-                refresh()
+                await on_query_change(0)
 
             ui.button("Clear", icon="clear_all", on_click=_clear).props(
                 "dense outline no-caps"
             ).classes("btn-icon-left")
 
+            tab_spinner = ui.spinner(size="sm", color="primary")
+            tab_spinner.set_visibility(False)
+
             filter_status = ui.label("").classes(
-                "text-caption font-mono ml-auto"
+                "text-caption font-mono tabular-nums ml-auto"
             ).style("color: var(--text-muted);")
+            prev_btn = ui.button(
+                "Prev",
+                icon="chevron_left",
+                on_click=lambda: on_query_change(
+                    max(0, state.catalog_offset - state.page_limit)
+                ),
+            ).props("dense outline no-caps size=sm").classes("btn-icon-left hit-expand")
+            next_btn = ui.button(
+                "Next",
+                icon="chevron_right",
+                on_click=lambda: on_query_change(state.catalog_offset + state.page_limit),
+            ).props("dense outline no-caps size=sm").classes("btn-icon-left hit-expand")
 
     with ui.card().classes("viewer-card w-full p-2.5"):
         table = (
@@ -265,16 +286,31 @@ def build_catalog_files_tab(
         year_select.value = state.catalog_year_filter
         year_select.update()
 
-    def refresh() -> None:
-        filtered = state.filtered_catalog_files()
-        total = len(state.snapshot.catalog_files) if state.snapshot is not None else 0
-        table.rows = catalog_files_to_table_dicts(filtered, state.catalog_disk_status)
-        table.update()
-        if total > 0:
-            filter_status.set_text(
-                f"Showing {len(filtered):,} of {total:,} catalog records"
-            )
+    def set_loading(loading: bool) -> None:
+        tab_spinner.set_visibility(loading)
+        if loading:
+            prev_btn.disable()
+            next_btn.disable()
         else:
-            filter_status.set_text("")
+            prev_btn.set_enabled(state.catalog_offset > 0)
+            next_btn.set_enabled(
+                state.catalog_offset + len(state.catalog_page_rows) < state.catalog_total
+            )
 
-    return CatalogFilesTabController(refresh=refresh, sync_options=sync_options)
+    def refresh() -> None:
+        rows = state.catalog_page_rows
+        table.rows = catalog_files_to_table_dicts(rows, state.catalog_disk_status)
+        table.update()
+        filter_status.set_text(
+            format_page_range(
+                state.catalog_offset, len(rows), state.catalog_total, "catalog records"
+            )
+        )
+        prev_btn.set_enabled(state.catalog_offset > 0)
+        next_btn.set_enabled(state.catalog_offset + len(rows) < state.catalog_total)
+
+    return CatalogFilesTabController(
+        refresh=refresh,
+        sync_options=sync_options,
+        set_loading=set_loading,
+    )

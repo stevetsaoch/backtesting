@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -12,6 +12,7 @@ from gui.data_status.state import (
     DataStatusState,
     RAW_FILE_COLUMNS,
     ROWS_PER_PAGE_OPTIONS,
+    format_page_range,
     raw_files_to_table_dicts,
 )
 
@@ -20,19 +21,24 @@ from gui.data_status.state import (
 class RawFilesTabController:
     refresh: Callable[[], None]
     sync_options: Callable[[], None]
+    set_loading: Callable[[bool], None]
 
 
 def build_raw_files_tab(
     state: DataStatusState,
     *,
     on_open_symbol: Callable[[str], None],
+    on_query_change: Callable[[int], Awaitable[None]],
 ) -> RawFilesTabController:
-    """Render the Raw Data Files tab (bar_index LEFT JOIN nautilus_bar_index)."""
+    """Render the Raw Data Files tab with lazy server-side pagination."""
     audit_select: ui.select
     transform_select: ui.select
     year_select: ui.select
     month_select: ui.select
     filter_status: ui.label
+    prev_btn: ui.button
+    next_btn: ui.button
+    tab_spinner: ui.spinner
 
     with ui.card().classes("viewer-card w-full p-2.5"):
         with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):
@@ -47,7 +53,7 @@ def build_raw_files_tab(
                     value=None,
                     on_change=lambda e: (
                         setattr(state, "raw_audit_filter", e.value),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 )
                 .props("dense outlined stack-label options-dense clearable")
@@ -68,7 +74,7 @@ def build_raw_files_tab(
                     value=None,
                     on_change=lambda e: (
                         setattr(state, "raw_transform_filter", e.value),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 )
                 .props("dense outlined stack-label options-dense clearable")
@@ -81,7 +87,7 @@ def build_raw_files_tab(
                     value=None,
                     on_change=lambda e: (
                         setattr(state, "raw_year_filter", e.value),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 )
                 .props("dense outlined stack-label options-dense clearable")
@@ -94,14 +100,14 @@ def build_raw_files_tab(
                     value=None,
                     on_change=lambda e: (
                         setattr(state, "raw_month_filter", e.value),
-                        refresh(),
+                        on_query_change(0),
                     ),
                 )
                 .props("dense outlined stack-label options-dense clearable")
                 .classes("w-24")
             )
 
-            def _clear() -> None:
+            async def _clear() -> None:
                 state.raw_audit_filter = None
                 state.raw_transform_filter = None
                 state.raw_year_filter = None
@@ -114,15 +120,28 @@ def build_raw_files_tab(
                 transform_select.update()
                 year_select.update()
                 month_select.update()
-                refresh()
+                await on_query_change(0)
 
             ui.button("Clear", icon="clear_all", on_click=_clear).props(
                 "dense outline no-caps"
             ).classes("btn-icon-left")
 
+            tab_spinner = ui.spinner(size="sm", color="primary")
+            tab_spinner.set_visibility(False)
+
             filter_status = ui.label("").classes(
-                "text-caption font-mono ml-auto"
+                "text-caption font-mono tabular-nums ml-auto"
             ).style("color: var(--text-muted);")
+            prev_btn = ui.button(
+                "Prev",
+                icon="chevron_left",
+                on_click=lambda: on_query_change(max(0, state.raw_offset - state.page_limit)),
+            ).props("dense outline no-caps size=sm").classes("btn-icon-left hit-expand")
+            next_btn = ui.button(
+                "Next",
+                icon="chevron_right",
+                on_click=lambda: on_query_change(state.raw_offset + state.page_limit),
+            ).props("dense outline no-caps size=sm").classes("btn-icon-left hit-expand")
 
     with ui.card().classes("viewer-card w-full p-2.5"):
         table = (
@@ -211,14 +230,35 @@ def build_raw_files_tab(
         year_select.value = state.raw_year_filter
         year_select.update()
 
-    def refresh() -> None:
-        filtered = state.filtered_raw_files()
-        total = len(state.snapshot.raw_files) if state.snapshot is not None else 0
-        table.rows = raw_files_to_table_dicts(filtered, state.raw_disk_status)
-        table.update()
-        if total > 0:
-            filter_status.set_text(f"Showing {len(filtered):,} of {total:,} raw files")
+    def set_loading(loading: bool) -> None:
+        tab_spinner.set_visibility(loading)
+        if loading:
+            prev_btn.disable()
+            next_btn.disable()
         else:
-            filter_status.set_text("")
+            prev_btn.set_enabled(state.raw_offset > 0)
+            next_btn.set_enabled(
+                state.raw_offset + len(state.raw_page_rows) < state.raw_total
+            )
 
-    return RawFilesTabController(refresh=refresh, sync_options=sync_options)
+    def refresh() -> None:
+        rows = state.raw_page_rows
+        table.rows = raw_files_to_table_dicts(rows, state.raw_disk_status)
+        table.update()
+        if not state.raw_loaded:
+            total = state.snapshot.summary.raw_total_files if state.snapshot else 0
+            filter_status.set_text(
+                f"{total:,} raw files (open tab to load page)" if total > 0 else "0 raw files"
+            )
+        else:
+            filter_status.set_text(
+                format_page_range(state.raw_offset, len(rows), state.raw_total, "raw files")
+            )
+        prev_btn.set_enabled(state.raw_offset > 0)
+        next_btn.set_enabled(state.raw_offset + len(rows) < state.raw_total)
+
+    return RawFilesTabController(
+        refresh=refresh,
+        sync_options=sync_options,
+        set_loading=set_loading,
+    )

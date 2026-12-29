@@ -19,6 +19,10 @@ from gui.data_status.loader import (
     derive_raw_audit_status,
     derive_transform_sync_status,
     load_data_status_snapshot,
+    load_symbol_status_files,
+    query_assets_page,
+    query_catalog_files_page,
+    query_raw_files_page,
     verify_paths_on_disk,
     verify_symbol_disk_status,
 )
@@ -26,6 +30,7 @@ from gui.data_status.state import (
     DataStatusState,
     assets_to_table_dicts,
     catalog_files_to_table_dicts,
+    format_page_range,
     raw_files_to_table_dicts,
 )
 from gui.models import AssetStatusRow, DataStatusSnapshot
@@ -38,6 +43,9 @@ class _FakeResult:
 
     def fetchall(self) -> list[dict[str, object]]:
         return self._rows
+
+    def fetchone(self) -> dict[str, object] | None:
+        return self._rows[0] if self._rows else None
 
 
 class _FakeConnection:
@@ -406,16 +414,187 @@ class TestOfflineFallbackAndDiskVerification(unittest.TestCase):
         )
         fake = _FakeConnection(
             responses=[
+                # 1. timeframes
                 [{"timeframe": "1Min"}],
-                [{"id": "1", "symbol": "SPY", "name": "SPDR", "exchange": "NYSE", "asset_class": "us_equity", "status": "active"}],
-                [],
-                [],
+                # 2. SQL summary KPI row
+                [
+                    {
+                        "raw_total": 637418,
+                        "raw_audited": 636557,
+                        "raw_checked_only": 861,
+                        "pending_tx": 636425,
+                        "stale_tx": 0,
+                        "cat_total": 132,
+                        "cat_verified": 132,
+                        "error_files": 0,
+                        "total_assets": 33320,
+                        "active_assets": 14467,
+                        "inactive_assets": 18853,
+                    }
+                ],
+                # 3. exchanges
+                [{"exchange": "NASDAQ"}, {"exchange": "NYSE"}],
+                # 4. years
+                [{"year": 2026}, {"year": 2025}],
+                # 5. assets count
+                [{"cnt": 33320}],
+                # 6. assets page
+                [
+                    {
+                        "id": "1",
+                        "symbol": "SPY",
+                        "name": "SPDR",
+                        "exchange": "NYSE",
+                        "asset_class": "us_equity",
+                        "status": "active",
+                        "last_checked_at": None,
+                        "last_audited_at": None,
+                        "has_no_data": False,
+                        "is_inactive_complete": False,
+                        "raw_total": 100,
+                        "raw_audited": 100,
+                        "raw_checked_only": 0,
+                        "cat_ok": 100,
+                        "cat_stale": 0,
+                        "cat_not_tx": 0,
+                        "cat_failed": 0,
+                        "cat_missing": 0,
+                        "min_ym": 202001,
+                        "max_ym": 202612,
+                    }
+                ],
+                # 7. catalog count
+                [{"cnt": 132}],
+                # 8. catalog page
                 [],
             ]
         )
         snap = load_data_status_snapshot(settings, connect_fn=lambda _pg: fake)
         self.assertEqual(snap.source, "postgres_live")
-        self.assertEqual(snap.summary.total_assets, 1)
+        self.assertEqual(snap.summary.total_assets, 33320)
+        self.assertEqual(snap.summary.raw_total_files, 637418)
+        # Regression guard: initial snapshot must NOT eagerly load all 637k raw rows
+        self.assertEqual(snap.raw_files, [])
+        self.assertEqual(len(snap.assets), 1)
+        self.assertEqual(snap.assets[0].first_ym, "2020-01")
+        self.assertEqual(snap.assets[0].last_ym, "2026-12")
+
+    def test_paginated_query_helpers_and_symbol_detail(self) -> None:
+        settings = GuiSettings(
+            postgres=GuiPostgresSettings(
+                host="127.0.0.1",
+                port=5432,
+                username="u",
+                password="p",
+                database="db",
+            )
+        )
+        fake_assets = _FakeConnection(
+            responses=[
+                [{"cnt": 1}],
+                [
+                    {
+                        "id": "1",
+                        "symbol": "AAPL",
+                        "name": "Apple Inc.",
+                        "exchange": "NASDAQ",
+                        "asset_class": "us_equity",
+                        "status": "active",
+                        "raw_total": 12,
+                        "raw_audited": 12,
+                        "raw_checked_only": 0,
+                        "cat_ok": 12,
+                        "cat_stale": 0,
+                        "cat_not_tx": 0,
+                        "cat_failed": 0,
+                        "cat_missing": 0,
+                        "min_ym": 202601,
+                        "max_ym": 202612,
+                    }
+                ],
+            ]
+        )
+        a_rows, a_total = query_assets_page(
+            settings, timeframe="1Min", limit=50, offset=0, connect_fn=lambda _pg: fake_assets
+        )
+        self.assertEqual(a_total, 1)
+        self.assertEqual(a_rows[0].symbol, "AAPL")
+
+        fake_raw = _FakeConnection(
+            responses=[
+                [{"cnt": 500}],
+                [
+                    {
+                        "symbol": "AAPL",
+                        "timeframe": "1Min",
+                        "year": 2026,
+                        "month": 1,
+                        "file_path": "/raw/AAPL/1Min/2026-01.parquet",
+                        "is_checked": True,
+                        "is_audited": True,
+                        "audited_at": datetime.datetime(2026, 2, 1, 10, 0),
+                        "catalog_status": None,
+                    }
+                ],
+            ]
+        )
+        r_rows, r_total = query_raw_files_page(
+            settings,
+            timeframe="1Min",
+            audit_status="audited",
+            limit=200,
+            offset=0,
+            connect_fn=lambda _pg: fake_raw,
+        )
+        self.assertEqual(r_total, 500)
+        self.assertEqual(r_rows[0].transform_status, "not_transformed")
+
+        fake_cat = _FakeConnection(responses=[[{"cnt": 0}], []])
+        c_rows, c_total = query_catalog_files_page(
+            settings,
+            timeframe="1Min",
+            mismatch_only=True,
+            limit=200,
+            offset=0,
+            connect_fn=lambda _pg: fake_cat,
+        )
+        self.assertEqual((c_rows, c_total), ([], 0))
+
+        fake_sym = _FakeConnection(
+            responses=[
+                [
+                    {
+                        "symbol": "AAPL",
+                        "timeframe": "1Min",
+                        "year": 2026,
+                        "month": 1,
+                        "file_path": "/raw/AAPL/1Min/2026-01.parquet",
+                        "is_checked": True,
+                        "is_audited": True,
+                    }
+                ],
+                [],
+            ]
+        )
+        sym_raw, sym_cat = load_symbol_status_files(
+            settings, symbol="AAPL", timeframe="1Min", connect_fn=lambda _pg: fake_sym
+        )
+        self.assertEqual(len(sym_raw), 1)
+        self.assertEqual(len(sym_cat), 0)
+
+        self.assertEqual(format_page_range(0, 200, 637418, "raw files"), "Showing 1–200 of 637,418 raw files")
+        self.assertEqual(format_page_range(0, 0, 0, "assets"), "0 assets")
+
+    def test_offline_disk_snapshot_respects_time_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_dir = Path(tmp) / "raw"
+            (raw_dir / "AAPL").mkdir(parents=True)
+            cat_dir = Path(tmp) / "catalog"
+            (cat_dir / "data" / "bar" / "AAPL.SIM-1-MINUTE-LAST-EXTERNAL").mkdir(parents=True)
+            snap = build_offline_disk_snapshot(raw_dir, cat_dir, scan_budget_s=0.5)
+            self.assertEqual(snap.source, "offline_disk")
+            self.assertEqual(snap.summary.disk_raw_symbol_dirs, 1)
+            self.assertEqual(snap.summary.disk_catalog_bar_types, 1)
 
     def test_verify_paths_on_disk_and_symbol_disk_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

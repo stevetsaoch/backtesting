@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Literal
 
+from gui.data_status.loader import DEFAULT_PAGE_LIMIT
 from gui.models import (
     AssetStatusRow,
     CatalogFileStatusRow,
@@ -66,6 +67,24 @@ class DataStatusState:
         self.is_loading: bool = False
         self.is_verifying_disk: bool = False
         self.load_generation: int = 0
+        self.assets_generation: int = 0
+        self.raw_generation: int = 0
+        self.catalog_generation: int = 0
+
+        # Server-side pagination state
+        self.page_limit: int = DEFAULT_PAGE_LIMIT
+        self.assets_page_rows: list[AssetStatusRow] = []
+        self.assets_total: int = 0
+        self.assets_offset: int = 0
+
+        self.raw_page_rows: list[RawFileStatusRow] = []
+        self.raw_total: int = 0
+        self.raw_offset: int = 0
+        self.raw_loaded: bool = False
+
+        self.catalog_page_rows: list[CatalogFileStatusRow] = []
+        self.catalog_total: int = 0
+        self.catalog_offset: int = 0
 
         # Shared top-level filters
         self.selected_exchanges: list[str] = []
@@ -176,6 +195,17 @@ class DataStatusState:
         if not file_path:
             return "unchecked"
         return self.catalog_disk_status.get(file_path, "unchecked")
+
+
+def format_page_range(offset: int, count: int, total: int, noun: str) -> str:
+    """Format a compact pagination summary string."""
+    if total <= 0:
+        return f"0 {noun}"
+    if count <= 0:
+        return f"0 of {total:,} {noun}"
+    start = offset + 1
+    end = offset + count
+    return f"Showing {start:,}–{end:,} of {total:,} {noun}"
 
 
 def assets_to_table_dicts(rows: Sequence[AssetStatusRow]) -> list[dict[str, Any]]:
