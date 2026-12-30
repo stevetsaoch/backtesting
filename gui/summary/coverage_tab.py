@@ -16,6 +16,7 @@ from gui.components.ui_helpers import render_kpi_card
 from gui.models import SUMMARY_SESSIONS
 from gui.summary.discovery import inspect_all_summary_months, inspect_summary_month
 from gui.summary.page_state import COVERAGE_TABLE_COLUMNS, SummaryPageState, fmt_size
+from market_data.summary.timezones import timezone_display_label
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,7 @@ def build_coverage_tab(
 
         coverage_kpi_row.clear()
         with coverage_kpi_row:
+            render_kpi_card("Timezone", timezone_display_label(state.timezone), tone="cyan")
             render_kpi_card("Timeframe", state.timeframe, tone="teal")
             render_kpi_card("Months Built", f"{len(tf_metas):,}", tone="neutral")
             render_kpi_card("Year Span", year_span, tone="neutral")
@@ -108,6 +110,7 @@ def build_coverage_tab(
                 state.months_all,
                 state.month_details,
                 state.timeframe,
+                timezone=state.timezone,
                 color_by=state.heatmap_metric,
             )
         )

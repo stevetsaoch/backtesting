@@ -37,6 +37,11 @@ from gui.models import (
     SummaryMonthMeta,
     SummaryTimeframe,
 )
+from market_data.summary.timeframes import get_timeframe_spec
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    timezone_display_label,
+)
 
 CARD_BG = SURFACE_CARD
 MONTH_LABELS: tuple[str, ...] = (
@@ -98,14 +103,16 @@ def build_coverage_heatmap_figure(
     details: dict[tuple[SummaryTimeframe, str], SummaryMonthDetail],
     timeframe: SummaryTimeframe,
     *,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
     color_by: Literal["rows", "size_mb", "symbols"] = "rows",
     height: int = 270,
 ) -> go.Figure:
-    """Build a Year x Month coverage heatmap for the selected summary timeframe."""
+    """Build a Year x Month coverage heatmap for the selected summary timeframe & timezone."""
+    tz_label = timezone_display_label(timezone)
     tf_metas = [m for m in metas if m.timeframe == timeframe]
     if not tf_metas:
         return _empty_figure(
-            f"No {timeframe} summary Parquet files found in summary directory.",
+            f"No {timeframe} ({tz_label}) summary Parquet files found in summary directory.",
             height=height,
         )
 
@@ -127,7 +134,9 @@ def build_coverage_heatmap_figure(
             if meta is None:
                 z_row.append(None)
                 txt_row.append("")
-                hov_row.append(f"<b>{yr:04d}-{mo:02d} ({timeframe})</b><br>Not built")
+                hov_row.append(
+                    f"<b>{yr:04d}-{mo:02d} ({timeframe} · {tz_label})</b><br>Not built"
+                )
                 continue
 
             size_mb = meta.file_size_bytes / (1024.0 * 1024.0)
@@ -150,7 +159,7 @@ def build_coverage_heatmap_figure(
             txt_row.append(cell_txt)
 
             hover_lines = [
-                f"<b>{meta.month_key} ({timeframe})</b>",
+                f"<b>{meta.month_key} ({timeframe} · {tz_label})</b>",
                 f"Rows: {meta.row_count:,}",
                 f"File size: {size_mb:.2f} MB ({meta.file_size_bytes:,} B)",
             ]
@@ -389,6 +398,7 @@ def build_symbol_summary_figure(
     *,
     timeframe: SummaryTimeframe,
     combined_daily: bool,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
     overlays: Sequence[IndicatorSeries] = (),
     sub_indicators: Sequence[IndicatorSeries] = (),
     subpane_metric: str = "volume",
@@ -404,13 +414,18 @@ def build_symbol_summary_figure(
             bg=BG_COLOR,
         )
 
+    spec = get_timeframe_spec(timeframe)
+    tz_label = timezone_display_label(timezone)
+    raw_bar_label = "1s Bars" if spec.source_timeframe == "1Sec" else "1m Bars"
+    is_daily_plus = spec.kind in ("daily", "weekly", "monthly")
+
     ts_list: list[datetime] = []
     for v in df["timestamp"]:
         dt = pd.Timestamp(v).to_pydatetime()
         if isinstance(dt, datetime):
             ts_list.append(dt)
     is_per_session_daily = (
-        timeframe == "1Day"
+        is_daily_plus
         and not combined_daily
         and "session" in df.columns
         and df["session"].nunique() > 1
@@ -423,8 +438,10 @@ def build_symbol_summary_figure(
                 _format_bar_category_label(ts, str(sess))
                 for ts, sess in zip(ts_list, df["session"])
             ]
-        elif timeframe == "1Day":
+        elif is_daily_plus:
             raw_labels = [ts.strftime("%Y-%m-%d") for ts in ts_list]
+        elif spec.kind == "subminute":
+            raw_labels = [ts.strftime("%Y-%m-%d %H:%M:%S") for ts in ts_list]
         else:
             raw_labels = [ts.strftime("%Y-%m-%d %H:%M") for ts in ts_list]
         x_vals: list[object] = list(deduplicate_axis_labels(raw_labels))
@@ -503,17 +520,18 @@ def build_symbol_summary_figure(
         trades_list,
         bars_list,
     ):
-        hdr_time = (
-            ts.strftime("%Y-%m-%d")
-            if timeframe == "1Day" and not is_per_session_daily
-            else ts.strftime("%Y-%m-%d %H:%M")
-        )
+        if is_daily_plus and not is_per_session_daily:
+            hdr_time = ts.strftime("%Y-%m-%d")
+        elif spec.kind == "subminute":
+            hdr_time = ts.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            hdr_time = ts.strftime("%Y-%m-%d %H:%M")
         vw_str = f"{vw:.2f}" if np.isfinite(vw) else "—"
         hover_texts.append(
-            f"<b>{hdr_time}</b> [{sess}]<br>"
+            f"<b>{hdr_time}</b> [{sess}] · {tz_label}<br>"
             f"O: {o:.2f}  H: {h:.2f}  L: {l:.2f}  C: {c:.2f}<br>"
             f"VWAP: {vw_str} | Vol: {v:,.0f}<br>"
-            f"$ Vol: ${dv:,.0f} | Trades: {tr:,} | 1m Bars: {bc:,}"
+            f"$ Vol: ${dv:,.0f} | Trades: {tr:,} | {raw_bar_label}: {bc:,}"
         )
 
     fig.add_trace(
@@ -558,7 +576,11 @@ def build_symbol_summary_figure(
 
     next_row = 2
     if has_subpane:
-        sub_label = SUBPANE_LABELS.get(subpane_metric, subpane_metric)
+        sub_label = (
+            raw_bar_label
+            if subpane_metric == "bar_count"
+            else SUBPANE_LABELS.get(subpane_metric, subpane_metric)
+        )
         sub_vals = pd.Series(
             pd.to_numeric(df[subpane_metric], errors="coerce"), dtype="float64"
         ).fillna(0.0)
@@ -659,7 +681,7 @@ def build_symbol_summary_figure(
     fig.update_layout(
         template="plotly_dark",
         title=title or None,
-        uirevision=f"{title}:{timeframe}:{combined_daily}:{subpane_metric}:{axis_mode}",
+        uirevision=f"{title}:{timezone}:{timeframe}:{combined_daily}:{subpane_metric}:{axis_mode}",
         paper_bgcolor=BG_COLOR,
         plot_bgcolor=BG_COLOR,
         font=dict(color=TEXT_COLOR, size=12, family=FONT_SANS),

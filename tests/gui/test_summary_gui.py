@@ -766,6 +766,75 @@ class TestPhase8MultiTimezoneAndTimeframeLoader(unittest.TestCase):
         self.assertEqual(legacy_spec.timezone, "America/New_York")
         self.assertEqual(legacy_spec.timeframe, "1Hour")
 
+    def test_phase9_dynamic_timezone_and_timeframe_chart_formatting(self) -> None:
+        # 5Sec chart formats HH:MM:SS and uses "1s Bars"
+        df_5s = pd.DataFrame(
+            [
+                {
+                    "timestamp": pd.Timestamp("2024-02-02 09:30:05"),
+                    "date": datetime.date(2024, 2, 2),
+                    "session": "rth",
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.5,
+                    "close": 100.5,
+                    "volume": 500.0,
+                    "vwap": 100.2,
+                    "dollar_volume": 50100.0,
+                    "trade_count": 5,
+                    "bar_count": 5,
+                }
+            ]
+        )
+        fig_5s = build_symbol_summary_figure(
+            df_5s,
+            timeframe="5Sec",
+            combined_daily=False,
+            timezone="America/New_York",
+            subpane_metric="bar_count",
+        )
+        hover_5s = str(fig_5s.to_dict()["data"][0]["text"][0])
+        self.assertIn("2024-02-02 09:30:05", hover_5s)
+        self.assertIn("1s Bars", hover_5s)
+        self.assertIn("New York (America/New_York)", hover_5s)
+
+        # Asia/Tokyo 15Min chart formats HH:MM, uses "1m Bars", and has zero "ET" leakage
+        df_tokyo = pd.DataFrame(
+            [
+                {
+                    "timestamp": pd.Timestamp("2024-02-02 09:15:00"),
+                    "date": datetime.date(2024, 2, 2),
+                    "session": "rth",
+                    "open": 3000.0,
+                    "high": 3020.0,
+                    "low": 2990.0,
+                    "close": 3010.0,
+                    "volume": 1000.0,
+                    "vwap": 3005.0,
+                    "dollar_volume": 3005000.0,
+                    "trade_count": 20,
+                    "bar_count": 15,
+                }
+            ]
+        )
+        fig_tokyo = build_symbol_summary_figure(
+            df_tokyo,
+            timeframe="15Min",
+            combined_daily=False,
+            timezone="Asia/Tokyo",
+        )
+        hover_tokyo = str(fig_tokyo.to_dict()["data"][0]["text"][0])
+        self.assertIn("2024-02-02 09:15", hover_tokyo)
+        self.assertIn("1m Bars", hover_tokyo)
+        self.assertIn("Tokyo (Asia/Tokyo)", hover_tokyo)
+        self.assertNotIn("(ET)", hover_tokyo)
+
+        # Coverage heatmap renders cleanly across timezones and empty states
+        hm_empty = build_coverage_heatmap_figure(
+            [], {}, "1Week", timezone="Asia/Tokyo"
+        )
+        self.assertIn("Tokyo (Asia/Tokyo)", str(hm_empty.layout.annotations[0].text))
+
 
 if __name__ == "__main__":
     unittest.main()

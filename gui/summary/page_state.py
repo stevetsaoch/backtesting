@@ -65,7 +65,7 @@ SCREENER_TABLE_COLUMNS: list[dict[str, Any]] = [
 
 RAW_ROW_COLUMNS: list[dict[str, Any]] = [
     {"name": "date", "label": "Date", "field": "date", "align": "left", "sortable": True},
-    {"name": "started_at_et", "label": "Start (ET)", "field": "started_at_et", "align": "left", "sortable": True},
+    {"name": "started_at_local", "label": "Start (Local)", "field": "started_at_local", "align": "left", "sortable": True},
     {"name": "session", "label": "Session", "field": "session", "align": "left", "sortable": True},
     {"name": "open", "label": "Open", "field": "open", "align": "right", "sortable": True},
     {"name": "high", "label": "High", "field": "high", "align": "right", "sortable": True},
@@ -75,7 +75,7 @@ RAW_ROW_COLUMNS: list[dict[str, Any]] = [
     {"name": "volume", "label": "Volume", "field": "volume", "align": "right", "sortable": True},
     {"name": "dollar_volume", "label": "$ Volume", "field": "dollar_volume", "align": "right", "sortable": True},
     {"name": "trade_count", "label": "Trades", "field": "trade_count", "align": "right", "sortable": True},
-    {"name": "bar_count", "label": "1m Bars", "field": "bar_count", "align": "right", "sortable": True},
+    {"name": "bar_count", "label": "Raw Bars", "field": "bar_count", "align": "right", "sortable": True},
 ]
 
 

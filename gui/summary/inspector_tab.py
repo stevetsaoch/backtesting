@@ -18,6 +18,8 @@ from gui.models import SUMMARY_SESSIONS, SUMMARY_SESSION_LABELS, SummarySession
 from gui.summary.discovery import list_symbols_for_months, select_month_range
 from gui.summary.page_state import RAW_ROW_COLUMNS, SummaryPageState, fmt_currency
 from gui.summary.symbol_loader import load_symbol_summary
+from market_data.summary.timeframes import get_timeframe_spec
+from market_data.summary.timezones import timezone_display_label
 
 
 @dataclass(frozen=True)
@@ -148,9 +150,10 @@ def build_inspector_tab(
                     ui.label(f"{label}:").classes("text-caption text-grey-5")
                     ui.label(val).classes(f"text-caption font-mono {cls}")
 
-        mode_tag = "Combined Daily" if res.combined_daily else "Per-Session"
+        mode_tag = "Combined Sessions" if res.combined_daily else "Per-Session"
+        tz_label = timezone_display_label(res.timezone)
         title = (
-            f"{res.symbol}  •  {res.timeframe}  •  "
+            f"{res.symbol}  •  {res.timeframe}  •  {tz_label}  •  "
             f"{res.loaded_months[0] if res.loaded_months else ''}→"
             f"{res.loaded_months[-1] if res.loaded_months else ''}  ({mode_tag})"
         )
@@ -159,6 +162,7 @@ def build_inspector_tab(
                 df,
                 timeframe=res.timeframe,
                 combined_daily=res.combined_daily,
+                timezone=res.timezone,
                 overlays=res.overlays,
                 sub_indicators=res.sub_indicators,
                 subpane_metric=state.subpane_metric,
@@ -167,6 +171,8 @@ def build_inspector_tab(
             )
         )
 
+        spec = get_timeframe_spec(res.timeframe)
+        ts_fmt = "%Y-%m-%d %H:%M:%S" if spec.kind == "subminute" else "%Y-%m-%d %H:%M"
         ts_col = "started_at_local" if "started_at_local" in df.columns else "started_at_et"
         raw_rows: list[dict[str, Any]] = []
         for row_idx, (_, row) in enumerate(df.tail(500).iloc[::-1].iterrows()):
@@ -175,9 +181,7 @@ def build_inspector_tab(
                 {
                     "_row_id": row_idx,
                     "date": str(row["date"]),
-                    "started_at_et": pd.Timestamp(row[ts_col]).strftime(
-                        "%Y-%m-%d %H:%M"
-                    ),
+                    "started_at_local": pd.Timestamp(row[ts_col]).strftime(ts_fmt),
                     "session": str(row["session"]),
                     "open": round(float(row["open"]), 4),
                     "high": round(float(row["high"]), 4),
@@ -219,6 +223,7 @@ def build_inspector_tab(
                 state.start_month,
                 state.end_month,
                 sessions,
+                timezone=state.timezone,
                 combine_daily=state.combine_daily,
                 indicator_requests=reqs,
             )
@@ -314,7 +319,7 @@ def build_inspector_tab(
                 ).props("dense")
 
             inspector_combine_switch = ui.switch(
-                "Combined Daily",
+                "Combine Sessions",
                 value=state.combine_daily,
                 on_change=lambda e: setattr(state, "combine_daily", bool(e.value)),
             ).props("dense")

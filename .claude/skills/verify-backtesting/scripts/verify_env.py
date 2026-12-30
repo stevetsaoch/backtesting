@@ -286,18 +286,26 @@ def _summary_row(
     vol: float,
     trades: int,
     bars: int,
+    start_s: int = 0,
+    end_s: int = 0,
+    utc_offset_hours: int | None = None,
 ) -> dict[str, object]:
-    start_et = datetime.datetime(day.year, day.month, day.day, start_h, start_m)
-    end_et = datetime.datetime(day.year, day.month, day.day, end_h, end_m)
-    offset = datetime.timedelta(hours=4 if day.month == 3 and day.day >= 10 else 5)
+    start_local = datetime.datetime(
+        day.year, day.month, day.day, start_h, start_m, start_s
+    )
+    end_local = datetime.datetime(day.year, day.month, day.day, end_h, end_m, end_s)
+    if utc_offset_hours is None:
+        offset = datetime.timedelta(hours=4 if day.month == 3 and day.day >= 10 else 5)
+    else:
+        offset = datetime.timedelta(hours=-utc_offset_hours)
     vwap = round((o + h + l + c) / 4.0, 4)
     return {
         "symbol": symbol,
         "date": day,
-        "started_at_et": start_et,
-        "ended_at_et": end_et,
-        "started_at_utc": start_et + offset,
-        "ended_at_utc": end_et + offset,
+        "started_at_local": start_local,
+        "ended_at_local": end_local,
+        "started_at_utc": start_local + offset,
+        "ended_at_utc": end_local + offset,
         "session": session,
         "open": o,
         "high": h,
@@ -322,12 +330,20 @@ def _trading_days(year: int, month: int) -> list[datetime.date]:
 
 
 def _seed_summary(summary_dir: Path) -> None:
-    """Create contiguous 2024-02..2024-03 + distant 2016-03 summary Parquets."""
+    """Create multi-timezone (new_york, tokyo) and multi-timeframe summary Parquets."""
     months = [(2016, 3), (2024, 2), (2024, 3)]
     for yr, mo in months:
+        days = _trading_days(yr, mo)
         day_rows: list[dict[str, object]] = []
         hour_rows: list[dict[str, object]] = []
-        for idx, d in enumerate(_trading_days(yr, mo)):
+        min5_rows: list[dict[str, object]] = []
+        sec5_rows: list[dict[str, object]] = []
+        week_rows: list[dict[str, object]] = []
+        month_rows: list[dict[str, object]] = []
+        tokyo_day_rows: list[dict[str, object]] = []
+        tokyo_hour_rows: list[dict[str, object]] = []
+
+        for idx, d in enumerate(days):
             base_aapl = 40.0 + idx * 0.1 if yr == 2016 else 170.0 + (mo - 2) * 2.0 + idx * 0.25
             day_rows.append(
                 _summary_row(
@@ -371,15 +387,120 @@ def _seed_summary(summary_dir: Path) -> None:
                         vol=1_600.0, trades=7, bars=8,
                     )
                 )
+            if yr == 2024:
+                for m_idx, sm in enumerate((30, 35, 40, 45)):
+                    min5_rows.append(
+                        _summary_row(
+                            symbol="AAPL", day=d, session="rth",
+                            start_h=9, start_m=sm, end_h=9, end_m=sm + 5,
+                            o=base_aapl + m_idx * 0.1, h=base_aapl + 0.6, l=base_aapl - 0.2,
+                            c=base_aapl + 0.3 + m_idx * 0.1,
+                            vol=12_000.0, trades=150, bars=5,
+                        )
+                    )
+                if idx < 3:
+                    for s_idx, ss in enumerate((0, 5, 10, 15, 20)):
+                        sec5_rows.append(
+                            _summary_row(
+                                symbol="AAPL", day=d, session="rth",
+                                start_h=9, start_m=30, start_s=ss,
+                                end_h=9, end_m=30, end_s=ss + 5,
+                                o=base_aapl + s_idx * 0.02, h=base_aapl + 0.15, l=base_aapl - 0.05,
+                                c=base_aapl + 0.04 + s_idx * 0.02,
+                                vol=1_200.0, trades=15, bars=5,
+                            )
+                        )
+                base_7203 = 3100.0 + (mo - 2) * 50.0 + idx * 5.0
+                tokyo_day_rows.append(
+                    _summary_row(
+                        symbol="7203", day=d, session="rth",
+                        start_h=9, start_m=0, end_h=15, end_m=0,
+                        o=base_7203, h=base_7203 + 35.0, l=base_7203 - 15.0, c=base_7203 + 20.0,
+                        vol=450_000.0, trades=5200, bars=300,
+                        utc_offset_hours=9,
+                    )
+                )
+                tokyo_day_rows.append(
+                    _summary_row(
+                        symbol="6758", day=d, session="rth",
+                        start_h=9, start_m=0, end_h=15, end_m=0,
+                        o=12800.0 + idx * 10.0, h=12900.0 + idx * 10.0, l=12750.0 + idx * 10.0,
+                        c=12850.0 + idx * 10.0,
+                        vol=180_000.0, trades=2400, bars=300,
+                        utc_offset_hours=9,
+                    )
+                )
+                for hr in (9, 10, 13, 14):
+                    tokyo_hour_rows.append(
+                        _summary_row(
+                            symbol="7203", day=d, session="rth",
+                            start_h=hr, start_m=0, end_h=hr + 1, end_m=0,
+                            o=base_7203, h=base_7203 + 15.0, l=base_7203 - 10.0, c=base_7203 + 8.0,
+                            vol=90_000.0, trades=1100, bars=60,
+                            utc_offset_hours=9,
+                        )
+                    )
+
+        # Weekly & monthly rollups for new_york
+        if yr == 2024 and days:
+            by_week: dict[tuple[int, int], list[datetime.date]] = {}
+            for d in days:
+                iso = d.isocalendar()
+                by_week.setdefault((int(iso.year), int(iso.week)), []).append(d)
+            for w_idx, w_days in enumerate(by_week.values()):
+                w_end = w_days[-1]
+                base_w = 170.0 + (mo - 2) * 2.0 + w_idx * 1.0
+                for sess, sh, sm, eh, em, vol_w in (
+                    ("pre", 4, 0, 9, 30, 75_000.0),
+                    ("rth", 9, 30, 16, 0, 1_500_000.0),
+                ):
+                    week_rows.append(
+                        _summary_row(
+                            symbol="AAPL", day=w_end, session=sess,
+                            start_h=sh, start_m=sm, end_h=eh, end_m=em,
+                            o=base_w, h=base_w + 3.0, l=base_w - 1.5, c=base_w + 1.8,
+                            vol=vol_w, trades=18_000, bars=390 * len(w_days),
+                        )
+                    )
+            month_rows.append(
+                _summary_row(
+                    symbol="AAPL", day=days[-1], session="rth",
+                    start_h=9, start_m=30, end_h=16, end_m=0,
+                    o=170.0 + (mo - 2) * 2.0, h=178.0, l=168.5, c=175.0 + (mo - 2) * 2.0,
+                    vol=6_000_000.0, trades=85_000, bars=390 * len(days),
+                )
+            )
 
         key = f"{yr:04d}-{mo:02d}.parquet"
-        for tf, rows in (("1Day", day_rows), ("1Hour", hour_rows)):
-            out_path = summary_dir / tf / key
+        ny_batches: list[tuple[str, list[dict[str, object]]]] = [
+            ("1Day", day_rows),
+            ("1Hour", hour_rows),
+        ]
+        if min5_rows:
+            ny_batches.append(("5Min", min5_rows))
+        if sec5_rows:
+            ny_batches.append(("5Sec", sec5_rows))
+        if week_rows:
+            ny_batches.append(("1Week", week_rows))
+        if month_rows:
+            ny_batches.append(("1Month", month_rows))
+
+        for tf, rows in ny_batches:
+            out_path = summary_dir / "new_york" / tf / key
             out_path.parent.mkdir(parents=True, exist_ok=True)
             pq.write_table(
                 pa.Table.from_pylist(rows, schema=BAR_SUMMARY_ARROW_SCHEMA),
                 out_path,
             )
+
+        if tokyo_day_rows:
+            for tf, rows in (("1Day", tokyo_day_rows), ("1Hour", tokyo_hour_rows)):
+                out_path = summary_dir / "tokyo" / tf / key
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                pq.write_table(
+                    pa.Table.from_pylist(rows, schema=BAR_SUMMARY_ARROW_SCHEMA),
+                    out_path,
+                )
 
 
 def cmd_seed(data_dir: Path) -> dict[str, str]:

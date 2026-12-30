@@ -127,7 +127,7 @@ def build_screener_tab(
                     (
                         "Window",
                         f"{res.spec.start_month or '—'} → {res.spec.end_month or '—'} "
-                        f"({res.spec.timeframe})",
+                        f"({res.spec.timeframe} · {res.spec.timezone_slug})",
                         "text-grey-4",
                     ),
                 ]
@@ -278,6 +278,7 @@ def build_screener_tab(
                 state.start_month,
                 state.end_month,
                 sessions,
+                timezone=state.timezone,
             )
             if gen != state.screener_generation:
                 return
@@ -309,7 +310,7 @@ def build_screener_tab(
             return
         payload = export_screener_spec_json(spec)
         filename = (
-            f"screener_filter_{spec.timeframe}_{spec.start_month or 'all'}"
+            f"screener_filter_{spec.timezone_slug}_{spec.timeframe}_{spec.start_month or 'all'}"
             f"_{spec.end_month or 'all'}.json"
         )
         with ui.dialog() as dlg, ui.card().classes("viewer-card w-[560px] max-w-full p-4"):
@@ -340,7 +341,7 @@ def build_screener_tab(
 
             json_area = ui.textarea(
                 label="Filter JSON",
-                placeholder='{"schema_version": 1, "timeframe": "1Day", "min_close": 5.0}',
+                placeholder='{"schema_version": 1, "timezone": "America/New_York", "timeframe": "1Day", "min_close": 5.0}',
             ).props("outlined rows=10").classes("w-full font-mono text-xs")
 
             async def handle_upload(e: Any) -> None:
