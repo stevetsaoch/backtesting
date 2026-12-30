@@ -25,6 +25,7 @@ from market_data.provider import (
     TradingCalendarService,
     TrailingLookbackConfig,
     et_datetime_to_naive_utc,
+    local_datetime_to_naive_utc,
     resolve_trailing_lookback,
     utc_to_ny_time,
 )
@@ -225,6 +226,44 @@ class TestTradingCalendarService(unittest.TestCase):
         self.assertEqual(
             svc.shift_trading_days(datetime.date(2025, 1, 2), 2),
             datetime.date(2025, 1, 6),
+        )
+
+    def test_multi_timezone_local_datetime_and_calendar_service(self) -> None:
+        day = datetime.date(2025, 1, 15)
+        # Asia/Tokyo is UTC+9 (no DST): 09:00 JST -> 00:00 UTC
+        self.assertEqual(
+            local_datetime_to_naive_utc(day, datetime.time(9, 0), "Asia/Tokyo"),
+            datetime.datetime(2025, 1, 15, 0, 0),
+        )
+        # Default matches et_datetime_to_naive_utc
+        self.assertEqual(
+            local_datetime_to_naive_utc(day, datetime.time(9, 30)),
+            et_datetime_to_naive_utc(day, datetime.time(9, 30)),
+        )
+
+        ny_row = _make_cal_row(day)
+        tokyo_row = MarketCalendarFields(
+            timezone="Asia/Tokyo",
+            date=day,
+            open=datetime.datetime(2025, 1, 15, 9, 0),
+            close=datetime.datetime(2025, 1, 15, 15, 0),
+            open_utc=datetime.datetime(2025, 1, 15, 0, 0),
+            close_utc=datetime.datetime(2025, 1, 15, 6, 0),
+        )
+        repo = _FakeCalendarRepo([ny_row, tokyo_row])
+        tokyo_svc = TradingCalendarService(repo, timezone="tokyo")
+        self.assertEqual(tokyo_svc.timezone, "Asia/Tokyo")
+        bounds = tokyo_svc.get_session_bounds_utc(day)
+        self.assertIsNotNone(bounds)
+        assert bounds is not None
+        self.assertEqual(bounds.open_utc, datetime.datetime(2025, 1, 15, 0, 0))
+        self.assertEqual(bounds.close_utc, datetime.datetime(2025, 1, 15, 6, 0))
+        # Clamp 16:00 JST to 15:00 JST close (06:00 UTC)
+        self.assertEqual(
+            tokyo_svc.resolve_local_time_utc(
+                day, datetime.time(16, 0), clamp_to_close=True
+            ),
+            datetime.datetime(2025, 1, 15, 6, 0),
         )
 
 

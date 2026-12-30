@@ -5,6 +5,10 @@ from collections.abc import Sequence
 
 from market_data.db.pool import DatabasePool
 from market_data.schemas import MarketCalendarFields, MarketCalendarSyncResult
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    normalize_market_timezone,
+)
 
 
 def _to_naive(dt: datetime.datetime | None) -> datetime.datetime | None:
@@ -52,7 +56,7 @@ class MarketCalendarRepository:
                 with cur.copy(
                     """
                     COPY _staging_market_calendar (
-                        date, open, close, open_utc, close_utc,
+                        timezone, date, open, close, open_utc, close_utc,
                         session_open, session_close, session_open_utc, session_close_utc,
                         settlement_date, created_at, edited_at
                     ) FROM STDIN
@@ -61,6 +65,7 @@ class MarketCalendarRepository:
                     for r in records:
                         copy.write_row(
                             (
+                                normalize_market_timezone(r.timezone),
                                 r.date,
                                 _to_naive(r.open),
                                 _to_naive(r.close),
@@ -79,16 +84,16 @@ class MarketCalendarRepository:
                 rows = cur.execute(
                     """
                     INSERT INTO market_data.market_calendar (
-                        date, open, close, open_utc, close_utc,
+                        timezone, date, open, close, open_utc, close_utc,
                         session_open, session_close, session_open_utc, session_close_utc,
                         settlement_date, created_at, edited_at
                     )
                     SELECT
-                        date, open, close, open_utc, close_utc,
+                        timezone, date, open, close, open_utc, close_utc,
                         session_open, session_close, session_open_utc, session_close_utc,
                         settlement_date, created_at, edited_at
                     FROM _staging_market_calendar
-                    ON CONFLICT (date) DO UPDATE SET
+                    ON CONFLICT (timezone, date) DO UPDATE SET
                         open              = EXCLUDED.open,
                         close             = EXCLUDED.close,
                         open_utc          = EXCLUDED.open_utc,
@@ -131,18 +136,42 @@ class MarketCalendarRepository:
         self,
         start_date: datetime.date,
         end_date: datetime.date,
+        *,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> list[MarketCalendarFields]:
+        tz_name = normalize_market_timezone(timezone)
         with self._db.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT
-                    date, open, close, open_utc, close_utc,
+                    timezone, date, open, close, open_utc, close_utc,
                     session_open, session_close, session_open_utc, session_close_utc,
                     settlement_date, created_at, edited_at
                 FROM market_data.market_calendar
-                WHERE date >= %s AND date <= %s
+                WHERE timezone = %s AND date >= %s AND date <= %s
                 ORDER BY date
                 """,
-                (start_date, end_date),
+                (tz_name, start_date, end_date),
             ).fetchall()
         return [MarketCalendarFields(**r) for r in rows]
+
+    def get_by_date(
+        self,
+        target_date: datetime.date,
+        *,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
+    ) -> MarketCalendarFields | None:
+        tz_name = normalize_market_timezone(timezone)
+        with self._db.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    timezone, date, open, close, open_utc, close_utc,
+                    session_open, session_close, session_open_utc, session_close_utc,
+                    settlement_date, created_at, edited_at
+                FROM market_data.market_calendar
+                WHERE timezone = %s AND date = %s
+                """,
+                (tz_name, target_date),
+            ).fetchone()
+        return MarketCalendarFields(**row) if row is not None else None

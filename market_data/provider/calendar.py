@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 from dataclasses import dataclass
 from typing import Protocol
 from zoneinfo import ZoneInfo
@@ -8,8 +9,12 @@ from zoneinfo import ZoneInfo
 from loguru import logger
 
 from market_data.schemas import MarketCalendarFields
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    normalize_market_timezone,
+)
 
-NY_TZ = ZoneInfo("America/New_York")
+NY_TZ = ZoneInfo(DEFAULT_MARKET_TIMEZONE)
 UTC_TZ = datetime.timezone.utc
 _STANDARD_CLOSE_ET = datetime.time(16, 0)
 
@@ -45,13 +50,23 @@ def _ensure_naive_utc(dt: datetime.datetime) -> datetime.datetime:
     return dt.astimezone(UTC_TZ).replace(tzinfo=None)
 
 
+def local_datetime_to_naive_utc(
+    d: datetime.date,
+    t: datetime.time,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
+) -> datetime.datetime:
+    """Convert a market-local wall-clock ``(date, time)`` in ``timezone`` to naive UTC (DST-aware)."""
+    tz = ZoneInfo(normalize_market_timezone(timezone))
+    local_dt = datetime.datetime.combine(d, t, tzinfo=tz)
+    return local_dt.astimezone(UTC_TZ).replace(tzinfo=None)
+
+
 def et_datetime_to_naive_utc(
     d: datetime.date,
     t: datetime.time,
 ) -> datetime.datetime:
     """Convert an America/New_York wall-clock (date, time) to naive UTC datetime (DST-aware)."""
-    local_dt = datetime.datetime.combine(d, t, tzinfo=NY_TZ)
-    return local_dt.astimezone(UTC_TZ).replace(tzinfo=None)
+    return local_datetime_to_naive_utc(d, t, DEFAULT_MARKET_TIMEZONE)
 
 
 def utc_to_ny_time(dt: datetime.datetime) -> datetime.time:
@@ -83,10 +98,24 @@ def next_et_time_utc(
 class TradingCalendarService:
     """Cached, read-only trading calendar service backed by MarketCalendarRepository."""
 
-    def __init__(self, repository: MarketCalendarReader) -> None:
+    def __init__(
+        self,
+        repository: MarketCalendarReader,
+        *,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
+    ) -> None:
         self._repo = repository
+        self._timezone = normalize_market_timezone(timezone)
         self._days: dict[datetime.date, MarketSessionWindow] = {}
         self._loaded_ranges: list[tuple[datetime.date, datetime.date]] = []
+        sig = inspect.signature(repository.get_range)
+        self._repo_supports_timezone = "timezone" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+
+    @property
+    def timezone(self) -> str:
+        return self._timezone
 
     def _ensure_loaded(self, start_date: datetime.date, end_date: datetime.date) -> None:
         if start_date > end_date:
@@ -95,7 +124,16 @@ class TradingCalendarService:
             if s <= start_date and end_date <= e:
                 return
 
-        records = self._repo.get_range(start_date, end_date)
+        if self._repo_supports_timezone:
+            records = self._repo.get_range(
+                start_date, end_date, timezone=self._timezone  # type: ignore[call-arg]
+            )
+        else:
+            records = [
+                r
+                for r in self._repo.get_range(start_date, end_date)
+                if normalize_market_timezone(r.timezone) == self._timezone
+            ]
         for r in records:
             self._days[r.date] = MarketSessionWindow(
                 date=r.date,
@@ -212,6 +250,25 @@ class TradingCalendarService:
             fallback_date.isoformat(),
         )
         return fallback_date
+
+    def resolve_local_time_utc(
+        self,
+        d: datetime.date,
+        local_time: datetime.time,
+        *,
+        clamp_to_close: bool = False,
+    ) -> datetime.datetime:
+        """Resolve a wall-clock time in ``self.timezone`` on date ``d`` to naive UTC.
+
+        When ``clamp_to_close=True`` and ``d`` is an early-close trading day,
+        clamps the resulting timestamp to ``session.close_utc``.
+        """
+        target_utc = local_datetime_to_naive_utc(d, local_time, self._timezone)
+        if clamp_to_close:
+            session = self.get_session_bounds_utc(d)
+            if session is not None and target_utc > session.close_utc:
+                return session.close_utc
+        return target_utc
 
     def resolve_et_time_utc(
         self,

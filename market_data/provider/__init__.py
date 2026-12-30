@@ -2,6 +2,7 @@ from market_data.provider.calendar import (
     MarketSessionWindow,
     TradingCalendarService,
     et_datetime_to_naive_utc,
+    local_datetime_to_naive_utc,
     next_et_time_utc,
     utc_to_ny_time,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "WarmupDeltaSpec",
     "et_datetime_to_naive_utc",
     "iter_year_months",
+    "local_datetime_to_naive_utc",
     "next_et_time_utc",
     "resolve_trailing_lookback",
     "resolve_warmup_start_datetime",

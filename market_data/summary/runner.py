@@ -386,8 +386,8 @@ class MarketDataSummaryRunner:
                             year=year,
                             month=month,
                             status="skipped_protected",
-                            started_at_et=existing.started_at_et,
-                            ended_at_et=existing.ended_at_et,
+                            started_at_local=existing.started_at_local,
+                            ended_at_local=existing.ended_at_local,
                             started_at_utc=existing.started_at_utc,
                             ended_at_utc=existing.ended_at_utc,
                             output_file_path=existing.output_file_path,
@@ -411,8 +411,8 @@ class MarketDataSummaryRunner:
                         year=year,
                         month=month,
                         status="skipped_up_to_date",
-                        started_at_et=existing.started_at_et if existing else None,
-                        ended_at_et=existing.ended_at_et if existing else None,
+                        started_at_local=existing.started_at_local if existing else None,
+                        ended_at_local=existing.ended_at_local if existing else None,
                         started_at_utc=existing.started_at_utc if existing else None,
                         ended_at_utc=existing.ended_at_utc if existing else None,
                         output_file_path=existing.output_file_path if existing else None,
@@ -549,8 +549,8 @@ class MarketDataSummaryRunner:
         default_s_et, default_e_et, default_s_utc, default_e_utc = et_month_bounds(
             year, month
         )
-        started_at_et = output.started_at_et or default_s_et
-        ended_at_et = output.ended_at_et or default_e_et
+        started_at_local = output.started_at_et or default_s_et
+        ended_at_local = output.ended_at_et or default_e_et
         started_at_utc = output.started_at_utc or default_s_utc
         ended_at_utc = output.ended_at_utc or default_e_utc
         symbol_row_counts = _extract_symbol_row_counts(output)
@@ -564,8 +564,8 @@ class MarketDataSummaryRunner:
                     source_timeframe=self._source_timeframe,
                     year=year,
                     month=month,
-                    started_at_et=started_at_et,
-                    ended_at_et=ended_at_et,
+                    started_at_local=started_at_local,
+                    ended_at_local=ended_at_local,
                     started_at_utc=started_at_utc,
                     ended_at_utc=ended_at_utc,
                     output_file_path=str(out_path),
@@ -584,8 +584,8 @@ class MarketDataSummaryRunner:
             year=year,
             month=month,
             status="built",
-            started_at_et=started_at_et,
-            ended_at_et=ended_at_et,
+            started_at_local=started_at_local,
+            ended_at_local=ended_at_local,
             started_at_utc=started_at_utc,
             ended_at_utc=ended_at_utc,
             output_file_path=str(out_path),
@@ -690,7 +690,7 @@ class MarketDataSummaryRunner:
                 if res.status == "built":
                     report.months_built += 1
                     logger.info(
-                        "[{}/{}] Built {} {:04d}-{:02d}: rows={} symbols={} files={} et=[{}, {}] utc=[{}, {}]",
+                        "[{}/{}] Built {} {:04d}-{:02d}: rows={} symbols={} files={} local=[{}, {}] utc=[{}, {}]",
                         idx,
                         len(target_yms),
                         res.timeframe,
@@ -699,8 +699,8 @@ class MarketDataSummaryRunner:
                         res.row_count,
                         res.symbol_count,
                         res.source_file_count,
-                        res.started_at_et,
-                        res.ended_at_et,
+                        res.started_at_local,
+                        res.ended_at_local,
                         res.started_at_utc,
                         res.ended_at_utc,
                     )

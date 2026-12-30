@@ -12,8 +12,9 @@ from config import ALPACA_CONFIG, POSTGRES_CONFIG
 from market_data.calendar.repository import MarketCalendarRepository
 from market_data.db import DatabasePool, init_schema
 from market_data.schemas import MarketCalendarFields, MarketCalendarSyncResult
+from market_data.summary.timezones import DEFAULT_MARKET_TIMEZONE
 
-NY_TZ = zoneinfo.ZoneInfo("America/New_York")
+NY_TZ = zoneinfo.ZoneInfo(DEFAULT_MARKET_TIMEZONE)
 DEFAULT_CALENDAR_START = datetime.date(2016, 1, 1)
 
 
@@ -81,6 +82,7 @@ def parse_calendar_item(
         )
 
     return MarketCalendarFields(
+        timezone=DEFAULT_MARKET_TIMEZONE,
         date=day,
         open=open_et,
         close=close_et,

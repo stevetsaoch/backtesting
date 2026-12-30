@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS market_data.symbol_audit_state (
 );
 
 CREATE TABLE IF NOT EXISTS market_data.market_calendar (
-    date              DATE PRIMARY KEY,
+    timezone          TEXT NOT NULL DEFAULT 'America/New_York',
+    date              DATE NOT NULL,
     open              TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     close             TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     open_utc          TIMESTAMP WITHOUT TIME ZONE NOT NULL,
@@ -135,8 +136,36 @@ CREATE TABLE IF NOT EXISTS market_data.market_calendar (
     session_close_utc TIMESTAMP WITHOUT TIME ZONE,
     settlement_date   DATE,
     created_at        TIMESTAMP WITHOUT TIME ZONE NOT NULL,
-    edited_at         TIMESTAMP WITHOUT TIME ZONE
+    edited_at         TIMESTAMP WITHOUT TIME ZONE,
+    PRIMARY KEY (timezone, date)
 );
+
+-- Idempotently migrate legacy market_calendar (PK (date)) -> composite PK (timezone, date)
+ALTER TABLE market_data.market_calendar
+    ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'America/New_York';
+
+DO $$
+DECLARE
+    pk_name TEXT;
+    pk_cols INT;
+BEGIN
+    SELECT c.conname, array_length(c.conkey, 1)
+    INTO pk_name, pk_cols
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'market_data'
+      AND t.relname = 'market_calendar'
+      AND c.contype = 'p';
+
+    IF pk_name IS NOT NULL AND pk_cols = 1 THEN
+        EXECUTE format('ALTER TABLE market_data.market_calendar DROP CONSTRAINT %I', pk_name);
+        ALTER TABLE market_data.market_calendar ADD PRIMARY KEY (timezone, date);
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_market_calendar_tz_date
+    ON market_data.market_calendar (timezone, date);
 
 CREATE TABLE IF NOT EXISTS market_data.corporate_actions (
     id                    UUID NOT NULL,
@@ -249,12 +278,13 @@ CREATE INDEX IF NOT EXISTS idx_nautilus_bar_index_status
     ON market_data.nautilus_bar_index (status);
 
 CREATE TABLE IF NOT EXISTS market_data.summary_index (
+    timezone              TEXT NOT NULL DEFAULT 'America/New_York',
     timeframe             TEXT NOT NULL,
     source_timeframe      TEXT NOT NULL,
     year                  SMALLINT NOT NULL,
     month                 SMALLINT NOT NULL,
-    started_at_et         TIMESTAMP WITHOUT TIME ZONE NOT NULL,
-    ended_at_et           TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    started_at_local      TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    ended_at_local        TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     started_at_utc        TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     ended_at_utc          TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     output_file_path      TEXT NOT NULL,
@@ -264,7 +294,7 @@ CREATE TABLE IF NOT EXISTS market_data.summary_index (
     symbol_count          INTEGER NOT NULL DEFAULT 0,
     built_at              TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     updated_at            TIMESTAMP WITHOUT TIME ZONE NOT NULL,
-    PRIMARY KEY (timeframe, year, month)
+    PRIMARY KEY (timezone, timeframe, year, month)
 );
 
 -- Idempotently migrate legacy summary_index columns
@@ -285,38 +315,184 @@ BEGIN
     ) THEN
         ALTER TABLE market_data.summary_index RENAME COLUMN summary_name TO timeframe;
     END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'summary_index'
+          AND column_name = 'started_at_et'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'summary_index'
+          AND column_name = 'started_at_local'
+    ) THEN
+        ALTER TABLE market_data.summary_index RENAME COLUMN started_at_et TO started_at_local;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'summary_index'
+          AND column_name = 'ended_at_et'
+    ) AND NOT EXISTS (
+        SELECT 1
+        FROM information_schema.columns
+        WHERE table_schema = 'market_data'
+          AND table_name = 'summary_index'
+          AND column_name = 'ended_at_local'
+    ) THEN
+        ALTER TABLE market_data.summary_index RENAME COLUMN ended_at_et TO ended_at_local;
+    END IF;
 END $$;
 
 DROP INDEX IF EXISTS market_data.idx_summary_index_status;
+DROP INDEX IF EXISTS market_data.idx_summary_index_et_range;
 
 ALTER TABLE market_data.summary_index
-    ADD COLUMN IF NOT EXISTS started_at_et TIMESTAMP WITHOUT TIME ZONE,
-    ADD COLUMN IF NOT EXISTS ended_at_et TIMESTAMP WITHOUT TIME ZONE,
+    ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'America/New_York',
+    ADD COLUMN IF NOT EXISTS started_at_local TIMESTAMP WITHOUT TIME ZONE,
+    ADD COLUMN IF NOT EXISTS ended_at_local TIMESTAMP WITHOUT TIME ZONE,
     DROP COLUMN IF EXISTS status,
     DROP COLUMN IF EXISTS expected_source_file_count,
     DROP COLUMN IF EXISTS error_message;
 
-CREATE INDEX IF NOT EXISTS idx_summary_index_ym
-    ON market_data.summary_index (year, month);
-CREATE INDEX IF NOT EXISTS idx_summary_index_et_range
-    ON market_data.summary_index (timeframe, started_at_et, ended_at_et);
-CREATE INDEX IF NOT EXISTS idx_summary_index_utc_range
-    ON market_data.summary_index (timeframe, started_at_utc, ended_at_utc);
-
 CREATE TABLE IF NOT EXISTS market_data.summary_symbols (
+    timezone    TEXT NOT NULL DEFAULT 'America/New_York',
     timeframe   TEXT NOT NULL,
     year        SMALLINT NOT NULL,
     month       SMALLINT NOT NULL,
     symbol      TEXT NOT NULL,
     row_count   INTEGER NOT NULL DEFAULT 0,
     updated_at  TIMESTAMP WITHOUT TIME ZONE NOT NULL,
-    PRIMARY KEY (timeframe, year, month, symbol),
-    FOREIGN KEY (timeframe, year, month)
-        REFERENCES market_data.summary_index (timeframe, year, month)
+    PRIMARY KEY (timezone, timeframe, year, month, symbol),
+    FOREIGN KEY (timezone, timeframe, year, month)
+        REFERENCES market_data.summary_index (timezone, timeframe, year, month)
         ON DELETE CASCADE
 );
+
+ALTER TABLE market_data.summary_symbols
+    ADD COLUMN IF NOT EXISTS timezone TEXT NOT NULL DEFAULT 'America/New_York';
+
+-- Idempotently migrate legacy summary_index / summary_symbols PKs, FKs, and indexes to include timezone
+DO $$
+DECLARE
+    idx_pk_name TEXT;
+    idx_pk_cols INT;
+    sym_pk_name TEXT;
+    sym_pk_cols INT;
+    fk_rec RECORD;
+    has_tz_fk BOOLEAN;
+    utc_idx_cols INT;
+    sym_idx_cols INT;
+BEGIN
+    SELECT c.conname, array_length(c.conkey, 1)
+    INTO idx_pk_name, idx_pk_cols
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'market_data'
+      AND t.relname = 'summary_index'
+      AND c.contype = 'p';
+
+    IF idx_pk_name IS NOT NULL AND idx_pk_cols = 3 THEN
+        FOR fk_rec IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'market_data'
+              AND t.relname = 'summary_symbols'
+              AND c.contype = 'f'
+        LOOP
+            EXECUTE format('ALTER TABLE market_data.summary_symbols DROP CONSTRAINT %I', fk_rec.conname);
+        END LOOP;
+
+        EXECUTE format('ALTER TABLE market_data.summary_index DROP CONSTRAINT %I', idx_pk_name);
+        ALTER TABLE market_data.summary_index ADD PRIMARY KEY (timezone, timeframe, year, month);
+    END IF;
+
+    SELECT c.conname, array_length(c.conkey, 1)
+    INTO sym_pk_name, sym_pk_cols
+    FROM pg_constraint c
+    JOIN pg_class t ON t.oid = c.conrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'market_data'
+      AND t.relname = 'summary_symbols'
+      AND c.contype = 'p';
+
+    IF sym_pk_name IS NOT NULL AND sym_pk_cols = 4 THEN
+        EXECUTE format('ALTER TABLE market_data.summary_symbols DROP CONSTRAINT %I', sym_pk_name);
+        ALTER TABLE market_data.summary_symbols ADD PRIMARY KEY (timezone, timeframe, year, month, symbol);
+    END IF;
+
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE n.nspname = 'market_data'
+          AND t.relname = 'summary_symbols'
+          AND c.contype = 'f'
+          AND array_length(c.conkey, 1) = 4
+    ) INTO has_tz_fk;
+
+    IF NOT has_tz_fk THEN
+        FOR fk_rec IN
+            SELECT c.conname
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'market_data'
+              AND t.relname = 'summary_symbols'
+              AND c.contype = 'f'
+        LOOP
+            EXECUTE format('ALTER TABLE market_data.summary_symbols DROP CONSTRAINT %I', fk_rec.conname);
+        END LOOP;
+
+        ALTER TABLE market_data.summary_symbols
+            ADD CONSTRAINT summary_symbols_summary_index_fkey
+            FOREIGN KEY (timezone, timeframe, year, month)
+            REFERENCES market_data.summary_index (timezone, timeframe, year, month)
+            ON DELETE CASCADE;
+    END IF;
+
+    SELECT i.indnatts
+    INTO utc_idx_cols
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'market_data'
+      AND c.relname = 'idx_summary_index_utc_range';
+
+    IF utc_idx_cols IS NOT NULL AND utc_idx_cols < 4 THEN
+        DROP INDEX market_data.idx_summary_index_utc_range;
+    END IF;
+
+    SELECT i.indnatts
+    INTO sym_idx_cols
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'market_data'
+      AND c.relname = 'idx_summary_symbols_symbol_tf';
+
+    IF sym_idx_cols IS NOT NULL AND sym_idx_cols < 5 THEN
+        DROP INDEX market_data.idx_summary_symbols_symbol_tf;
+    END IF;
+END $$;
+
+CREATE INDEX IF NOT EXISTS idx_summary_index_ym
+    ON market_data.summary_index (year, month);
+CREATE INDEX IF NOT EXISTS idx_summary_index_local_range
+    ON market_data.summary_index (timezone, timeframe, started_at_local, ended_at_local);
+CREATE INDEX IF NOT EXISTS idx_summary_index_utc_range
+    ON market_data.summary_index (timezone, timeframe, started_at_utc, ended_at_utc);
 
 CREATE INDEX IF NOT EXISTS idx_summary_symbols_ym
     ON market_data.summary_symbols (year, month);
 CREATE INDEX IF NOT EXISTS idx_summary_symbols_symbol_tf
-    ON market_data.summary_symbols (symbol, timeframe, year, month);
+    ON market_data.summary_symbols (symbol, timezone, timeframe, year, month);

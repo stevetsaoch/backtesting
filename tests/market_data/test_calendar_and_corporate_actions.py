@@ -19,7 +19,13 @@ from market_data.corporate_actions.manager import (
 from market_data.corporate_actions.repository import CorporateActionsRepository
 from market_data.data.auditor import AlpacaRateLimiter
 from market_data.db import DatabasePool, init_schema
-from market_data.schemas import CorporateActionFields, CorporateActionsSyncResult
+from market_data.schemas import (
+    CorporateActionFields,
+    CorporateActionsSyncResult,
+    MarketCalendarFields,
+    SummaryIndexRecord,
+)
+from market_data.summary.repository import SummaryIndexRepository
 
 
 class CalendarParsingTest(unittest.TestCase):
@@ -247,6 +253,122 @@ class LivePostgresCalendarAndCorporateActionsTest(unittest.TestCase):
                 conn.execute(
                     "DELETE FROM market_data.market_calendar WHERE date = %s",
                     (test_date,),
+                )
+
+    def test_calendar_and_summary_repositories_coexist_across_timezones(self) -> None:
+        test_date = datetime.date(1999, 12, 30)
+        cal_repo = MarketCalendarRepository(self.db)
+        sum_repo = SummaryIndexRepository(self.db)
+        now = datetime.datetime(2026, 12, 26, 12, 0, 0)
+
+        ny_cal = MarketCalendarFields(
+            timezone="America/New_York",
+            date=test_date,
+            open=datetime.datetime(1999, 12, 30, 9, 30),
+            close=datetime.datetime(1999, 12, 30, 16, 0),
+            open_utc=datetime.datetime(1999, 12, 30, 14, 30),
+            close_utc=datetime.datetime(1999, 12, 30, 21, 0),
+            created_at=now,
+        )
+        tokyo_cal = MarketCalendarFields(
+            timezone="Asia/Tokyo",
+            date=test_date,
+            open=datetime.datetime(1999, 12, 30, 9, 0),
+            close=datetime.datetime(1999, 12, 30, 15, 0),
+            open_utc=datetime.datetime(1999, 12, 30, 0, 0),
+            close_utc=datetime.datetime(1999, 12, 30, 6, 0),
+            created_at=now,
+        )
+
+        ny_sum = SummaryIndexRecord(
+            timezone="America/New_York",
+            timeframe="1Day",
+            source_timeframe="1Min",
+            year=1999,
+            month=12,
+            started_at_local=datetime.datetime(1999, 12, 1, 0, 0),
+            ended_at_local=datetime.datetime(2000, 1, 1, 0, 0),
+            started_at_utc=datetime.datetime(1999, 12, 1, 5, 0),
+            ended_at_utc=datetime.datetime(2000, 1, 1, 5, 0),
+            output_file_path="/tmp/summary/new_york/1Day/1999-12.parquet",
+            row_count=10,
+            symbol_count=1,
+            built_at=now,
+            updated_at=now,
+        )
+        tokyo_sum = SummaryIndexRecord(
+            timezone="Asia/Tokyo",
+            timeframe="1Day",
+            source_timeframe="1Min",
+            year=1999,
+            month=12,
+            started_at_local=datetime.datetime(1999, 12, 1, 0, 0),
+            ended_at_local=datetime.datetime(2000, 1, 1, 0, 0),
+            started_at_utc=datetime.datetime(1999, 11, 30, 15, 0),
+            ended_at_utc=datetime.datetime(1999, 12, 31, 15, 0),
+            output_file_path="/tmp/summary/tokyo/1Day/1999-12.parquet",
+            row_count=20,
+            symbol_count=1,
+            built_at=now,
+            updated_at=now,
+        )
+
+        try:
+            res = cal_repo.upsert_many(
+                [ny_cal, tokyo_cal],
+                start_date=test_date,
+                end_date=test_date,
+            )
+            self.assertEqual(res.inserted, 2)
+
+            # Default timezone returns America/New_York
+            ny_row = cal_repo.get_by_date(test_date)
+            self.assertIsNotNone(ny_row)
+            assert ny_row is not None
+            self.assertEqual(ny_row.timezone, "America/New_York")
+            self.assertEqual(ny_row.open_utc, datetime.datetime(1999, 12, 30, 14, 30))
+
+            tokyo_row = cal_repo.get_by_date(test_date, timezone="tokyo")
+            self.assertIsNotNone(tokyo_row)
+            assert tokyo_row is not None
+            self.assertEqual(tokyo_row.timezone, "Asia/Tokyo")
+            self.assertEqual(tokyo_row.open_utc, datetime.datetime(1999, 12, 30, 0, 0))
+
+            self.assertEqual(len(cal_repo.get_range(test_date, test_date)), 1)
+            self.assertEqual(
+                len(cal_repo.get_range(test_date, test_date, timezone="Asia/Tokyo")),
+                1,
+            )
+
+            # summary_index + summary_symbols coexist across timezones for same (timeframe, year, month)
+            sum_repo.upsert(ny_sum, symbol_row_counts=[("AAPL", 10)])
+            sum_repo.upsert(tokyo_sum, symbol_row_counts=[("7203", 20)])
+
+            ny_by_month = sum_repo.get_by_month(1999, 12, timeframes=["1Day"])
+            self.assertEqual(ny_by_month["1Day"].timezone, "America/New_York")
+            self.assertEqual(ny_by_month["1Day"].row_count, 10)
+
+            tokyo_by_month = sum_repo.get_by_month(
+                1999, 12, timeframes=["1Day"], timezone="tokyo"
+            )
+            self.assertEqual(tokyo_by_month["1Day"].timezone, "Asia/Tokyo")
+            self.assertEqual(tokyo_by_month["1Day"].row_count, 20)
+
+            ny_syms = sum_repo.get_symbols_by_month(1999, 12, timeframe="1Day")
+            self.assertEqual([(s.timezone, s.symbol) for s in ny_syms], [("America/New_York", "AAPL")])
+
+            tokyo_syms = sum_repo.get_symbols_by_month(
+                1999, 12, timeframe="1Day", timezone="Asia/Tokyo"
+            )
+            self.assertEqual([(s.timezone, s.symbol) for s in tokyo_syms], [("Asia/Tokyo", "7203")])
+        finally:
+            with self.db.transaction() as conn:
+                conn.execute(
+                    "DELETE FROM market_data.market_calendar WHERE date = %s",
+                    (test_date,),
+                )
+                conn.execute(
+                    "DELETE FROM market_data.summary_index WHERE year = 1999 AND month = 12 AND timeframe = '1Day'"
                 )
 
     def test_corporate_actions_repository_upsert_and_jsonb_roundtrip(self) -> None:

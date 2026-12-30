@@ -4,7 +4,7 @@ import enum
 import datetime
 from typing import Any, Literal
 from uuid import UUID
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from alpaca.trading.enums import AssetClass, AssetStatus
 
@@ -53,6 +53,7 @@ class SystemStartupResult(BaseModel):
 
 
 class MarketCalendarFields(BaseModel):
+    timezone: str = "America/New_York"
     date: datetime.date
     open: datetime.datetime
     close: datetime.datetime
@@ -283,12 +284,19 @@ class AggregatedDataRawMonthlyFields(BaseModel):
 
 
 class SummaryIndexRecord(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    timezone: str = "America/New_York"
     timeframe: str
     source_timeframe: str
     year: int
     month: int
-    started_at_et: datetime.datetime
-    ended_at_et: datetime.datetime
+    started_at_local: datetime.datetime = Field(
+        validation_alias=AliasChoices("started_at_local", "started_at_et")
+    )
+    ended_at_local: datetime.datetime = Field(
+        validation_alias=AliasChoices("ended_at_local", "ended_at_et")
+    )
     started_at_utc: datetime.datetime
     ended_at_utc: datetime.datetime
     output_file_path: str
@@ -301,6 +309,7 @@ class SummaryIndexRecord(BaseModel):
 
 
 class SummarySymbolRecord(BaseModel):
+    timezone: str = "America/New_York"
     timeframe: str
     year: int
     month: int
@@ -310,6 +319,9 @@ class SummarySymbolRecord(BaseModel):
 
 
 class MonthSummaryResult(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    timezone: str = "America/New_York"
     timeframe: str
     year: int
     month: int
@@ -320,8 +332,14 @@ class MonthSummaryResult(BaseModel):
         "skipped_empty",
         "failed",
     ]
-    started_at_et: datetime.datetime | None = None
-    ended_at_et: datetime.datetime | None = None
+    started_at_local: datetime.datetime | None = Field(
+        default=None,
+        validation_alias=AliasChoices("started_at_local", "started_at_et"),
+    )
+    ended_at_local: datetime.datetime | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ended_at_local", "ended_at_et"),
+    )
     started_at_utc: datetime.datetime | None = None
     ended_at_utc: datetime.datetime | None = None
     output_file_path: str | None = None

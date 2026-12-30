@@ -568,11 +568,11 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
                 {"AAPL": 2},
             )
             self.assertEqual(
-                jan_idx.started_at_et,
+                jan_idx.started_at_local,
                 datetime.datetime(2024, 1, 1, 0, 0),
             )
             self.assertEqual(
-                jan_idx.ended_at_et,
+                jan_idx.ended_at_local,
                 datetime.datetime(2024, 2, 1, 0, 0),
             )
             self.assertEqual(
@@ -689,8 +689,8 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
             self.assertEqual(r1.months_built, 2)
             for tf in (JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET):
                 rec = idx_repo.rows[(tf, 2024, 3)]
-                self.assertEqual(rec.started_at_et, datetime.datetime(2024, 3, 1, 0, 0))
-                self.assertEqual(rec.ended_at_et, datetime.datetime(2024, 4, 1, 0, 0))
+                self.assertEqual(rec.started_at_local, datetime.datetime(2024, 3, 1, 0, 0))
+                self.assertEqual(rec.ended_at_local, datetime.datetime(2024, 4, 1, 0, 0))
                 self.assertEqual(rec.started_at_utc, datetime.datetime(2024, 3, 1, 5, 0))
                 self.assertEqual(rec.ended_at_utc, datetime.datetime(2024, 4, 1, 4, 0))
                 self.assertEqual(rec.symbol_count, 1)
@@ -843,15 +843,16 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
         executed: list[tuple[object, object]] = []
         executemany_calls: list[tuple[object, list[object]]] = []
         stored_row: dict[str, Any] = {
+            "timezone": "America/New_York",
             "timeframe": JOB_BAR_1DAY_ET,
             "source_timeframe": "1Min",
             "year": 2024,
             "month": 1,
-            "started_at_et": datetime.datetime(2024, 1, 1, 0, 0),
-            "ended_at_et": datetime.datetime(2024, 2, 1, 0, 0),
+            "started_at_local": datetime.datetime(2024, 1, 1, 0, 0),
+            "ended_at_local": datetime.datetime(2024, 2, 1, 0, 0),
             "started_at_utc": datetime.datetime(2024, 1, 1, 5, 0),
             "ended_at_utc": datetime.datetime(2024, 2, 1, 5, 0),
-            "output_file_path": "/Volumes/backtesting_main/summary/1Day/2024-01.parquet",
+            "output_file_path": "/Volumes/backtesting_main/summary/new_york/1Day/2024-01.parquet",
             "source_file_count": 5000,
             "source_max_audited_at": datetime.datetime(2024, 2, 2, 10, 0),
             "row_count": 120000,
@@ -860,6 +861,7 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
             "updated_at": datetime.datetime(2024, 2, 3, 12, 0),
         }
         stored_symbol_row: dict[str, Any] = {
+            "timezone": "America/New_York",
             "timeframe": JOB_BAR_1DAY_ET,
             "year": 2024,
             "month": 1,
@@ -915,11 +917,11 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
             source_timeframe="1Min",
             year=2024,
             month=1,
-            started_at_et=datetime.datetime(2024, 1, 1, 0, 0, tzinfo=NY_TZ),
-            ended_at_et=datetime.datetime(2024, 2, 1, 0, 0, tzinfo=NY_TZ),
+            started_at_local=datetime.datetime(2024, 1, 1, 0, 0, tzinfo=NY_TZ),
+            ended_at_local=datetime.datetime(2024, 2, 1, 0, 0, tzinfo=NY_TZ),
             started_at_utc=datetime.datetime(2024, 1, 1, 5, 0, tzinfo=UTC_TZ),
             ended_at_utc=datetime.datetime(2024, 2, 1, 5, 0, tzinfo=UTC_TZ),
-            output_file_path="/Volumes/backtesting_main/summary/1Day/2024-01.parquet",
+            output_file_path="/Volumes/backtesting_main/summary/new_york/1Day/2024-01.parquet",
             source_file_count=5000,
             source_max_audited_at=datetime.datetime(2024, 2, 2, 10, 0),
             row_count=120000,
@@ -928,28 +930,30 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
             updated_at=datetime.datetime(2024, 2, 3, 12, 0),
         )
         repo.upsert(rec, symbol_row_counts=[("AAPL", 48), ("MSFT", 46)])
-        # Verify upsert stripped tzinfo to naive ET & naive UTC and wrote summary_symbols
+        # Verify upsert stripped tzinfo to naive local & naive UTC and wrote summary_symbols
         upsert_params = executed[0][1]
         assert isinstance(upsert_params, tuple)
-        self.assertEqual(upsert_params[0], JOB_BAR_1DAY_ET)
-        self.assertEqual(upsert_params[4], datetime.datetime(2024, 1, 1, 0, 0))
-        self.assertIsNone(upsert_params[4].tzinfo)
-        self.assertEqual(upsert_params[5], datetime.datetime(2024, 2, 1, 0, 0))
+        self.assertEqual(upsert_params[0], "America/New_York")
+        self.assertEqual(upsert_params[1], JOB_BAR_1DAY_ET)
+        self.assertEqual(upsert_params[5], datetime.datetime(2024, 1, 1, 0, 0))
         self.assertIsNone(upsert_params[5].tzinfo)
-        self.assertEqual(upsert_params[6], datetime.datetime(2024, 1, 1, 5, 0))
+        self.assertEqual(upsert_params[6], datetime.datetime(2024, 2, 1, 0, 0))
         self.assertIsNone(upsert_params[6].tzinfo)
-        self.assertEqual(upsert_params[7], datetime.datetime(2024, 2, 1, 5, 0))
+        self.assertEqual(upsert_params[7], datetime.datetime(2024, 1, 1, 5, 0))
         self.assertIsNone(upsert_params[7].tzinfo)
+        self.assertEqual(upsert_params[8], datetime.datetime(2024, 2, 1, 5, 0))
+        self.assertIsNone(upsert_params[8].tzinfo)
         self.assertEqual(len(executemany_calls), 1)
         self.assertEqual(len(executemany_calls[0][1]), 2)
 
         by_tf = repo.get_by_timeframe(JOB_BAR_1DAY_ET)
         self.assertIn((2024, 1), by_tf)
         loaded = by_tf[(2024, 1)]
+        self.assertEqual(loaded.timezone, "America/New_York")
         self.assertEqual(loaded.timeframe, JOB_BAR_1DAY_ET)
         self.assertEqual(loaded.symbol_count, 5000)
-        self.assertEqual(loaded.started_at_et, datetime.datetime(2024, 1, 1, 0, 0))
-        self.assertEqual(loaded.ended_at_et, datetime.datetime(2024, 2, 1, 0, 0))
+        self.assertEqual(loaded.started_at_local, datetime.datetime(2024, 1, 1, 0, 0))
+        self.assertEqual(loaded.ended_at_local, datetime.datetime(2024, 2, 1, 0, 0))
         self.assertEqual(loaded.started_at_utc, datetime.datetime(2024, 1, 1, 5, 0))
         self.assertEqual(loaded.ended_at_utc, datetime.datetime(2024, 2, 1, 5, 0))
 
@@ -963,12 +967,118 @@ class TestSummaryConfigAndHelpers(unittest.TestCase):
 
         syms = repo.get_symbols_by_month(2024, 1, timeframe=JOB_BAR_1DAY_ET)
         self.assertEqual(len(syms), 1)
+        self.assertEqual(syms[0].timezone, "America/New_York")
         self.assertEqual(syms[0].symbol, "AAPL")
         self.assertEqual(syms[0].row_count, 48)
 
         months = repo.get_months_by_symbol("AAPL", timeframe=JOB_BAR_1DAY_ET)
         self.assertEqual(len(months), 1)
         self.assertEqual((months[0].year, months[0].month), (2024, 1))
+
+    def test_summary_index_repository_multi_timezone_isolation_and_init_sql(self) -> None:
+        # Verify init.sql contains idempotent timezone migration blocks
+        init_sql = (
+            Path(__file__).resolve().parents[2] / "market_data" / "db" / "init.sql"
+        ).read_text(encoding="utf-8")
+        self.assertIn("PRIMARY KEY (timezone, date)", init_sql)
+        self.assertIn("PRIMARY KEY (timezone, timeframe, year, month)", init_sql)
+        self.assertIn("PRIMARY KEY (timezone, timeframe, year, month, symbol)", init_sql)
+        self.assertIn("RENAME COLUMN started_at_et TO started_at_local", init_sql)
+        self.assertIn("RENAME COLUMN ended_at_et TO ended_at_local", init_sql)
+        self.assertIn("idx_summary_index_local_range", init_sql)
+
+        # Verify legacy alias construction on SummaryIndexRecord
+        legacy_rec = SummaryIndexRecord.model_validate(
+            {
+                "timeframe": "1Day",
+                "source_timeframe": "1Min",
+                "year": 2024,
+                "month": 1,
+                "started_at_et": datetime.datetime(2024, 1, 1, 0, 0),
+                "ended_at_et": datetime.datetime(2024, 2, 1, 0, 0),
+                "started_at_utc": datetime.datetime(2024, 1, 1, 5, 0),
+                "ended_at_utc": datetime.datetime(2024, 2, 1, 5, 0),
+                "output_file_path": "/tmp/summary/new_york/1Day/2024-01.parquet",
+            }
+        )
+        self.assertEqual(legacy_rec.timezone, "America/New_York")
+        self.assertEqual(legacy_rec.started_at_local, datetime.datetime(2024, 1, 1, 0, 0))
+
+        # Verify Tokyo and New York queries pass distinct timezone params
+        seen_params: list[object] = []
+
+        class _FakeCursorResult:
+            def __init__(self, rows: list[dict[str, Any]]) -> None:
+                self._rows = rows
+
+            def fetchall(self) -> list[dict[str, Any]]:
+                return self._rows
+
+        class _FakeCursor:
+            def executemany(self, query: object, params_seq: Sequence[object]) -> None:
+                seen_params.append(list(params_seq))
+
+            def __enter__(self) -> _FakeCursor:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakeConn:
+            def execute(self, query: object, params: object = None) -> _FakeCursorResult:
+                seen_params.append(params)
+                return _FakeCursorResult([])
+
+            def cursor(self) -> _FakeCursor:
+                return _FakeCursor()
+
+            def __enter__(self) -> _FakeConn:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        class _FakePool:
+            def connection(self) -> _FakeConn:
+                return _FakeConn()
+
+            def transaction(self) -> _FakeConn:
+                return _FakeConn()
+
+        repo = SummaryIndexRepository(_FakePool())  # type: ignore[arg-type]
+        tokyo_rec = SummaryIndexRecord(
+            timezone="tokyo",
+            timeframe="1Day",
+            source_timeframe="1Min",
+            year=2024,
+            month=1,
+            started_at_local=datetime.datetime(2024, 1, 1, 0, 0),
+            ended_at_local=datetime.datetime(2024, 2, 1, 0, 0),
+            started_at_utc=datetime.datetime(2023, 12, 31, 15, 0),
+            ended_at_utc=datetime.datetime(2024, 1, 31, 15, 0),
+            output_file_path="/tmp/summary/tokyo/1Day/2024-01.parquet",
+        )
+        repo.upsert(tokyo_rec, symbol_row_counts=[("7203", 20)])
+        # INSERT into summary_index has normalized 'Asia/Tokyo'
+        assert isinstance(seen_params[0], tuple)
+        self.assertEqual(seen_params[0][0], "Asia/Tokyo")
+        # DELETE summary_symbols scoped to 'Asia/Tokyo'
+        self.assertEqual(seen_params[1], ("Asia/Tokyo", "1Day", 2024, 1))
+        # INSERT summary_symbols scoped to 'Asia/Tokyo'
+        assert isinstance(seen_params[2], list)
+        self.assertEqual(seen_params[2][0][0], "Asia/Tokyo")
+
+        repo.get_by_timeframe("1Day", timezone="jst")
+        self.assertEqual(seen_params[-1], ("Asia/Tokyo", "1Day"))
+
+        repo.get_by_month(2024, 1, timeframes=["1Day"], timezone="Asia/Tokyo")
+        self.assertEqual(seen_params[-1], ["Asia/Tokyo", 2024, 1, ["1Day"]])
+
+        repo.get_symbols_by_month(2024, 1, timeframe="1Day", timezone="tokyo")
+        self.assertEqual(seen_params[-1], ["Asia/Tokyo", 2024, 1, "1Day"])
+
+        repo.get_months_by_symbol("7203", timeframe="1Day", timezone="tokyo")
+        self.assertEqual(seen_params[-1], ["Asia/Tokyo", "7203", "1Day"])
 
 
 if __name__ == "__main__":

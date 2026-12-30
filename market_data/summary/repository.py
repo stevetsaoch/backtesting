@@ -8,9 +8,10 @@ from psycopg import sql as psql
 
 from market_data.db.pool import DatabasePool
 from market_data.schemas import SummaryIndexRecord, SummarySymbolRecord
-from market_data.summary.protocol import ET_TIMEZONE
-
-_ET_TZ = ZoneInfo(ET_TIMEZONE)
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    normalize_market_timezone,
+)
 
 
 def _to_naive_utc(dt: datetime.datetime) -> datetime.datetime:
@@ -19,13 +20,13 @@ def _to_naive_utc(dt: datetime.datetime) -> datetime.datetime:
     return dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
 
 
-def _to_naive_et(dt: datetime.datetime) -> datetime.datetime:
+def _to_naive_tz(dt: datetime.datetime, tz: ZoneInfo) -> datetime.datetime:
     if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
         return dt
-    return dt.astimezone(_ET_TZ).replace(tzinfo=None)
+    return dt.astimezone(tz).replace(tzinfo=None)
 
 
-def _to_naive_local(dt: datetime.datetime | None) -> datetime.datetime | None:
+def _to_naive_system_local(dt: datetime.datetime | None) -> datetime.datetime | None:
     if dt is None:
         return None
     if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
@@ -62,20 +63,23 @@ class SummaryIndexRepository:
     def get_by_timeframe(
         self,
         timeframe: str,
+        *,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> dict[tuple[int, int], SummaryIndexRecord]:
+        tz_name = normalize_market_timezone(timezone)
         with self._db.connection() as conn:
             rows = conn.execute(
                 """
                 SELECT
-                    timeframe, source_timeframe, year, month,
-                    started_at_et, ended_at_et, started_at_utc, ended_at_utc,
+                    timezone, timeframe, source_timeframe, year, month,
+                    started_at_local, ended_at_local, started_at_utc, ended_at_utc,
                     output_file_path, source_file_count, source_max_audited_at,
                     row_count, symbol_count, built_at, updated_at
                 FROM market_data.summary_index
-                WHERE timeframe = %s
+                WHERE timezone = %s AND timeframe = %s
                 ORDER BY year, month
                 """,
-                (timeframe,),
+                (tz_name, timeframe),
             ).fetchall()
 
         result: dict[tuple[int, int], SummaryIndexRecord] = {}
@@ -90,15 +94,18 @@ class SummaryIndexRepository:
         month: int,
         *,
         timeframes: Sequence[str] | None = None,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> dict[str, SummaryIndexRecord]:
         if timeframes is not None and len(timeframes) == 0:
             return {}
 
+        tz_name = normalize_market_timezone(timezone)
         conditions: list[psql.Composable] = [
+            psql.SQL("timezone = %s"),
             psql.SQL("year = %s"),
             psql.SQL("month = %s"),
         ]
-        params: list[object] = [year, month]
+        params: list[object] = [tz_name, year, month]
         if timeframes is not None:
             conditions.append(psql.SQL("timeframe = ANY(%s)"))
             params.append(list(timeframes))
@@ -106,8 +113,8 @@ class SummaryIndexRepository:
         query = psql.SQL(
             """
             SELECT
-                timeframe, source_timeframe, year, month,
-                started_at_et, ended_at_et, started_at_utc, ended_at_utc,
+                timezone, timeframe, source_timeframe, year, month,
+                started_at_local, ended_at_local, started_at_utc, ended_at_utc,
                 output_file_path, source_file_count, source_max_audited_at,
                 row_count, symbol_count, built_at, updated_at
             FROM market_data.summary_index
@@ -131,9 +138,14 @@ class SummaryIndexRepository:
         *,
         start_ym: tuple[int, int] | None = None,
         end_ym: tuple[int, int] | None = None,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> list[SummaryIndexRecord]:
-        conditions: list[psql.Composable] = [psql.SQL("timeframe = %s")]
-        params: list[object] = [timeframe]
+        tz_name = normalize_market_timezone(timezone)
+        conditions: list[psql.Composable] = [
+            psql.SQL("timezone = %s"),
+            psql.SQL("timeframe = %s"),
+        ]
+        params: list[object] = [tz_name, timeframe]
         if start_ym is not None:
             conditions.append(psql.SQL("(year, month) >= (%s, %s)"))
             params.extend([start_ym[0], start_ym[1]])
@@ -144,8 +156,8 @@ class SummaryIndexRepository:
         query = psql.SQL(
             """
             SELECT
-                timeframe, source_timeframe, year, month,
-                started_at_et, ended_at_et, started_at_utc, ended_at_utc,
+                timezone, timeframe, source_timeframe, year, month,
+                started_at_local, ended_at_local, started_at_utc, ended_at_utc,
                 output_file_path, source_file_count, source_max_audited_at,
                 row_count, symbol_count, built_at, updated_at
             FROM market_data.summary_index
@@ -165,19 +177,22 @@ class SummaryIndexRepository:
         month: int,
         *,
         timeframe: str | None = None,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> list[SummarySymbolRecord]:
+        tz_name = normalize_market_timezone(timezone)
         conditions: list[psql.Composable] = [
+            psql.SQL("timezone = %s"),
             psql.SQL("year = %s"),
             psql.SQL("month = %s"),
         ]
-        params: list[object] = [year, month]
+        params: list[object] = [tz_name, year, month]
         if timeframe is not None:
             conditions.append(psql.SQL("timeframe = %s"))
             params.append(timeframe)
 
         query = psql.SQL(
             """
-            SELECT timeframe, year, month, symbol, row_count, updated_at
+            SELECT timezone, timeframe, year, month, symbol, row_count, updated_at
             FROM market_data.summary_symbols
             WHERE {where_clause}
             ORDER BY timeframe, symbol
@@ -194,16 +209,21 @@ class SummaryIndexRepository:
         symbol: str,
         *,
         timeframe: str | None = None,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> list[SummarySymbolRecord]:
-        conditions: list[psql.Composable] = [psql.SQL("symbol = %s")]
-        params: list[object] = [symbol]
+        tz_name = normalize_market_timezone(timezone)
+        conditions: list[psql.Composable] = [
+            psql.SQL("timezone = %s"),
+            psql.SQL("symbol = %s"),
+        ]
+        params: list[object] = [tz_name, symbol]
         if timeframe is not None:
             conditions.append(psql.SQL("timeframe = %s"))
             params.append(timeframe)
 
         query = psql.SQL(
             """
-            SELECT timeframe, year, month, symbol, row_count, updated_at
+            SELECT timezone, timeframe, year, month, symbol, row_count, updated_at
             FROM market_data.summary_symbols
             WHERE {where_clause}
             ORDER BY timeframe, year, month
@@ -222,27 +242,29 @@ class SummaryIndexRepository:
         symbol_row_counts: Sequence[tuple[str, int]] | None = None,
     ) -> None:
         now = datetime.datetime.now()
-        built_at = _to_naive_local(record.built_at) or now
-        updated_at = _to_naive_local(record.updated_at) or now
+        tz_name = normalize_market_timezone(record.timezone)
+        tz_info = ZoneInfo(tz_name)
+        built_at = _to_naive_system_local(record.built_at) or now
+        updated_at = _to_naive_system_local(record.updated_at) or now
         with self._db.transaction() as conn:
             conn.execute(
                 """
                 INSERT INTO market_data.summary_index (
-                    timeframe, source_timeframe, year, month,
-                    started_at_et, ended_at_et, started_at_utc, ended_at_utc,
+                    timezone, timeframe, source_timeframe, year, month,
+                    started_at_local, ended_at_local, started_at_utc, ended_at_utc,
                     output_file_path, source_file_count, source_max_audited_at,
                     row_count, symbol_count, built_at, updated_at
                 )
                 VALUES (
-                    %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     %s, %s, %s,
                     %s, %s, %s, %s
                 )
-                ON CONFLICT (timeframe, year, month) DO UPDATE SET
+                ON CONFLICT (timezone, timeframe, year, month) DO UPDATE SET
                     source_timeframe      = EXCLUDED.source_timeframe,
-                    started_at_et         = EXCLUDED.started_at_et,
-                    ended_at_et           = EXCLUDED.ended_at_et,
+                    started_at_local      = EXCLUDED.started_at_local,
+                    ended_at_local        = EXCLUDED.ended_at_local,
                     started_at_utc        = EXCLUDED.started_at_utc,
                     ended_at_utc          = EXCLUDED.ended_at_utc,
                     output_file_path      = EXCLUDED.output_file_path,
@@ -254,17 +276,18 @@ class SummaryIndexRepository:
                     updated_at            = EXCLUDED.updated_at
                 """,
                 (
+                    tz_name,
                     record.timeframe,
                     record.source_timeframe,
                     record.year,
                     record.month,
-                    _to_naive_et(record.started_at_et),
-                    _to_naive_et(record.ended_at_et),
+                    _to_naive_tz(record.started_at_local, tz_info),
+                    _to_naive_tz(record.ended_at_local, tz_info),
                     _to_naive_utc(record.started_at_utc),
                     _to_naive_utc(record.ended_at_utc),
                     record.output_file_path,
                     record.source_file_count,
-                    _to_naive_local(record.source_max_audited_at),
+                    _to_naive_system_local(record.source_max_audited_at),
                     record.row_count,
                     record.symbol_count,
                     built_at,
@@ -276,13 +299,14 @@ class SummaryIndexRepository:
                 conn.execute(
                     """
                     DELETE FROM market_data.summary_symbols
-                    WHERE timeframe = %s AND year = %s AND month = %s
+                    WHERE timezone = %s AND timeframe = %s AND year = %s AND month = %s
                     """,
-                    (record.timeframe, record.year, record.month),
+                    (tz_name, record.timeframe, record.year, record.month),
                 )
                 if symbol_row_counts:
                     payload = [
                         (
+                            tz_name,
                             record.timeframe,
                             record.year,
                             record.month,
@@ -296,25 +320,32 @@ class SummaryIndexRepository:
                         cur.executemany(
                             """
                             INSERT INTO market_data.summary_symbols (
-                                timeframe, year, month, symbol, row_count, updated_at
+                                timezone, timeframe, year, month, symbol, row_count, updated_at
                             )
-                            VALUES (%s, %s, %s, %s, %s, %s)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
                             """,
                             payload,
                         )
 
     @staticmethod
     def _row_to_record(r: dict[str, object]) -> SummaryIndexRecord:
+        tz_name = normalize_market_timezone(
+            str(r.get("timezone", DEFAULT_MARKET_TIMEZONE))
+        )
+        tz_info = ZoneInfo(tz_name)
         return SummaryIndexRecord(
+            timezone=tz_name,
             timeframe=str(r["timeframe"]),
             source_timeframe=str(r["source_timeframe"]),
             year=_as_int(r["year"], field="year"),
             month=_as_int(r["month"], field="month"),
-            started_at_et=_to_naive_et(
-                _as_datetime(r["started_at_et"], field="started_at_et")
+            started_at_local=_to_naive_tz(
+                _as_datetime(r["started_at_local"], field="started_at_local"),
+                tz_info,
             ),
-            ended_at_et=_to_naive_et(
-                _as_datetime(r["ended_at_et"], field="ended_at_et")
+            ended_at_local=_to_naive_tz(
+                _as_datetime(r["ended_at_local"], field="ended_at_local"),
+                tz_info,
             ),
             started_at_utc=_to_naive_utc(
                 _as_datetime(r["started_at_utc"], field="started_at_utc")
@@ -324,16 +355,18 @@ class SummaryIndexRepository:
             ),
             output_file_path=str(r["output_file_path"]),
             source_file_count=_as_int(r["source_file_count"], field="source_file_count"),
-            source_max_audited_at=_to_naive_local(
+            source_max_audited_at=_to_naive_system_local(
                 _as_opt_datetime(
                     r["source_max_audited_at"], field="source_max_audited_at"
                 )
             ),
             row_count=_as_int(r["row_count"], field="row_count"),
             symbol_count=_as_int(r["symbol_count"], field="symbol_count"),
-            built_at=_to_naive_local(_as_datetime(r["built_at"], field="built_at"))
+            built_at=_to_naive_system_local(
+                _as_datetime(r["built_at"], field="built_at")
+            )
             or datetime.datetime.now(),
-            updated_at=_to_naive_local(
+            updated_at=_to_naive_system_local(
                 _as_datetime(r["updated_at"], field="updated_at")
             )
             or datetime.datetime.now(),
@@ -341,13 +374,17 @@ class SummaryIndexRepository:
 
     @staticmethod
     def _row_to_symbol_record(r: dict[str, object]) -> SummarySymbolRecord:
+        tz_name = normalize_market_timezone(
+            str(r.get("timezone", DEFAULT_MARKET_TIMEZONE))
+        )
         return SummarySymbolRecord(
+            timezone=tz_name,
             timeframe=str(r["timeframe"]),
             year=_as_int(r["year"], field="year"),
             month=_as_int(r["month"], field="month"),
             symbol=str(r["symbol"]),
             row_count=_as_int(r["row_count"], field="row_count"),
-            updated_at=_to_naive_local(
+            updated_at=_to_naive_system_local(
                 _as_datetime(r["updated_at"], field="updated_at")
             )
             or datetime.datetime.now(),
