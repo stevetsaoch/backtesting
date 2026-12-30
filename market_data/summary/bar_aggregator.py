@@ -42,6 +42,16 @@ _DEFAULT_SESSION_CLOSE_ET = datetime.time(20, 0)
 _REQUIRED_RAW_COLS = ("timestamp", "open", "high", "low", "close", "volume")
 _OPTIONAL_RAW_COLS = ("trade_count", "vwap")
 
+_SESSION_ORDER: tuple[str, ...] = (
+    MarketSession.OVERNIGHT.value,
+    MarketSession.PRE.value,
+    MarketSession.RTH.value,
+    MarketSession.POST.value,
+)
+_SESSION_TO_ID: dict[str, int] = {
+    name: idx for idx, name in enumerate(_SESSION_ORDER)
+}
+
 
 def _to_naive_utc(dt: datetime.datetime) -> datetime.datetime:
     if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
@@ -162,6 +172,79 @@ class CalendarMonthSegments:
     seg_dates: tuple[datetime.date, ...]
     seg_sessions: tuple[str, ...]
     market_timezone: str = DEFAULT_MARKET_TIMEZONE
+
+
+@dataclass(frozen=True)
+class CalendarWeekSpec:
+    """Market-local trading week grouped by ISO week and owned by ``week_end_date``'s month."""
+
+    iso_year: int
+    iso_week: int
+    week_start_date: datetime.date
+    week_end_date: datetime.date
+    trading_dates: tuple[datetime.date, ...]
+
+
+def build_calendar_month_weeks(
+    year: int,
+    month: int,
+    calendar_days: Sequence[MarketCalendarFields],
+) -> tuple[CalendarWeekSpec, ...]:
+    """Group trading days into market-local ISO weeks owned by ``(year, month)``.
+
+    Each trading week is assigned exclusively to the ``(year, month)`` of its last
+    trading day (``week_end_date``), preventing lookahead on cross-month weeks.
+    """
+    unique_dates = sorted({c.date for c in calendar_days})
+    if not unique_dates:
+        return ()
+
+    grouped: dict[tuple[int, int], list[datetime.date]] = {}
+    for d in unique_dates:
+        iso = d.isocalendar()
+        key = (int(iso.year), int(iso.week))
+        grouped.setdefault(key, []).append(d)
+
+    weeks: list[CalendarWeekSpec] = []
+    for (iso_year, iso_week), dates in sorted(grouped.items(), key=lambda kv: kv[1][0]):
+        week_end = dates[-1]
+        if week_end.year == year and week_end.month == month:
+            weeks.append(
+                CalendarWeekSpec(
+                    iso_year=iso_year,
+                    iso_week=iso_week,
+                    week_start_date=dates[0],
+                    week_end_date=week_end,
+                    trading_dates=tuple(dates),
+                )
+            )
+    return tuple(weeks)
+
+
+def build_calendar_week_segments(
+    year: int,
+    month: int,
+    calendar_days: Sequence[MarketCalendarFields],
+    *,
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE,
+) -> tuple[CalendarMonthSegments | None, tuple[CalendarWeekSpec, ...]]:
+    """Build contiguous UTC session segments for all trading weeks owned by ``(year, month)``."""
+    tz_name = normalize_market_timezone(market_timezone)
+    weeks = build_calendar_month_weeks(year, month, calendar_days)
+    if not weeks:
+        return None, ()
+
+    week_dates = {d for w in weeks for d in w.trading_dates}
+    sorted_cal = sorted(calendar_days, key=lambda c: c.date)
+    week_indices = [idx for idx, c in enumerate(sorted_cal) if c.date in week_dates]
+    segments = _build_segments_for_indices(
+        year=year,
+        month=month,
+        sorted_cal=sorted_cal,
+        target_indices=week_indices,
+        market_timezone=tz_name,
+    )
+    return segments, weeks
 
 
 def _build_segments_for_indices(
@@ -352,7 +435,8 @@ def _aggregate_sorted_groups(
     *,
     symbol: str,
     group_keys: tuple[np.ndarray, ...],
-    seg_idx: np.ndarray,
+    dates_by_row: Sequence[datetime.date],
+    sessions_by_row: Sequence[str],
     bucket_start_us: np.ndarray,
     bucket_end_us: np.ndarray,
     opens: np.ndarray,
@@ -362,12 +446,10 @@ def _aggregate_sorted_groups(
     volumes: np.ndarray,
     bar_dv: np.ndarray,
     trade_counts: np.ndarray,
-    segments: CalendarMonthSegments,
     market_timezone: str,
 ) -> pa.Table:
     """Aggregate arrays already sorted chronologically by ``ts_us`` using numpy reduceat."""
     order = np.lexsort(group_keys[::-1])
-    g_seg = seg_idx[order]
     g_start = bucket_start_us[order]
     g_end = bucket_end_us[order]
     g_open = opens[order]
@@ -393,7 +475,7 @@ def _aggregate_sorted_groups(
     ends[:-1] = starts[1:]
     ends[-1] = n
 
-    agg_seg = g_seg[starts]
+    first_orig_idx = order[starts]
     agg_start = g_start[starts]
     agg_end = g_end[starts]
     agg_open = g_open[starts]
@@ -405,8 +487,8 @@ def _aggregate_sorted_groups(
     agg_tc = np.rint(np.add.reduceat(g_tc, starts)).astype(np.int64)
     agg_cnt = (ends - starts).astype(np.int32)
 
-    dates_list = [segments.seg_dates[int(i)] for i in agg_seg]
-    sessions_list = [segments.seg_sessions[int(i)] for i in agg_seg]
+    dates_list = [dates_by_row[int(i)] for i in first_orig_idx]
+    sessions_list = [sessions_by_row[int(i)] for i in first_orig_idx]
 
     return _build_arrow_table_from_groups(
         symbol=symbol,
@@ -426,26 +508,27 @@ def _aggregate_sorted_groups(
     )
 
 
-def aggregate_symbol_bars(
+def _extract_segment_arrays(
     df: pd.DataFrame,
     *,
     symbol: str,
     segments: CalendarMonthSegments,
-    target_timeframes: Sequence[SummaryTimeframe] = ("1Hour", "1Day"),
-    market_timezone: str | None = None,
-) -> dict[SummaryTimeframe, pa.Table]:
-    """Aggregate one symbol's UTC raw bars into requested summary timeframes in one pass."""
-    tz_name = normalize_market_timezone(
-        market_timezone if market_timezone is not None else segments.market_timezone
-    )
-    normalized_targets: tuple[SummaryTimeframe, ...] = tuple(
-        dict.fromkeys(normalize_summary_timeframe(tf) for tf in target_timeframes)
-    )
-    if not normalized_targets:
-        return {}
-
+) -> (
+    tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]
+    | None
+):
     if df.empty:
-        return {tf: empty_bar_summary_table() for tf in normalized_targets}
+        return None
 
     missing = [c for c in _REQUIRED_RAW_COLS if c not in df.columns]
     if missing:
@@ -457,7 +540,7 @@ def aggregate_symbol_bars(
     ts_us = _timestamps_to_epoch_us(ts_col)
     in_window = (ts_us >= segments.window_start_us) & (ts_us < segments.window_end_us)
     if not np.any(in_window):
-        return {tf: empty_bar_summary_table() for tf in normalized_targets}
+        return None
 
     ts_us = ts_us[in_window]
     opens = df["open"].to_numpy(dtype=np.float64)[in_window]
@@ -483,14 +566,13 @@ def aggregate_symbol_bars(
     else:
         effective_price = closes
 
-    # Map each timestamp to its contiguous calendar session segment.
     seg_idx = np.searchsorted(segments.seg_starts_us, ts_us, side="right") - 1
     valid_seg = (seg_idx >= 0) & (seg_idx < len(segments.seg_starts_us))
     if np.any(valid_seg):
         valid_seg[valid_seg] &= ts_us[valid_seg] < segments.seg_ends_us[seg_idx[valid_seg]]
 
     if not np.any(valid_seg):
-        return {tf: empty_bar_summary_table() for tf in normalized_targets}
+        return None
 
     ts_us = ts_us[valid_seg]
     seg_idx = seg_idx[valid_seg]
@@ -502,7 +584,6 @@ def aggregate_symbol_bars(
     trade_counts = trade_counts[valid_seg]
     bar_dv = volumes * effective_price[valid_seg]
 
-    # Ensure strictly chronological order before taking first(open) / last(close).
     if len(ts_us) > 1 and np.any(ts_us[1:] < ts_us[:-1]):
         time_order = np.argsort(ts_us, kind="mergesort")
         ts_us = ts_us[time_order]
@@ -515,55 +596,327 @@ def aggregate_symbol_bars(
         trade_counts = trade_counts[time_order]
         bar_dv = bar_dv[time_order]
 
-    seg_starts = segments.seg_starts_us[seg_idx]
-    seg_ends = segments.seg_ends_us[seg_idx]
+    return (
+        ts_us,
+        seg_idx,
+        opens,
+        highs,
+        lows,
+        closes,
+        volumes,
+        trade_counts,
+        bar_dv,
+    )
+
+
+def _aggregate_weekly_bars(
+    df: pd.DataFrame,
+    *,
+    symbol: str,
+    week_segments: CalendarMonthSegments,
+    weeks: Sequence[CalendarWeekSpec],
+    market_timezone: str,
+) -> pa.Table:
+    if not weeks:
+        return empty_bar_summary_table()
+    extracted = _extract_segment_arrays(df, symbol=symbol, segments=week_segments)
+    if extracted is None:
+        return empty_bar_summary_table()
+
+    (
+        _ts_us,
+        seg_idx,
+        opens,
+        highs,
+        lows,
+        closes,
+        volumes,
+        trade_counts,
+        bar_dv,
+    ) = extracted
+
+    date_to_week_id: dict[datetime.date, int] = {
+        d: wid for wid, w in enumerate(weeks) for d in w.trading_dates
+    }
+    seg_week_ids = np.array(
+        [date_to_week_id[d] for d in week_segments.seg_dates], dtype=np.int64
+    )
+    seg_sess_ids = np.array(
+        [_SESSION_TO_ID[s] for s in week_segments.seg_sessions], dtype=np.int64
+    )
+
+    week_sess_start: dict[tuple[int, int], int] = {}
+    week_sess_end: dict[tuple[int, int], int] = {}
+    for idx in range(len(week_segments.seg_starts_us)):
+        key = (int(seg_week_ids[idx]), int(seg_sess_ids[idx]))
+        s_us = int(week_segments.seg_starts_us[idx])
+        e_us = int(week_segments.seg_ends_us[idx])
+        if key not in week_sess_start:
+            week_sess_start[key] = s_us
+            week_sess_end[key] = e_us
+        else:
+            if s_us < week_sess_start[key]:
+                week_sess_start[key] = s_us
+            if e_us > week_sess_end[key]:
+                week_sess_end[key] = e_us
+
+    row_week_ids = seg_week_ids[seg_idx]
+    row_sess_ids = seg_sess_ids[seg_idx]
+    bucket_start_us = np.array(
+        [
+            week_sess_start[(int(w), int(s))]
+            for w, s in zip(row_week_ids, row_sess_ids, strict=True)
+        ],
+        dtype=np.int64,
+    )
+    bucket_end_us = np.array(
+        [
+            week_sess_end[(int(w), int(s))]
+            for w, s in zip(row_week_ids, row_sess_ids, strict=True)
+        ],
+        dtype=np.int64,
+    )
+    dates_by_row = [weeks[int(w)].week_end_date for w in row_week_ids]
+    sessions_by_row = [_SESSION_ORDER[int(s)] for s in row_sess_ids]
+
+    return _aggregate_sorted_groups(
+        symbol=symbol,
+        group_keys=(row_week_ids, row_sess_ids),
+        dates_by_row=dates_by_row,
+        sessions_by_row=sessions_by_row,
+        bucket_start_us=bucket_start_us,
+        bucket_end_us=bucket_end_us,
+        opens=opens,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        volumes=volumes,
+        bar_dv=bar_dv,
+        trade_counts=trade_counts,
+        market_timezone=market_timezone,
+    )
+
+
+def _aggregate_monthly_bars(
+    *,
+    symbol: str,
+    seg_idx: np.ndarray,
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    bar_dv: np.ndarray,
+    trade_counts: np.ndarray,
+    segments: CalendarMonthSegments,
+    market_timezone: str,
+) -> pa.Table:
+    if len(seg_idx) == 0:
+        return empty_bar_summary_table()
+
+    month_end_date = max(segments.seg_dates)
+    seg_sess_ids = np.array(
+        [_SESSION_TO_ID[s] for s in segments.seg_sessions], dtype=np.int64
+    )
+    sess_start: dict[int, int] = {}
+    sess_end: dict[int, int] = {}
+    for idx in range(len(segments.seg_starts_us)):
+        sid = int(seg_sess_ids[idx])
+        s_us = int(segments.seg_starts_us[idx])
+        e_us = int(segments.seg_ends_us[idx])
+        if sid not in sess_start:
+            sess_start[sid] = s_us
+            sess_end[sid] = e_us
+        else:
+            if s_us < sess_start[sid]:
+                sess_start[sid] = s_us
+            if e_us > sess_end[sid]:
+                sess_end[sid] = e_us
+
+    row_sess_ids = seg_sess_ids[seg_idx]
+    bucket_start_us = np.array(
+        [sess_start[int(s)] for s in row_sess_ids], dtype=np.int64
+    )
+    bucket_end_us = np.array([sess_end[int(s)] for s in row_sess_ids], dtype=np.int64)
+    dates_by_row = [month_end_date] * len(row_sess_ids)
+    sessions_by_row = [_SESSION_ORDER[int(s)] for s in row_sess_ids]
+
+    return _aggregate_sorted_groups(
+        symbol=symbol,
+        group_keys=(row_sess_ids,),
+        dates_by_row=dates_by_row,
+        sessions_by_row=sessions_by_row,
+        bucket_start_us=bucket_start_us,
+        bucket_end_us=bucket_end_us,
+        opens=opens,
+        highs=highs,
+        lows=lows,
+        closes=closes,
+        volumes=volumes,
+        bar_dv=bar_dv,
+        trade_counts=trade_counts,
+        market_timezone=market_timezone,
+    )
+
+
+def aggregate_symbol_bars(
+    df: pd.DataFrame,
+    *,
+    symbol: str,
+    segments: CalendarMonthSegments | None,
+    target_timeframes: Sequence[SummaryTimeframe] = ("1Hour", "1Day"),
+    market_timezone: str | None = None,
+    week_segments: CalendarMonthSegments | None = None,
+    weeks: Sequence[CalendarWeekSpec] | None = None,
+) -> dict[SummaryTimeframe, pa.Table]:
+    """Aggregate one symbol's UTC raw bars into requested summary timeframes in one pass."""
+    fallback_tz = (
+        segments.market_timezone
+        if segments is not None
+        else (
+            week_segments.market_timezone
+            if week_segments is not None
+            else DEFAULT_MARKET_TIMEZONE
+        )
+    )
+    tz_name = normalize_market_timezone(
+        market_timezone if market_timezone is not None else fallback_tz
+    )
+    normalized_targets: tuple[SummaryTimeframe, ...] = tuple(
+        dict.fromkeys(normalize_summary_timeframe(tf) for tf in target_timeframes)
+    )
+    if not normalized_targets:
+        return {}
+
+    if df.empty:
+        return {tf: empty_bar_summary_table() for tf in normalized_targets}
 
     outputs: dict[SummaryTimeframe, pa.Table] = {}
-    for tf in normalized_targets:
-        spec = get_timeframe_spec(tf)
-        if spec.kind in ("subminute", "intraday"):
-            if spec.bucket_us is None:
-                raise ValueError(f"Missing bucket_us for fixed-width timeframe {tf!r}")
-            bucket_us = spec.bucket_us
-            floor_us = (ts_us // bucket_us) * bucket_us
-            bucket_start_us = np.maximum(floor_us, seg_starts)
-            bucket_end_us = np.minimum(floor_us + bucket_us, seg_ends)
-            outputs[tf] = _aggregate_sorted_groups(
-                symbol=symbol,
-                group_keys=(seg_idx, bucket_start_us, bucket_end_us),
-                seg_idx=seg_idx,
-                bucket_start_us=bucket_start_us,
-                bucket_end_us=bucket_end_us,
-                opens=opens,
-                highs=highs,
-                lows=lows,
-                closes=closes,
-                volumes=volumes,
-                bar_dv=bar_dv,
-                trade_counts=trade_counts,
-                segments=segments,
-                market_timezone=tz_name,
-            )
-        elif spec.kind == "daily":
-            outputs[tf] = _aggregate_sorted_groups(
-                symbol=symbol,
-                group_keys=(seg_idx,),
-                seg_idx=seg_idx,
-                bucket_start_us=seg_starts,
-                bucket_end_us=seg_ends,
-                opens=opens,
-                highs=highs,
-                lows=lows,
-                closes=closes,
-                volumes=volumes,
-                bar_dv=bar_dv,
-                trade_counts=trade_counts,
-                segments=segments,
-                market_timezone=tz_name,
-            )
+
+    non_weekly_targets: list[SummaryTimeframe] = [
+        tf for tf in normalized_targets if get_timeframe_spec(tf).kind != "weekly"
+    ]
+    weekly_requested = any(
+        get_timeframe_spec(tf).kind == "weekly" for tf in normalized_targets
+    )
+
+    if non_weekly_targets:
+        if segments is None:
+            for tf in non_weekly_targets:
+                outputs[tf] = empty_bar_summary_table()
         else:
-            raise ValueError(
-                f"Timeframe {tf!r} (kind={spec.kind!r}) is not supported by fixed-width/daily aggregation."
+            extracted = _extract_segment_arrays(df, symbol=symbol, segments=segments)
+            if extracted is None:
+                for tf in non_weekly_targets:
+                    outputs[tf] = empty_bar_summary_table()
+            else:
+                (
+                    ts_us,
+                    seg_idx,
+                    opens,
+                    highs,
+                    lows,
+                    closes,
+                    volumes,
+                    trade_counts,
+                    bar_dv,
+                ) = extracted
+                seg_starts = segments.seg_starts_us[seg_idx]
+                seg_ends = segments.seg_ends_us[seg_idx]
+                dates_by_row = [segments.seg_dates[int(i)] for i in seg_idx]
+                sessions_by_row = [segments.seg_sessions[int(i)] for i in seg_idx]
+
+                for tf in non_weekly_targets:
+                    spec = get_timeframe_spec(tf)
+                    if spec.kind in ("subminute", "intraday"):
+                        if spec.bucket_us is None:
+                            raise ValueError(
+                                f"Missing bucket_us for fixed-width timeframe {tf!r}"
+                            )
+                        bucket_us = spec.bucket_us
+                        floor_us = (ts_us // bucket_us) * bucket_us
+                        bucket_start_us = np.maximum(floor_us, seg_starts)
+                        bucket_end_us = np.minimum(floor_us + bucket_us, seg_ends)
+                        outputs[tf] = _aggregate_sorted_groups(
+                            symbol=symbol,
+                            group_keys=(seg_idx, bucket_start_us, bucket_end_us),
+                            dates_by_row=dates_by_row,
+                            sessions_by_row=sessions_by_row,
+                            bucket_start_us=bucket_start_us,
+                            bucket_end_us=bucket_end_us,
+                            opens=opens,
+                            highs=highs,
+                            lows=lows,
+                            closes=closes,
+                            volumes=volumes,
+                            bar_dv=bar_dv,
+                            trade_counts=trade_counts,
+                            market_timezone=tz_name,
+                        )
+                    elif spec.kind == "daily":
+                        outputs[tf] = _aggregate_sorted_groups(
+                            symbol=symbol,
+                            group_keys=(seg_idx,),
+                            dates_by_row=dates_by_row,
+                            sessions_by_row=sessions_by_row,
+                            bucket_start_us=seg_starts,
+                            bucket_end_us=seg_ends,
+                            opens=opens,
+                            highs=highs,
+                            lows=lows,
+                            closes=closes,
+                            volumes=volumes,
+                            bar_dv=bar_dv,
+                            trade_counts=trade_counts,
+                            market_timezone=tz_name,
+                        )
+                    elif spec.kind == "monthly":
+                        outputs[tf] = _aggregate_monthly_bars(
+                            symbol=symbol,
+                            seg_idx=seg_idx,
+                            opens=opens,
+                            highs=highs,
+                            lows=lows,
+                            closes=closes,
+                            volumes=volumes,
+                            bar_dv=bar_dv,
+                            trade_counts=trade_counts,
+                            segments=segments,
+                            market_timezone=tz_name,
+                        )
+
+    if weekly_requested:
+        eff_week_segments = week_segments if week_segments is not None else segments
+        if eff_week_segments is None:
+            outputs["1Week"] = empty_bar_summary_table()
+        else:
+            if weeks is None:
+                # Derive weeks directly from segments' unique trading dates when caller did not pass CalendarWeekSpec.
+                unique_dates = sorted(set(eff_week_segments.seg_dates))
+                grouped_w: dict[tuple[int, int], list[datetime.date]] = {}
+                for d in unique_dates:
+                    iso = d.isocalendar()
+                    grouped_w.setdefault((int(iso.year), int(iso.week)), []).append(d)
+                eff_weeks: tuple[CalendarWeekSpec, ...] = tuple(
+                    CalendarWeekSpec(
+                        iso_year=iy,
+                        iso_week=iw,
+                        week_start_date=ds[0],
+                        week_end_date=ds[-1],
+                        trading_dates=tuple(ds),
+                    )
+                    for (iy, iw), ds in sorted(
+                        grouped_w.items(), key=lambda kv: kv[1][0]
+                    )
+                )
+            else:
+                eff_weeks = tuple(weeks)
+            outputs["1Week"] = _aggregate_weekly_bars(
+                df,
+                symbol=symbol,
+                week_segments=eff_week_segments,
+                weeks=eff_weeks,
+                market_timezone=tz_name,
             )
 
     return outputs
@@ -608,22 +961,30 @@ def read_symbol_month_window(
     prev_rec: BarIndexRecord | None,
     next_rec: BarIndexRecord | None,
     segments: CalendarMonthSegments,
+    window_start_utc: datetime.datetime | None = None,
+    window_end_utc: datetime.datetime | None = None,
 ) -> pd.DataFrame:
     """Read UTC raw bars for a symbol covering ``[window_start_utc, window_end_utc)``.
 
-    Peeks into ``prev_rec`` / ``next_rec`` only when the market-local month's UTC window
-    crosses UTC month boundaries.
+    Peeks into ``prev_rec`` / ``next_rec`` only when the requested UTC window crosses
+    UTC month boundaries (including prior-month ``1Week`` spillover).
     """
     month_start_utc, next_month_start_utc = _month_utc_bounds(
         segments.year, segments.month
     )
+    eff_start_utc = (
+        window_start_utc if window_start_utc is not None else segments.window_start_utc
+    )
+    eff_end_utc = (
+        window_end_utc if window_end_utc is not None else segments.window_end_utc
+    )
     frames: list[pd.DataFrame] = []
 
-    if prev_rec is not None and segments.window_start_utc < month_start_utc:
+    if prev_rec is not None and eff_start_utc < month_start_utc:
         prev_df = _read_parquet_slice(
             Path(prev_rec.file_path),
-            min_ts_utc=segments.window_start_utc,
-            max_ts_utc_exclusive=segments.window_end_utc,
+            min_ts_utc=eff_start_utc,
+            max_ts_utc_exclusive=eff_end_utc,
         )
         if prev_df is not None and not prev_df.empty:
             frames.append(prev_df)
@@ -631,17 +992,17 @@ def read_symbol_month_window(
     if primary_rec is not None:
         cur_df = _read_parquet_slice(
             Path(primary_rec.file_path),
-            min_ts_utc=segments.window_start_utc,
-            max_ts_utc_exclusive=segments.window_end_utc,
+            min_ts_utc=eff_start_utc,
+            max_ts_utc_exclusive=eff_end_utc,
         )
         if cur_df is not None and not cur_df.empty:
             frames.append(cur_df)
 
-    if next_rec is not None and segments.window_end_utc > next_month_start_utc:
+    if next_rec is not None and eff_end_utc > next_month_start_utc:
         next_df = _read_parquet_slice(
             Path(next_rec.file_path),
-            min_ts_utc=segments.window_start_utc,
-            max_ts_utc_exclusive=segments.window_end_utc,
+            min_ts_utc=eff_start_utc,
+            max_ts_utc_exclusive=eff_end_utc,
         )
         if next_df is not None and not next_df.empty:
             frames.append(next_df)
@@ -765,7 +1126,20 @@ class MarketBarSummaryBundle:
             context.calendar_days,
             market_timezone=effective_tz,
         )
-        if segments is None:
+        weekly_requested = any(
+            get_timeframe_spec(tf).kind == "weekly" for tf in resolved_targets
+        )
+        week_segments: CalendarMonthSegments | None = None
+        weeks: tuple[CalendarWeekSpec, ...] = ()
+        if weekly_requested:
+            week_segments, weeks = build_calendar_week_segments(
+                context.year,
+                context.month,
+                context.calendar_days,
+                market_timezone=effective_tz,
+            )
+
+        if segments is None and week_segments is None:
             return {
                 tf: SummaryJobOutput(
                     timeframe=tf,
@@ -782,17 +1156,27 @@ class MarketBarSummaryBundle:
                 for tf in resolved_targets
             }
 
+        anchor_segments = segments if segments is not None else week_segments
+        assert anchor_segments is not None
+        read_start_utc = anchor_segments.window_start_utc
+        read_end_utc = anchor_segments.window_end_utc
+        if segments is not None and week_segments is not None:
+            read_start_utc = min(
+                segments.window_start_utc, week_segments.window_start_utc
+            )
+            read_end_utc = max(segments.window_end_utc, week_segments.window_end_utc)
+
         primary_by_sym = {r.symbol: r for r in context.primary_records}
         prev_by_sym = {r.symbol: r for r in context.prev_records}
         next_by_sym = {r.symbol: r for r in context.next_records}
 
         month_start_utc, next_month_start_utc = _month_utc_bounds(
-            segments.year, segments.month
+            context.year, context.month
         )
         all_symbols = set(primary_by_sym.keys())
-        if segments.window_start_utc < month_start_utc:
+        if read_start_utc < month_start_utc:
             all_symbols.update(prev_by_sym.keys())
-        if segments.window_end_utc > next_month_start_utc:
+        if read_end_utc > next_month_start_utc:
             all_symbols.update(next_by_sym.keys())
         sorted_symbols = sorted(all_symbols)
 
@@ -801,7 +1185,9 @@ class MarketBarSummaryBundle:
                 primary_rec=primary_by_sym.get(sym),
                 prev_rec=prev_by_sym.get(sym),
                 next_rec=next_by_sym.get(sym),
-                segments=segments,
+                segments=anchor_segments,
+                window_start_utc=read_start_utc,
+                window_end_utc=read_end_utc,
             )
             return aggregate_symbol_bars(
                 df,
@@ -809,6 +1195,8 @@ class MarketBarSummaryBundle:
                 segments=segments,
                 target_timeframes=resolved_targets,
                 market_timezone=effective_tz,
+                week_segments=week_segments,
+                weeks=weeks if weekly_requested else None,
             )
 
         tables_by_tf: dict[SummaryTimeframe, list[pa.Table]] = {

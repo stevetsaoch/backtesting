@@ -26,6 +26,8 @@ from market_data.summary.bar_aggregator import (
     MarketBarSummaryBundle,
     aggregate_symbol_bars,
     build_calendar_month_segments,
+    build_calendar_month_weeks,
+    build_calendar_week_segments,
     local_month_bounds,
 )
 from market_data.summary.protocol import (
@@ -67,6 +69,11 @@ def _make_cal_day(
 def _et_to_utc(d: datetime.date, h: int, m: int, *, fold: int = 0) -> datetime.datetime:
     dt_et = datetime.datetime(d.year, d.month, d.day, h, m, tzinfo=NY_TZ, fold=fold)
     return dt_et.astimezone(UTC_TZ).replace(tzinfo=None)
+
+
+def _write_raw_1min_parquet(path: Path, rows: Sequence[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pandas(pd.DataFrame(rows), preserve_index=False), path)
 
 
 class _FakeBarIndexRepo:
@@ -586,6 +593,274 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
                 target_timeframes=("1Day",),
                 market_timezone="Mars/Olympus",
             )
+
+    def test_weekly_cross_month_zero_lookahead_and_holiday_and_year_boundary(self) -> None:
+        # Cross-month week: Mon Jan 29 .. Fri Feb 2, 2024 + earlier Jan week (Jan 22..26)
+        cal_days = [
+            _make_cal_day(datetime.date(2024, 1, 22)),
+            _make_cal_day(datetime.date(2024, 1, 26)),
+            _make_cal_day(datetime.date(2024, 1, 29)),
+            _make_cal_day(datetime.date(2024, 1, 30)),
+            _make_cal_day(datetime.date(2024, 1, 31)),
+            _make_cal_day(datetime.date(2024, 2, 1)),
+            _make_cal_day(datetime.date(2024, 2, 2)),
+            _make_cal_day(datetime.date(2024, 2, 5)),
+            _make_cal_day(datetime.date(2024, 2, 9)),
+        ]
+        jan_weeks = build_calendar_month_weeks(2024, 1, cal_days)
+        self.assertEqual(len(jan_weeks), 1)
+        self.assertEqual(jan_weeks[0].week_end_date, datetime.date(2024, 1, 26))
+
+        feb_weeks = build_calendar_month_weeks(2024, 2, cal_days)
+        self.assertEqual(len(feb_weeks), 2)
+        self.assertEqual(feb_weeks[0].week_start_date, datetime.date(2024, 1, 29))
+        self.assertEqual(feb_weeks[0].week_end_date, datetime.date(2024, 2, 2))
+        self.assertEqual(feb_weeks[1].week_end_date, datetime.date(2024, 2, 9))
+
+        # Holiday-shortened week (Good Friday 2024-03-29 closed -> Thu 2024-03-28 ends week)
+        mar_days = [
+            _make_cal_day(datetime.date(2024, 3, 25)),
+            _make_cal_day(datetime.date(2024, 3, 26)),
+            _make_cal_day(datetime.date(2024, 3, 27)),
+            _make_cal_day(datetime.date(2024, 3, 28)),
+            _make_cal_day(datetime.date(2024, 4, 1)),
+        ]
+        mar_weeks = build_calendar_month_weeks(2024, 3, mar_days)
+        self.assertEqual(len(mar_weeks), 1)
+        self.assertEqual(mar_weeks[0].week_end_date, datetime.date(2024, 3, 28))
+
+        # Year-boundary week (Mon Dec 30, 2024 .. Fri Jan 3, 2025 -> owned by 2025-01)
+        yb_days = [
+            _make_cal_day(datetime.date(2024, 12, 30)),
+            _make_cal_day(datetime.date(2024, 12, 31)),
+            _make_cal_day(datetime.date(2025, 1, 2)),
+            _make_cal_day(datetime.date(2025, 1, 3)),
+        ]
+        self.assertEqual(build_calendar_month_weeks(2024, 12, yb_days), ())
+        jan25_weeks = build_calendar_month_weeks(2025, 1, yb_days)
+        self.assertEqual(len(jan25_weeks), 1)
+        self.assertEqual(jan25_weeks[0].week_start_date, datetime.date(2024, 12, 30))
+        self.assertEqual(jan25_weeks[0].week_end_date, datetime.date(2025, 1, 3))
+
+        # Single-pass mixed run (5Min, 1Hour, 1Day, 1Week, 1Month) via MarketBarSummaryBundle
+        with tempfile.TemporaryDirectory() as tmp:
+            raw_dir = Path(tmp) / "raw"
+            jan_path = raw_dir / "AAPL_2024-01.parquet"
+            feb_path = raw_dir / "AAPL_2024-02.parquet"
+            _write_raw_1min_parquet(
+                jan_path,
+                [
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 1, 29), 10, 0),
+                        "open": 100.0,
+                        "high": 105.0,
+                        "low": 99.0,
+                        "close": 104.0,
+                        "volume": 100.0,
+                        "trade_count": 10.0,
+                        "vwap": 102.0,
+                    },
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 1, 31), 15, 0),
+                        "open": 104.0,
+                        "high": 108.0,
+                        "low": 103.0,
+                        "close": 107.0,
+                        "volume": 150.0,
+                        "trade_count": 15.0,
+                        "vwap": 106.0,
+                    },
+                ],
+            )
+            _write_raw_1min_parquet(
+                feb_path,
+                [
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 2, 2), 14, 0),
+                        "open": 107.0,
+                        "high": 112.0,
+                        "low": 106.0,
+                        "close": 110.0,
+                        "volume": 200.0,
+                        "trade_count": 20.0,
+                        "vwap": 109.0,
+                    },
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 2, 9), 11, 0),
+                        "open": 110.0,
+                        "high": 115.0,
+                        "low": 109.0,
+                        "close": 114.0,
+                        "volume": 300.0,
+                        "trade_count": 30.0,
+                        "vwap": 112.0,
+                    },
+                ],
+            )
+            jan_rec = BarIndexRecord(
+                symbol="AAPL",
+                timeframe="1Min",
+                year=2024,
+                month=1,
+                started_at=datetime.datetime(2024, 1, 1),
+                ended_at=datetime.datetime(2024, 2, 1),
+                file_path=str(jan_path),
+                is_audited=True,
+            )
+            feb_rec = BarIndexRecord(
+                symbol="AAPL",
+                timeframe="1Min",
+                year=2024,
+                month=2,
+                started_at=datetime.datetime(2024, 2, 1),
+                ended_at=datetime.datetime(2024, 3, 1),
+                file_path=str(feb_path),
+                is_audited=True,
+            )
+            bundle = MarketBarSummaryBundle(
+                source_timeframe="1Min",
+                target_timeframes=("5Min", "1Hour", "1Day", "1Week", "1Month"),
+                market_timezone="America/New_York",
+            )
+
+            # Jan 2024: 1Week emits ZERO rows for Jan 29-31 (cross-month week belongs to Feb)
+            jan_ctx = MonthSummaryContext(
+                year=2024,
+                month=1,
+                source_timeframe="1Min",
+                primary_records=(jan_rec,),
+                prev_records=(),
+                next_records=(feb_rec,),
+                calendar_days=tuple(cal_days),
+                market_timezone="America/New_York",
+                max_workers=1,
+            )
+            jan_out = bundle.run_month_batch(
+                jan_ctx, ("5Min", "1Hour", "1Day", "1Week", "1Month")
+            )
+            self.assertEqual(jan_out["1Week"].row_count, 0)
+            self.assertEqual(jan_out["1Day"].row_count, 2)
+            self.assertEqual(jan_out["1Month"].row_count, 1)
+
+            # Feb 2024: 1Week peeks into Jan and emits complete week (Jan 29..Feb 2) + (Feb 5..9),
+            # while 1Day / 1Hour / 1Month stay strictly scoped to Feb trading days!
+            feb_ctx = MonthSummaryContext(
+                year=2024,
+                month=2,
+                source_timeframe="1Min",
+                primary_records=(feb_rec,),
+                prev_records=(jan_rec,),
+                next_records=(),
+                calendar_days=tuple(cal_days),
+                market_timezone="America/New_York",
+                max_workers=1,
+            )
+            feb_out = bundle.run_month_batch(
+                feb_ctx, ("5Min", "1Hour", "1Day", "1Week", "1Month")
+            )
+            w_df = feb_out["1Week"].table.to_pandas()
+            self.assertEqual(len(w_df), 2)
+            w0 = w_df.iloc[0]
+            self.assertEqual(w0["date"], datetime.date(2024, 2, 2))
+            self.assertEqual(w0["session"], "rth")
+            self.assertEqual(w0["started_at_local"], pd.Timestamp(2024, 1, 29, 9, 30))
+            self.assertEqual(w0["ended_at_local"], pd.Timestamp(2024, 2, 2, 16, 0))
+            self.assertAlmostEqual(w0["open"], 100.0)
+            self.assertAlmostEqual(w0["high"], 112.0)
+            self.assertAlmostEqual(w0["low"], 99.0)
+            self.assertAlmostEqual(w0["close"], 110.0)
+            self.assertAlmostEqual(w0["volume"], 450.0)
+            self.assertEqual(w0["bar_count"], 3)
+            expected_w0_dv = 100.0 * 102.0 + 150.0 * 106.0 + 200.0 * 109.0
+            self.assertAlmostEqual(w0["dollar_volume"], expected_w0_dv)
+            self.assertAlmostEqual(w0["vwap"], expected_w0_dv / 450.0)
+
+            # 1Day and 1Month in Feb strictly exclude Jan 29-31 bars
+            d_feb = feb_out["1Day"].table.to_pandas()
+            m_feb = feb_out["1Month"].table.to_pandas()
+            self.assertEqual(len(d_feb), 2)
+            self.assertEqual(len(m_feb), 1)
+            self.assertEqual(m_feb.iloc[0]["date"], datetime.date(2024, 2, 9))
+            self.assertAlmostEqual(m_feb.iloc[0]["volume"], d_feb["volume"].sum())
+            self.assertAlmostEqual(
+                m_feb.iloc[0]["dollar_volume"], d_feb["dollar_volume"].sum()
+            )
+            self.assertEqual(m_feb.iloc[0]["bar_count"], int(d_feb["bar_count"].sum()))
+
+    def test_tokyo_weekly_and_monthly_aggregation(self) -> None:
+        # Asia/Tokyo (UTC+9): Mon 2024-02-05 .. Tue 2024-02-06
+        tokyo_days = [
+            MarketCalendarFields(
+                timezone="Asia/Tokyo",
+                date=datetime.date(2024, 2, 5),
+                open=datetime.datetime(2024, 2, 5, 9, 0),
+                close=datetime.datetime(2024, 2, 5, 15, 0),
+                open_utc=datetime.datetime(2024, 2, 5, 0, 0),
+                close_utc=datetime.datetime(2024, 2, 5, 6, 0),
+                session_open=datetime.datetime(2024, 2, 5, 9, 0),
+                session_close=datetime.datetime(2024, 2, 5, 15, 0),
+                session_open_utc=datetime.datetime(2024, 2, 5, 0, 0),
+                session_close_utc=datetime.datetime(2024, 2, 5, 6, 0),
+            ),
+            MarketCalendarFields(
+                timezone="Asia/Tokyo",
+                date=datetime.date(2024, 2, 6),
+                open=datetime.datetime(2024, 2, 6, 9, 0),
+                close=datetime.datetime(2024, 2, 6, 15, 0),
+                open_utc=datetime.datetime(2024, 2, 6, 0, 0),
+                close_utc=datetime.datetime(2024, 2, 6, 6, 0),
+                session_open=datetime.datetime(2024, 2, 6, 9, 0),
+                session_close=datetime.datetime(2024, 2, 6, 15, 0),
+                session_open_utc=datetime.datetime(2024, 2, 6, 0, 0),
+                session_close_utc=datetime.datetime(2024, 2, 6, 6, 0),
+            ),
+        ]
+        m_segs = build_calendar_month_segments(
+            2024, 2, tokyo_days, market_timezone="Asia/Tokyo"
+        )
+        w_segs, weeks = build_calendar_week_segments(
+            2024, 2, tokyo_days, market_timezone="Asia/Tokyo"
+        )
+        assert m_segs is not None and w_segs is not None
+
+        df = pd.DataFrame(
+            [
+                {
+                    "timestamp": datetime.datetime(2024, 2, 5, 1, 0),  # 10:00 JST
+                    "open": 2000.0,
+                    "high": 2050.0,
+                    "low": 1990.0,
+                    "close": 2040.0,
+                    "volume": 50.0,
+                },
+                {
+                    "timestamp": datetime.datetime(2024, 2, 6, 2, 0),  # 11:00 JST
+                    "open": 2040.0,
+                    "high": 2100.0,
+                    "low": 2030.0,
+                    "close": 2090.0,
+                    "volume": 75.0,
+                },
+            ]
+        )
+        out = aggregate_symbol_bars(
+            df,
+            symbol="7203",
+            segments=m_segs,
+            target_timeframes=("1Day", "1Week", "1Month"),
+            market_timezone="Asia/Tokyo",
+            week_segments=w_segs,
+            weeks=weeks,
+        )
+        w_df = out["1Week"].to_pandas()
+        m_df = out["1Month"].to_pandas()
+        self.assertEqual(len(w_df), 1)
+        self.assertEqual(len(m_df), 1)
+        self.assertEqual(w_df.iloc[0]["date"], datetime.date(2024, 2, 6))
+        self.assertEqual(w_df.iloc[0]["started_at_local"], pd.Timestamp(2024, 2, 5, 9, 0))
+        self.assertEqual(w_df.iloc[0]["ended_at_local"], pd.Timestamp(2024, 2, 6, 15, 0))
+        self.assertAlmostEqual(w_df.iloc[0]["volume"], 125.0)
+        self.assertAlmostEqual(m_df.iloc[0]["volume"], 125.0)
 
 
 class TestMarketDataSummaryRunner(unittest.TestCase):
