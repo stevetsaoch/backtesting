@@ -31,6 +31,12 @@ def parse_args() -> argparse.Namespace:
         help="Root directory containing market_data summary Parquet files (1Day/, 1Hour/).",
     )
     parser.add_argument(
+        "--raw-data-dir",
+        type=str,
+        default=None,
+        help="Root directory containing raw market data Parquet files.",
+    )
+    parser.add_argument(
         "--host",
         type=str,
         default="127.0.0.1",
@@ -51,6 +57,7 @@ def main() -> None:
         catalog_override=args.catalog,
         events_dir_override=args.events_dir,
         summary_dir_override=args.summary_dir,
+        raw_data_dir_override=args.raw_data_dir,
     )
     settings.host = args.host
     settings.port = args.port

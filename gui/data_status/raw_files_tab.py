@@ -29,6 +29,7 @@ def build_raw_files_tab(
     *,
     on_open_symbol: Callable[[str], None],
     on_query_change: Callable[[int], Awaitable[None]],
+    on_inspect_file: Callable[[str, str], None] | None = None,
 ) -> RawFilesTabController:
     """Render the Raw Data Files tab with lazy server-side pagination."""
     audit_select: ui.select
@@ -211,6 +212,34 @@ def build_raw_files_tab(
             </q-td>
             """,
         )
+        table.add_slot(
+            "body-cell-inspect",
+            """
+            <q-td :props="props" @click.stop>
+              <q-btn
+                v-if="props.row.file_path"
+                flat dense round size="sm" icon="table_view" color="teal-3"
+                aria-label="Inspect raw parquet file"
+                @click.stop="$parent.$emit('inspect-raw', props.row)"
+              />
+              <span v-else class="text-grey-6">—</span>
+            </q-td>
+            """,
+        )
+
+        def _on_inspect_raw(e: Any) -> None:
+            if on_inspect_file is None:
+                return
+            row_dict = e.args if hasattr(e, "args") else None
+            if not isinstance(row_dict, dict):
+                return
+            file_path = str(row_dict.get("file_path") or "").strip()
+            if not file_path:
+                return
+            title = f"{row_dict.get('symbol') or ''} · {row_dict.get('ym_label') or ''} (Raw)"
+            on_inspect_file(file_path, title)
+
+        table.on("inspect-raw", _on_inspect_raw)
 
         def _on_row_click(e: Any) -> None:
             args = e.args if hasattr(e, "args") else None

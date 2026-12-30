@@ -28,6 +28,7 @@ def build_catalog_files_tab(
     state: DataStatusState,
     *,
     on_query_change: Callable[[int], Awaitable[None]],
+    on_inspect_pair: Callable[[str, str | None, str | None, str], None] | None = None,
 ) -> CatalogFilesTabController:
     """Render the Transformed Catalog Files tab with server-side pagination."""
     status_select: ui.select
@@ -87,6 +88,32 @@ def build_catalog_files_tab(
                 ui.label("No mismatch or error recorded for this file.").classes(
                     "text-caption"
                 ).style("color: var(--text-secondary);")
+
+            raw_p = str(row_dict.get("source_file_path") or "").strip() or None
+            cat_p = str(row_dict.get("catalog_file_path") or "").strip() or None
+            inspect_cb = on_inspect_pair
+            if inspect_cb is not None and (raw_p or cat_p):
+                title = f"{row_dict.get('symbol') or ''} · {row_dict.get('ym_label') or ''}"
+                ui.separator().classes("hairline-divider mt-1")
+                with ui.row().classes("w-full items-center gap-2 wrap"):
+                    raw_btn = ui.button(
+                        "Inspect Raw",
+                        icon="description",
+                        on_click=lambda _e, cb=inspect_cb, t=title, rp=raw_p, cp=cat_p: cb(
+                            t, rp, cp, "raw"
+                        ),
+                    ).props("dense outline no-caps color=secondary").classes("btn-icon-left")
+                    if not raw_p:
+                        raw_btn.disable()
+                    cat_btn = ui.button(
+                        "Inspect Catalog",
+                        icon="storage",
+                        on_click=lambda _e, cb=inspect_cb, t=title, rp=raw_p, cp=cat_p: cb(
+                            t, rp, cp, "catalog"
+                        ),
+                    ).props("dense outline no-caps color=primary").classes("btn-icon-left")
+                    if not cat_p:
+                        cat_btn.disable()
         issue_dialog.open()
 
     with ui.card().classes("viewer-card w-full p-2.5"):

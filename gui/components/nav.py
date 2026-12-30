@@ -8,7 +8,7 @@ from nicegui import ui
 
 from gui.components.plotly_chart import BG_COLOR
 
-RoutePath = Literal["/", "/events", "/summary", "/data"]
+RoutePath = Literal["/", "/events", "/summary", "/data", "/parquet"]
 
 VIEWER_SHARED_CSS = f"""
 <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -342,6 +342,7 @@ def render_top_nav(active_route: RoutePath, title: str) -> None:
                 ("Events", "/events", "Run Events Dashboard page"),
                 ("Summary", "/summary", "Market Data Summary page"),
                 ("Data Status", "/data", "Assets and Data File Status page"),
+                ("Parquet", "/parquet", "Parquet File Viewer page"),
             )
             for label, route, aria in nav_items:
                 cls = "nav-link nav-link-active" if active_route == route else "nav-link"

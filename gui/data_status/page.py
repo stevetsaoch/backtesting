@@ -27,6 +27,7 @@ from gui.data_status.raw_files_tab import build_raw_files_tab
 from gui.data_status.repair_trigger import ACTIVE_REPAIR_JOB, DEFAULT_REPAIR_LOG_PATH
 from gui.data_status.state import DataStatusState
 from gui.data_status.symbol_detail_dialog import SymbolDetailDialog
+from gui.parquet_viewer.panel import ParquetViewerDialog
 from gui.settings import GuiSettings
 
 
@@ -44,7 +45,29 @@ def register_data_status_page(settings: GuiSettings) -> None:
             raw_ctrl.refresh()
             cat_ctrl.refresh()
 
-        symbol_dialog = SymbolDetailDialog(state, on_disk_updated=_refresh_all_tabs)
+        parquet_dialog = ParquetViewerDialog(settings)
+
+        def _inspect_raw_file(file_path: str, title: str) -> None:
+            parquet_dialog.open_file(file_path, title=title)
+
+        def _inspect_pair(
+            title: str,
+            raw_path: str | None,
+            catalog_path: str | None,
+            initial_side: str,
+        ) -> None:
+            parquet_dialog.open_pair(
+                title=title,
+                raw_path=raw_path,
+                catalog_path=catalog_path,
+                initial_side="catalog" if initial_side == "catalog" else "raw",
+            )
+
+        symbol_dialog = SymbolDetailDialog(
+            state,
+            on_disk_updated=_refresh_all_tabs,
+            on_inspect_pair=_inspect_pair,
+        )
 
         def _set_loading(loading: bool) -> None:
             state.is_loading = loading
@@ -610,11 +633,13 @@ def register_data_status_page(settings: GuiSettings) -> None:
                         state,
                         on_open_symbol=symbol_dialog.open_for,
                         on_query_change=load_raw_page,
+                        on_inspect_file=_inspect_raw_file,
                     )
                 with ui.tab_panel("catalog").classes("w-full p-0 flex flex-col gap-2"):
                     cat_ctrl = build_catalog_files_tab(
                         state,
                         on_query_change=load_catalog_page,
+                        on_inspect_pair=_inspect_pair,
                     )
 
             status_label = ui.label("Initializing…").classes(

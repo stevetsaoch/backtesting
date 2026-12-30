@@ -16,6 +16,7 @@ from gui.data_status_page import register_data_status_page
 from gui.discovery import filter_symbols, list_bar_types
 from gui.events_page import register_events_page
 from gui.models import AxisMode, BarTypeRef
+from gui.parquet_page import register_parquet_page
 from gui.settings import GuiSettings
 from gui.summary_page import register_summary_page
 
@@ -385,3 +386,4 @@ def build_ui(settings: GuiSettings) -> None:
     register_events_page(settings)
     register_summary_page(settings)
     register_data_status_page(settings)
+    register_parquet_page(settings)

@@ -25,6 +25,7 @@ _MATRIX_COLUMNS: list[dict[str, Any]] = [
     {"name": "raw_disk_status", "label": "Raw Disk", "field": "raw_disk_status", "align": "left", "sortable": True},
     {"name": "catalog_disk_status", "label": "Catalog Disk", "field": "catalog_disk_status", "align": "left", "sortable": True},
     {"name": "issue", "label": "Issue", "field": "issue", "align": "left", "sortable": False},
+    {"name": "inspect", "label": "Inspect", "field": "ym_label", "align": "center", "sortable": False},
 ]
 
 
@@ -45,9 +46,11 @@ class SymbolDetailDialog:
         state: DataStatusState,
         *,
         on_disk_updated: Callable[[], None],
+        on_inspect_pair: Callable[[str, str | None, str | None, str], None] | None = None,
     ) -> None:
         self._state = state
         self._on_disk_updated = on_disk_updated
+        self._on_inspect_pair = on_inspect_pair
         self._dialog = ui.dialog()
         self._container = ui.column().classes("w-full gap-2")
         with self._dialog:
@@ -173,6 +176,51 @@ class SymbolDetailDialog:
                 </q-td>
                 """,
             )
+            matrix_table.add_slot(
+                "body-cell-inspect",
+                """
+                <q-td :props="props">
+                  <div class="row no-wrap justify-center q-gutter-xs">
+                    <q-btn
+                      v-if="props.row.raw_file_path"
+                      flat dense round size="xs" icon="description" color="light-blue-3"
+                      aria-label="Inspect raw parquet"
+                      @click.stop="$parent.$emit('inspect-month-raw', props.row)"
+                    >
+                      <q-tooltip>Inspect Raw</q-tooltip>
+                    </q-btn>
+                    <q-btn
+                      v-if="props.row.catalog_file_path"
+                      flat dense round size="xs" icon="storage" color="teal-3"
+                      aria-label="Inspect catalog parquet"
+                      @click.stop="$parent.$emit('inspect-month-catalog', props.row)"
+                    >
+                      <q-tooltip>Inspect Catalog</q-tooltip>
+                    </q-btn>
+                    <span v-if="!props.row.raw_file_path && !props.row.catalog_file_path" class="text-grey-6">—</span>
+                  </div>
+                </q-td>
+                """,
+            )
+
+            def _emit_inspect(row_dict: object, initial_side: str) -> None:
+                if self._on_inspect_pair is None or not isinstance(row_dict, dict):
+                    return
+                rp = str(row_dict.get("raw_file_path") or "").strip() or None
+                cp = str(row_dict.get("catalog_file_path") or "").strip() or None
+                if not rp and not cp:
+                    return
+                title = f"{symbol} · {row_dict.get('ym_label') or ''}"
+                self._on_inspect_pair(title, rp, cp, initial_side)
+
+            matrix_table.on(
+                "inspect-month-raw",
+                lambda e: _emit_inspect(e.args if hasattr(e, "args") else None, "raw"),
+            )
+            matrix_table.on(
+                "inspect-month-catalog",
+                lambda e: _emit_inspect(e.args if hasattr(e, "args") else None, "catalog"),
+            )
 
             def _matrix_rows() -> list[dict[str, Any]]:
                 cells = build_symbol_month_matrix(symbol, snap.timeframe, sym_raw, sym_cat)
@@ -187,6 +235,8 @@ class SymbolDetailDialog:
                         "catalog_disk_status": self._state.catalog_disk_status.get(
                             cell.catalog_file_path or "", cell.catalog_disk_status
                         ),
+                        "raw_file_path": cell.raw_file_path or "",
+                        "catalog_file_path": cell.catalog_file_path or "",
                         "issue": cell.error_message or cell.mismatch_reason or "—",
                     }
                     for cell in cells

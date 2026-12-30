@@ -39,6 +39,7 @@ RAW_FILE_COLUMNS: list[dict[str, Any]] = [
     {"name": "transformed_at", "label": "Transformed At", "field": "transformed_at", "align": "left", "sortable": True},
     {"name": "disk_status", "label": "Disk", "field": "disk_status", "align": "left", "sortable": True},
     {"name": "file_path", "label": "File Path", "field": "file_path", "align": "left", "sortable": False},
+    {"name": "inspect", "label": "Inspect", "field": "file_path", "align": "center", "sortable": False},
 ]
 
 CATALOG_FILE_COLUMNS: list[dict[str, Any]] = [
