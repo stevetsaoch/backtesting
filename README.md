@@ -47,6 +47,10 @@ python -m market_data.corporate_actions.manager --full-backfill
 python transform_data.py
 python transform_data.py --symbols AAPL MSFT --force
 
+# 8b. Recover failed/missing_raw error files (targeted audit -> transform)
+python repair_errors.py --dry-run
+python repair_errors.py --timeframe 1Min --bg --log-file logs/repair_errors.log
+
 # 9. Build incremental monthly ET bar summaries (1Hour and 1Day Parquet)
 python -m market_data.summary.runner --workers 4
 python -m market_data.summary.runner --start-ym 2024-01 --end-ym 2024-12 --jobs 1Day

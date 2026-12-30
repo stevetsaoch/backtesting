@@ -40,7 +40,8 @@ flowchart TD
 | `transform_data.py` | Thin CLI shim delegating to `market_data.transformer.runner:main` | None |
 | `market_data/transformer/runner.py` | Multi-threaded orchestration, incremental skip logic, background launch, CLI parser | `RawBarIndexReader`, `NautilusBarIndexStore`, `CatalogTransformRunner`, `run_catalog_transform()`, `launch_transform_background()`, `main()` |
 | `market_data/transformer/transformer.py` | Timeframe parsing, Nautilus `Equity`/`BarType` builders, Parquet→`Bar` conversion, interval file discovery, summary comparison | `MonthTransformOutcome`, `CatalogDataTransformer`, `resolve_bar_spec()`, `build_bar_type()`, `build_equity_instrument()`, `prepare_bars_df()`, `expected_bar_summary()`, `inspect_catalog_files()`, `compare_bar_summaries()` |
-| `market_data/transformer/repository.py` | Parameterized Postgres CRUD for `market_data.nautilus_bar_index` | `NautilusBarIndexRepository` (`get_by_symbol()`, `get_by_symbols()`, `upsert()`) |
+| `market_data/transformer/repository.py` | Parameterized Postgres CRUD for `market_data.nautilus_bar_index` | `NautilusBarIndexRepository` (`get_by_symbol()`, `get_by_symbols()`, `get_error_records()`, `upsert()`) |
+| `market_data/repair.py` / `repair_errors.py` | Targeted error recovery orchestrator and CLI chaining `get_error_records()` → `BarDataAuditor.audit_target_months()` → `CatalogTransformRunner.transform_target_months()` | `run_error_repair()`, `launch_repair_background()`, `group_error_records()`, `is_spanning_catalog_error()`, `main()` |
 | `market_data/catalog_codec.py` | Shared fast interval-filename parser and vectorized Arrow `fixed_size_binary[16]` decoder used by readers | `FIXED_POINT_SCALE`, `parse_iso_ns()`, `parse_interval_filename()`, `decode_fixed128_column()` |
 
 ---

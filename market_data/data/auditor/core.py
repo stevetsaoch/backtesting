@@ -3,7 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import datetime
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 import pandas as pd
@@ -637,6 +637,206 @@ class BarDataAuditor:
                             "[{}/{}] Failed auditing {}: {}",
                             completed,
                             len(pending_symbols),
+                            sym,
+                            exc,
+                        )
+                        summary.symbols_failed += 1
+                        summary.failed_symbols.append(sym)
+
+        return summary
+
+    def audit_target_months(
+        self,
+        target_months: Mapping[str, Collection[tuple[int, int]]],
+        *,
+        timeframe: str | TimeFrame | None = None,
+        feed: str | DataFeed | None = None,
+        adjustment: str | Adjustment | None = None,
+        asof: str | None = _UNSET,
+        max_workers: int | None = None,
+    ) -> DataAuditSummary:
+        """Audit/re-download only the exact targeted (symbol, year, month) pairs.
+
+        Bypasses symbol-level freshness_hours and is_inactive_complete checks, as well as
+        month-level is_audited and audit_every_n skips, while preserving half-open
+        ``[month_start, month_end)`` boundary semantics and leaving unrelated healthy
+        months and ``symbol_audit_state`` untouched.
+        """
+        tf = parse_timeframe(timeframe if timeframe is not None else self._cfg.timeframe)
+        tf_str = str(tf)
+        feed_enum = parse_feed(feed if feed is not None else self._cfg.feed)
+        adj_enum = parse_adjustment(
+            adjustment if adjustment is not None else self._cfg.adjustment
+        )
+        effective_asof = self._cfg.asof if asof is _UNSET else parse_asof(asof)
+        workers = max(1, max_workers if max_workers is not None else self._cfg.max_workers)
+
+        normalized: dict[str, list[tuple[int, int]]] = {}
+        for sym, yms in target_months.items():
+            unique_yms = sorted(set(yms))
+            if unique_yms:
+                normalized[sym] = unique_yms
+
+        target_symbols = sorted(normalized.keys())
+        summary = DataAuditSummary(
+            timeframe=tf_str,
+            symbols_total=len(target_symbols),
+        )
+        if not target_symbols:
+            return summary
+
+        now_utc = self._now_fn()
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
+        end_cap_utc = now_utc - datetime.timedelta(minutes=self._cfg.sip_delay_minutes)
+
+        total_months = sum(len(v) for v in normalized.values())
+        logger.info(
+            "Starting targeted month audit: timeframe={}, symbols={}, months={}, workers={}",
+            tf_str,
+            len(target_symbols),
+            total_months,
+            workers,
+        )
+
+        def _audit_symbol_months(sym: str) -> SymbolAuditResult:
+            sym_res = SymbolAuditResult(symbol=sym, timeframe=tf_str)
+            symbol_tf_dir = self._root_directory / sym / tf_str
+            symbol_tf_dir.mkdir(parents=True, exist_ok=True)
+            existing_by_ym = scan_existing_month_files(symbol_tf_dir)
+
+            for year, month in normalized[sym]:
+                month_start, month_end = month_bounds_utc(year, month)
+                fetch_end = min(month_end, end_cap_utc)
+                if fetch_end <= month_start:
+                    continue
+
+                canonical_path = symbol_tf_dir / canonical_filename(year, month)
+                existing_files = existing_by_ym.get((year, month), [])
+                if not canonical_path.is_file():
+                    downloaded = self._download_and_index_month(
+                        symbol=sym,
+                        tf=tf,
+                        tf_str=tf_str,
+                        year=year,
+                        month=month,
+                        month_start=month_start,
+                        month_end=month_end,
+                        fetch_end=fetch_end,
+                        canonical_path=canonical_path,
+                        existing_files=existing_files,
+                        feed_enum=feed_enum,
+                        adj_enum=adj_enum,
+                        effective_asof=effective_asof,
+                    )
+                    if downloaded:
+                        sym_res.downloaded += 1
+                    else:
+                        logger.warning(
+                            "Targeted audit returned empty bars for missing raw {} {} {:04d}-{:02d}",
+                            sym,
+                            tf_str,
+                            year,
+                            month,
+                        )
+                    continue
+
+                remote_df = self._fetch_month_bars(
+                    symbol=sym,
+                    month_start=month_start,
+                    month_end=month_end,
+                    fetch_end=fetch_end,
+                    timeframe=tf,
+                    feed_enum=feed_enum,
+                    adj_enum=adj_enum,
+                    effective_asof=effective_asof,
+                )
+                if remote_df.empty:
+                    logger.warning(
+                        "Targeted audit returned empty bars for {} {} {:04d}-{:02d}; keeping existing local file",
+                        sym,
+                        tf_str,
+                        year,
+                        month,
+                    )
+                    continue
+
+                local_df = pd.read_parquet(canonical_path)
+                is_match, reason = bars_match_first_and_last(local_df, remote_df)
+                if not is_match:
+                    logger.warning(
+                        "Targeted audit mismatch for {} {} {:04d}-{:02d} ({}); replacing local file",
+                        sym,
+                        tf_str,
+                        year,
+                        month,
+                        reason,
+                    )
+                    _write_parquet_atomic(remote_df, canonical_path)
+                    sym_res.replaced_on_mismatch += 1
+
+                ts_now = self._local_now_fn()
+                self._bar_index_repo.upsert_audited(
+                    symbol=sym,
+                    timeframe=tf_str,
+                    year=year,
+                    month=month,
+                    started_at=_to_naive_utc(month_start),
+                    ended_at=_to_naive_utc(month_end),
+                    file_path=str(canonical_path),
+                    checked_at=ts_now,
+                    audited_at=ts_now,
+                )
+                sym_res.audited += 1
+
+            return sym_res
+
+        def _record(idx: int, sym: str, sym_res: SymbolAuditResult) -> None:
+            summary.symbols_processed += 1
+            summary.files_audited += sym_res.audited
+            summary.files_downloaded += sym_res.downloaded
+            summary.files_replaced_on_mismatch += sym_res.replaced_on_mismatch
+            logger.info(
+                "[{}/{}] {} targeted audit done: downloaded={}, audited={}, replaced={}",
+                idx,
+                len(target_symbols),
+                sym,
+                sym_res.downloaded,
+                sym_res.audited,
+                sym_res.replaced_on_mismatch,
+            )
+
+        if workers == 1 or len(target_symbols) <= 1:
+            for idx, sym in enumerate(target_symbols, start=1):
+                try:
+                    _record(idx, sym, _audit_symbol_months(sym))
+                except Exception as exc:
+                    logger.error(
+                        "[{}/{}] Failed targeted audit for {}: {}",
+                        idx,
+                        len(target_symbols),
+                        sym,
+                        exc,
+                    )
+                    summary.symbols_failed += 1
+                    summary.failed_symbols.append(sym)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool_exec:
+                future_to_sym = {
+                    pool_exec.submit(_audit_symbol_months, sym): sym
+                    for sym in target_symbols
+                }
+                completed = 0
+                for fut in concurrent.futures.as_completed(future_to_sym):
+                    completed += 1
+                    sym = future_to_sym[fut]
+                    try:
+                        _record(completed, sym, fut.result())
+                    except Exception as exc:
+                        logger.error(
+                            "[{}/{}] Failed targeted audit for {}: {}",
+                            completed,
+                            len(target_symbols),
                             sym,
                             exc,
                         )

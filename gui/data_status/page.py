@@ -24,6 +24,7 @@ from gui.data_status.loader import (
     verify_paths_on_disk,
 )
 from gui.data_status.raw_files_tab import build_raw_files_tab
+from gui.data_status.repair_trigger import ACTIVE_REPAIR_JOB, DEFAULT_REPAIR_LOG_PATH
 from gui.data_status.state import DataStatusState
 from gui.data_status.symbol_detail_dialog import SymbolDetailDialog
 from gui.settings import GuiSettings
@@ -53,6 +54,56 @@ def register_data_status_page(settings: GuiSettings) -> None:
             else:
                 refresh_btn.enable()
                 loading_spinner.set_visibility(False)
+            _sync_repair_button()
+
+        def _sync_repair_button() -> None:
+            snap = state.snapshot
+            db_live = snap is not None and snap.source == "postgres_live"
+            err_count = snap.summary.error_files if snap is not None else 0
+            if ACTIVE_REPAIR_JOB.can_launch(error_count=err_count, db_live=db_live):
+                repair_btn.enable()
+            else:
+                repair_btn.disable()
+
+            if ACTIVE_REPAIR_JOB.is_running():
+                repair_btn.props('label="Repairing…"')
+            else:
+                repair_btn.props('label="Repair Errors"')
+
+        def _poll_repair_status() -> None:
+            if ACTIVE_REPAIR_JOB.is_running():
+                _sync_repair_button()
+                return
+            repair_poll_timer.deactivate()
+            _sync_repair_button()
+            msg = ACTIVE_REPAIR_JOB.status_message()
+            if msg:
+                status_label.set_text(msg)
+                ui.notify(msg, type="info")
+
+        def trigger_error_repair() -> None:
+            snap = state.snapshot
+            db_live = snap is not None and snap.source == "postgres_live"
+            err_count = snap.summary.error_files if snap is not None else 0
+            try:
+                launched, msg = ACTIVE_REPAIR_JOB.launch(
+                    error_count=err_count,
+                    db_live=db_live,
+                    timeframe=state.timeframe,
+                    log_path=DEFAULT_REPAIR_LOG_PATH,
+                )
+            except Exception as exc:
+                logger.exception("Failed launching background error repair")
+                status_label.set_text(f"Repair launch failed: {exc}")
+                ui.notify(f"Failed to launch repair: {exc}", type="negative")
+                _sync_repair_button()
+                return
+
+            status_label.set_text(msg)
+            ui.notify(msg, type="positive" if launched else "warning")
+            _sync_repair_button()
+            if launched:
+                repair_poll_timer.activate()
 
         def _render_source_pill() -> None:
             source_pill_box.clear()
@@ -359,7 +410,12 @@ def register_data_status_page(settings: GuiSettings) -> None:
                     await load_raw_page(0)
 
                 ms = (time.perf_counter() - t0) * 1000.0
-                status_label.set_text(f"{snap.status_message} ({ms:.0f} ms)")
+                active_repair_msg = ACTIVE_REPAIR_JOB.status_message()
+                if ACTIVE_REPAIR_JOB.is_running() and active_repair_msg:
+                    status_label.set_text(f"{snap.status_message} ({ms:.0f} ms) · {active_repair_msg}")
+                    repair_poll_timer.activate()
+                else:
+                    status_label.set_text(f"{snap.status_message} ({ms:.0f} ms)")
             except Exception as exc:
                 if gen != state.load_generation:
                     return
@@ -501,6 +557,17 @@ def register_data_status_page(settings: GuiSettings) -> None:
                         .classes("btn-icon-left")
                     )
 
+                    repair_btn = (
+                        ui.button(
+                            "Repair Errors",
+                            icon="build",
+                            on_click=trigger_error_repair,
+                        )
+                        .props("dense outline no-caps color=negative")
+                        .classes("btn-icon-left")
+                    )
+                    repair_btn.disable()
+
                     refresh_btn = (
                         ui.button(
                             "Refresh",
@@ -554,4 +621,5 @@ def register_data_status_page(settings: GuiSettings) -> None:
                 "text-caption font-mono"
             ).style("color: var(--text-muted);")
 
+        repair_poll_timer = ui.timer(3.0, _poll_repair_status, active=False)
         ui.timer(0.1, refresh_snapshot, once=True)

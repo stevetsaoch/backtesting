@@ -17,6 +17,13 @@ Entrypoints: `audit_data.py` and `python -m market_data.data.auditor`. The imple
 
 Monthly raw Parquet files follow the half-open UTC interval `[month_start, month_end)` (for example, `2025-12` covers `[2025-12-01T00:00:00Z, 2026-01-01T00:00:00Z)`). Because Alpaca's `StockBarsRequest` treats `end` as inclusive, `BarDataAuditor._fetch_month_bars()` subtracts `1µs` from `month_end` when fetching through the end of a month (leaving `end_cap_utc` untouched for the current in-progress month) and applies `filter_bars_to_window()` to the returned DataFrame for both downloads and audit comparisons. Existing local Parquets are compared without filtering so stray boundary bars (e.g. a duplicate `2026-01-01T00:00:00Z` bar in `2025-12`) trigger a mismatch and are atomically rewritten cleanly.
 
+## Targeted month repair (`audit_target_months()`)
+
+`BarDataAuditor.audit_target_months(target_months, timeframe=...)` (used by `repair_errors.py` / `market_data/repair.py`) audits or re-downloads only the exact targeted `(symbol, year, month)` pairs:
+- Bypasses symbol-level `freshness_hours` and `is_inactive_complete` checks, as well as month-level `is_audited` and `audit_every_n` skips.
+- Re-downloads missing canonical Parquet files (`missing_raw`), compares/replaces mismatched local files, and upserts `market_data.bar_index`.
+- Preserves the `[month_start, month_end)` half-open boundary contract and leaves unrelated healthy months and `symbol_audit_state` untouched.
+
 ## Audit and update decision tree
 
 ```mermaid

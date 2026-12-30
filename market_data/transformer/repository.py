@@ -17,6 +17,11 @@ _VALID_STATUSES: tuple[NautilusTransformStatus, ...] = (
     "missing_raw",
 )
 
+_ERROR_STATUSES: tuple[NautilusTransformStatus, ...] = (
+    "failed",
+    "missing_raw",
+)
+
 
 def _as_int(value: object, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
@@ -145,6 +150,61 @@ class NautilusBarIndexRepository:
             rec = self._row_to_record(r)
             out[(rec.symbol, rec.bar_type, rec.year, rec.month)] = rec
         return out
+
+    def get_error_records(
+        self,
+        *,
+        timeframe: str | None = None,
+        venue: str | None = None,
+        symbols: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> list[NautilusBarIndexRecord]:
+        """Return nautilus_bar_index rows with status IN ('failed', 'missing_raw')."""
+        if symbols is not None and len(symbols) == 0:
+            return []
+        if limit is not None:
+            if limit < 0:
+                raise ValueError(f"limit must be >= 0, got {limit}")
+            if limit == 0:
+                return []
+
+        conditions: list[psycopg_sql.SQL] = [psycopg_sql.SQL("status = ANY(%s)")]
+        params: list[object] = [list(_ERROR_STATUSES)]
+        if timeframe is not None:
+            conditions.append(psycopg_sql.SQL("timeframe = %s"))
+            params.append(timeframe)
+        if venue is not None:
+            conditions.append(psycopg_sql.SQL("venue = %s"))
+            params.append(venue.upper())
+        if symbols is not None:
+            conditions.append(psycopg_sql.SQL("symbol = ANY(%s)"))
+            params.append(list(symbols))
+
+        query_parts: list[psycopg_sql.Composable] = [
+            psycopg_sql.SQL(
+                """
+                SELECT
+                    symbol, timeframe, venue, bar_type, year, month, status,
+                    source_file_path, source_audited_at, catalog_file_path,
+                    raw_bar_count, raw_first_bar_at, raw_last_bar_at,
+                    catalog_bar_count, catalog_first_bar_at, catalog_last_bar_at,
+                    mismatch_reason, error_message,
+                    audited_at, transformed_at, updated_at
+                FROM market_data.nautilus_bar_index
+                WHERE {where_clause}
+                ORDER BY timeframe, venue, symbol, year, month
+                """
+            ).format(where_clause=psycopg_sql.SQL(" AND ").join(conditions))
+        ]
+        if limit is not None:
+            query_parts.append(psycopg_sql.SQL("LIMIT %s"))
+            params.append(limit)
+
+        query = psycopg_sql.SQL(" ").join(query_parts)
+        with self._db.connection() as conn:
+            rows = conn.execute(query, params).fetchall()
+
+        return [self._row_to_record(r) for r in rows]
 
     def upsert(self, record: NautilusBarIndexRecord) -> None:
         updated_at = _to_naive_utc(record.updated_at) or datetime.datetime.now(

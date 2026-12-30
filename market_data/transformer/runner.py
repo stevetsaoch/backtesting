@@ -6,7 +6,7 @@ import datetime
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol
 
@@ -334,6 +334,161 @@ class CatalogTransformRunner:
                         )
                         summary.symbols_with_errors += 1
                         summary.months_failed += len(by_symbol[sym])
+                        summary.failed_items.append(err)
+
+        return summary
+
+    def transform_target_months(
+        self,
+        target_months: Mapping[str, Collection[tuple[int, int]]],
+        *,
+        timeframe: str = "1Min",
+        max_workers: int = 4,
+        force: bool = True,
+        dry_run: bool = False,
+    ) -> CatalogTransformSummary:
+        """Transform/audit only the exact targeted (symbol, year, month) pairs."""
+        normalized: dict[str, list[tuple[int, int]]] = {}
+        for sym, yms in target_months.items():
+            unique_yms = sorted(set(yms))
+            if unique_yms:
+                normalized[sym] = unique_yms
+
+        target_symbols = sorted(normalized.keys())
+        total_months = sum(len(v) for v in normalized.values())
+        summary = CatalogTransformSummary(
+            catalog_path=str(self._catalog_path),
+            venue=self._venue,
+            timeframe=timeframe,
+            dry_run=dry_run,
+            symbols_total=len(target_symbols),
+            months_total=total_months,
+        )
+        if not target_symbols:
+            return summary
+
+        audited_rows = self._bar_index_repo.get_audited(
+            timeframe=timeframe,
+            symbols=target_symbols,
+        )
+        indexed_by_key: dict[tuple[str, int, int], BarIndexRecord] = {
+            (r.symbol, r.year, r.month): r for r in audited_rows
+        }
+
+        by_symbol: dict[str, list[BarIndexRecord]] = {}
+        missing_by_symbol: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        for sym in target_symbols:
+            matched: list[BarIndexRecord] = []
+            for year, month in normalized[sym]:
+                rec = indexed_by_key.get((sym, year, month))
+                if rec is not None:
+                    matched.append(rec)
+                else:
+                    missing_by_symbol[sym].append((year, month))
+            if matched:
+                by_symbol[sym] = matched
+
+        logger.info(
+            "Starting targeted Nautilus catalog transform (dry_run={}, force={}, venue={}, timeframe={}, symbols={}, months={}, missing_audited_index={})",
+            dry_run,
+            force,
+            self._venue,
+            timeframe,
+            len(target_symbols),
+            total_months,
+            sum(len(v) for v in missing_by_symbol.values()),
+        )
+
+        workers = max(1, max_workers)
+
+        def _record_missing_index(sym: str) -> None:
+            for year, month in missing_by_symbol.get(sym, ()):
+                err = f"{sym} {year:04d}-{month:02d}: No audited raw bar_index record found"
+                logger.warning("{}", err)
+                summary.months_missing_raw += 1
+                summary.failed_items.append(err)
+
+        def _process(sym: str) -> SymbolTransformResult | None:
+            recs = by_symbol.get(sym)
+            if not recs:
+                return None
+            return self.transform_symbol(
+                sym,
+                timeframe,
+                recs,
+                force=force,
+                dry_run=dry_run,
+            )
+
+        def _record(idx: int, sym: str, sym_res: SymbolTransformResult | None) -> None:
+            summary.symbols_processed += 1
+            missing_cnt = len(missing_by_symbol.get(sym, ()))
+            _record_missing_index(sym)
+            if sym_res is None:
+                if missing_cnt > 0:
+                    summary.symbols_with_errors += 1
+                return
+            summary.months_transformed += sym_res.transformed
+            summary.months_audited_match += sym_res.audited_match
+            summary.months_replaced += sym_res.replaced
+            summary.months_skipped_up_to_date += sym_res.skipped_up_to_date
+            summary.months_skipped_empty += sym_res.skipped_empty
+            summary.months_missing_raw += sym_res.missing_raw
+            summary.months_failed += sym_res.failed
+            if sym_res.failed > 0 or missing_cnt > 0:
+                summary.symbols_with_errors += 1
+                summary.failed_items.extend(sym_res.errors)
+            logger.info(
+                "[{}/{}] {} targeted transform done: transformed={}, audited_match={}, replaced={}, empty={}, missing_raw={}, failed={}",
+                idx,
+                len(target_symbols),
+                sym,
+                sym_res.transformed,
+                sym_res.audited_match,
+                sym_res.replaced,
+                sym_res.skipped_empty,
+                sym_res.missing_raw,
+                sym_res.failed,
+            )
+
+        if workers == 1 or len(target_symbols) <= 1:
+            for idx, sym in enumerate(target_symbols, start=1):
+                try:
+                    _record(idx, sym, _process(sym))
+                except Exception as exc:
+                    err = f"{sym}: {type(exc).__name__}: {exc}"
+                    logger.error(
+                        "[{}/{}] Failed targeted transform for {}: {}",
+                        idx,
+                        len(target_symbols),
+                        sym,
+                        err,
+                    )
+                    summary.symbols_with_errors += 1
+                    summary.months_failed += len(normalized[sym])
+                    summary.failed_items.append(err)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool_exec:
+                future_to_sym = {
+                    pool_exec.submit(_process, sym): sym for sym in target_symbols
+                }
+                completed = 0
+                for fut in concurrent.futures.as_completed(future_to_sym):
+                    completed += 1
+                    sym = future_to_sym[fut]
+                    try:
+                        _record(completed, sym, fut.result())
+                    except Exception as exc:
+                        err = f"{sym}: {type(exc).__name__}: {exc}"
+                        logger.error(
+                            "[{}/{}] Failed targeted transform for {}: {}",
+                            completed,
+                            len(target_symbols),
+                            sym,
+                            err,
+                        )
+                        summary.symbols_with_errors += 1
+                        summary.months_failed += len(normalized[sym])
                         summary.failed_items.append(err)
 
         return summary

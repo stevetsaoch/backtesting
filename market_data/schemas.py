@@ -222,6 +222,36 @@ class CatalogTransformSummary(BaseModel):
     failed_items: list[str] = Field(default_factory=list)
 
 
+class RepairTargetGroupResult(BaseModel):
+    timeframe: str
+    venue: str
+    targeted_months: int = 0
+    targeted_symbols: int = 0
+    audit_summary: DataAuditSummary | None = None
+    transform_summary: CatalogTransformSummary | None = None
+    remaining_failed: list[str] = Field(default_factory=list)
+    spanning_catalog_items: list[str] = Field(default_factory=list)
+
+
+class RepairErrorsSummary(BaseModel):
+    dry_run: bool = False
+    targeted_count: int = 0
+    targeted_symbols: int = 0
+    groups: list[RepairTargetGroupResult] = Field(default_factory=list)
+    audit_files_downloaded: int = 0
+    audit_files_audited: int = 0
+    audit_files_replaced: int = 0
+    audit_symbols_failed: int = 0
+    transform_months_transformed: int = 0
+    transform_months_audited_match: int = 0
+    transform_months_replaced: int = 0
+    transform_months_skipped_empty: int = 0
+    transform_months_missing_raw: int = 0
+    transform_months_failed: int = 0
+    remaining_failed: list[str] = Field(default_factory=list)
+    spanning_catalog_items: list[str] = Field(default_factory=list)
+
+
 class IndexFields(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
     year: str
