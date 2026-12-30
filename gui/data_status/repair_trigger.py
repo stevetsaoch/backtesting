@@ -3,21 +3,40 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from market_data.repair import launch_repair_background
+from market_data.repair import launch_repair_process
 
 DEFAULT_REPAIR_LOG_PATH = Path("logs/repair_errors.log")
 
 LaunchRepairFn = Callable[[Sequence[str], Path], int]
+LaunchRepairProcessFn = Callable[[Sequence[str], Path], subprocess.Popen[bytes]]
 PidAliveFn = Callable[[int], bool]
 
 
+def _is_zombie_pid(pid: int) -> bool:
+    """Return True if ``pid`` is a POSIX zombie (defunct) process."""
+    if os.name == "nt":
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    stat = out.strip()
+    return not stat or stat.startswith("Z")
+
+
 def is_process_running(pid: int | None) -> bool:
-    """Return True if a local OS process with ``pid`` appears to be running."""
+    """Return True if a local non-zombie OS process with ``pid`` appears to be running."""
     if pid is None or pid <= 0:
         return False
     try:
@@ -25,10 +44,10 @@ def is_process_running(pid: int | None) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return not _is_zombie_pid(pid)
     except OSError:
         return False
-    return True
+    return not _is_zombie_pid(pid)
 
 
 def build_repair_args(*, timeframe: str | None = None) -> list[str]:
@@ -40,16 +59,24 @@ def build_repair_args(*, timeframe: str | None = None) -> list[str]:
 
 
 class RepairJobState:
-    """Tracks the currently launched background repair PID and prevents duplicate runs."""
+    """Tracks the currently launched background repair process and prevents duplicate runs."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
         self.pid: int | None = None
         self.log_path: str | None = None
         self.timeframe: str | None = None
         self.started_at: float | None = None
 
     def _clear_if_exited_locked(self, pid_alive_fn: PidAliveFn) -> bool:
+        if self._proc is not None:
+            # poll() both detects exit accurately and reaps zombie children.
+            if self._proc.poll() is None:
+                return True
+            self._proc = None
+            self.pid = None
+            return False
         if self.pid is None:
             return False
         if pid_alive_fn(self.pid):
@@ -95,7 +122,8 @@ class RepairJobState:
         db_live: bool,
         timeframe: str | None = None,
         log_path: Path = DEFAULT_REPAIR_LOG_PATH,
-        launch_fn: LaunchRepairFn = launch_repair_background,
+        launch_fn: LaunchRepairFn | None = None,
+        popen_fn: LaunchRepairProcessFn = launch_repair_process,
         pid_alive_fn: PidAliveFn = is_process_running,
         now_fn: Callable[[], float] = time.time,
     ) -> tuple[bool, str]:
@@ -118,7 +146,13 @@ class RepairJobState:
                 )
 
             extra_args = build_repair_args(timeframe=timeframe)
-            pid = launch_fn(extra_args, log_path)
+            if launch_fn is not None:
+                self._proc = None
+                pid = launch_fn(extra_args, log_path)
+            else:
+                proc = popen_fn(extra_args, log_path)
+                self._proc = proc
+                pid = proc.pid
             self.pid = pid
             self.log_path = str(log_path)
             self.timeframe = timeframe.strip() if timeframe else None

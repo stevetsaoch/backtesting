@@ -787,8 +787,56 @@ class TestDataStatusRepairTrigger(unittest.TestCase):
         self.assertFalse(is_process_running(-5))
         with patch("os.kill", side_effect=ProcessLookupError):
             self.assertFalse(is_process_running(123456))
-        with patch("os.kill", side_effect=PermissionError):
+        with (
+            patch("os.kill", return_value=None),
+            patch("subprocess.check_output", return_value="Z\n"),
+        ):
+            self.assertFalse(is_process_running(123456))
+        with (
+            patch("os.kill", return_value=None),
+            patch("subprocess.check_output", return_value="S+\n"),
+        ):
             self.assertTrue(is_process_running(123456))
+        with (
+            patch("os.kill", side_effect=PermissionError),
+            patch("subprocess.check_output", return_value="R\n"),
+        ):
+            self.assertTrue(is_process_running(123456))
+
+    def test_popen_handle_is_polled_and_reaped_on_exit(self) -> None:
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 7777
+                self.poll_calls = 0
+                self.returncode: int | None = None
+
+            def poll(self) -> int | None:
+                self.poll_calls += 1
+                return self.returncode
+
+        fake_proc = _FakeProc()
+        state = RepairJobState()
+        ok, msg = state.launch(
+            error_count=3,
+            db_live=True,
+            timeframe="1Min",
+            log_path=Path("logs/repair_errors.log"),
+            popen_fn=lambda args, log_path: fake_proc,  # type: ignore[arg-type,return-value]
+        )
+        self.assertTrue(ok)
+        self.assertIn("7777", msg)
+        # Running while poll() returns None (even if os.kill/ps were not called)
+        self.assertTrue(state.is_running(pid_alive_fn=lambda _: False))
+        self.assertEqual(fake_proc.poll_calls, 1)
+        # Once process exits, poll() reaps it and clears pid/_proc
+        fake_proc.returncode = 0
+        self.assertFalse(state.is_running(pid_alive_fn=lambda _: True))
+        self.assertEqual(fake_proc.poll_calls, 2)
+        self.assertIsNone(state.pid)
+        done_msg = state.status_message()
+        self.assertIsNotNone(done_msg)
+        assert done_msg is not None
+        self.assertIn("finished", done_msg)
 
 
 if __name__ == "__main__":

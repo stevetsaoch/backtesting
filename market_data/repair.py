@@ -76,11 +76,15 @@ def group_error_records(
     }
 
 
-def launch_repair_background(
+def launch_repair_process(
     extra_args: Sequence[str] = (),
     log_path: Path = Path("logs/repair_errors.log"),
-) -> int:
-    """Spawn `python -m market_data.repair` detached in the background."""
+) -> subprocess.Popen[bytes]:
+    """Spawn `python -m market_data.repair` detached and return its Popen handle.
+
+    Long-lived callers (such as the /data GUI) should retain the handle and call
+    ``poll()`` so exited child processes are reaped instead of becoming zombies.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-m", "market_data.repair", *extra_args]
     with open(log_path, "a", encoding="utf-8") as log_file:
@@ -96,7 +100,15 @@ def launch_repair_background(
         log_path,
         list(extra_args),
     )
-    return proc.pid
+    return proc
+
+
+def launch_repair_background(
+    extra_args: Sequence[str] = (),
+    log_path: Path = Path("logs/repair_errors.log"),
+) -> int:
+    """Spawn `python -m market_data.repair` detached in the background."""
+    return launch_repair_process(extra_args=extra_args, log_path=log_path).pid
 
 
 def _strip_background_args(raw_argv: Sequence[str]) -> list[str]:
