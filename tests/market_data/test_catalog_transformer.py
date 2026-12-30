@@ -556,6 +556,81 @@ class CatalogTransformPipelineTest(unittest.TestCase):
             self.assertEqual(s2.months_audited_match, 2)
             self.assertEqual(s2.months_failed, 0)
 
+    def test_stray_month_end_bar_dropped_without_colliding_with_next_month(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_path = root / "catalog"
+            p_dec = root / "raw" / "AAA" / "1Min" / "2025-12.parquet"
+            p_jan = root / "raw" / "AAA" / "1Min" / "2026-01.parquet"
+
+            # Seed 2026-01 catalog first (open 2026-01-01 00:00 -> close 2026-01-01 00:01)
+            jan_df = _make_raw_bars("AAA", [(2026, 1, 1, 0, 0)])
+            _write_raw_parquet(p_jan, jan_df)
+            bar_type, _ = build_bar_type("AAA", "SIM", "1Min")
+            instrument = build_equity_instrument("AAA", "SIM")
+            CatalogDataTransformer(catalog_path).transfer(jan_df, bar_type, instrument)
+
+            # 2025-12 raw has valid 2025-12-31 23:59 bar plus stray boundary bars
+            _write_raw_parquet(
+                p_dec,
+                _make_raw_bars(
+                    "AAA",
+                    [
+                        (2025, 11, 30, 23, 59),
+                        (2025, 12, 31, 23, 59),
+                        (2026, 1, 1, 0, 0),
+                    ],
+                ),
+            )
+
+            raw_repo = _InMemoryRawBarIndexRepo(
+                [
+                    _make_bar_index_record("AAA", 2025, 12, p_dec),
+                    _make_bar_index_record("AAA", 2026, 1, p_jan),
+                ]
+            )
+            naut_repo = _InMemoryNautilusBarIndexRepo()
+            runner = CatalogTransformRunner(
+                catalog_path=catalog_path,
+                venue="SIM",
+                bar_index_repo=raw_repo,
+                nautilus_index_repo=naut_repo,
+            )
+
+            summary = runner.run(timeframe="1Min", max_workers=1)
+            self.assertEqual(summary.months_transformed, 1)
+            self.assertEqual(summary.months_audited_match, 1)
+            self.assertEqual(summary.months_failed, 0)
+
+            dec_rec = naut_repo.records[("AAA", str(bar_type), 2025, 12)]
+            jan_rec = naut_repo.records[("AAA", str(bar_type), 2026, 1)]
+            self.assertEqual(dec_rec.status, "transformed")
+            self.assertEqual(dec_rec.raw_bar_count, 1)
+            self.assertEqual(dec_rec.raw_first_bar_at, datetime.datetime(2026, 1, 1, 0, 0, 0))
+            self.assertEqual(dec_rec.raw_last_bar_at, datetime.datetime(2026, 1, 1, 0, 0, 0))
+            self.assertEqual(jan_rec.status, "audited_match")
+            self.assertEqual(jan_rec.raw_bar_count, 1)
+            self.assertEqual(jan_rec.raw_first_bar_at, datetime.datetime(2026, 1, 1, 0, 1, 0))
+
+    def test_only_out_of_window_bars_returns_skipped_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_path = root / "catalog"
+            bar_type, bar_step = build_bar_type("AAA", "SIM", "1Min")
+            instrument = build_equity_instrument("AAA", "SIM")
+
+            stray_only = _make_raw_bars("AAA", [(2026, 1, 1, 0, 0)])
+            outcome = CatalogDataTransformer(catalog_path).transform_and_audit_month(
+                stray_only,
+                year=2025,
+                month=12,
+                bar_type=bar_type,
+                instrument=instrument,
+                bar_step=bar_step,
+            )
+            self.assertEqual(outcome.status, "skipped_empty")
+            self.assertEqual(outcome.raw_bar_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

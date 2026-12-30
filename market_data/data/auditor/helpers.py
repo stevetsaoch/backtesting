@@ -117,6 +117,22 @@ def normalize_bars_df(df: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values("timestamp").reset_index(drop=True)
 
 
+def filter_bars_to_window(
+    df: pd.DataFrame,
+    start: datetime.datetime,
+    end: datetime.datetime,
+) -> pd.DataFrame:
+    """Filter normalized bars to the half-open UTC window ``[start, end)``."""
+    if df.empty:
+        return df
+    normalized = normalize_bars_df(df)
+    start_ts = pd.Timestamp(_to_naive_utc(start))
+    end_ts = pd.Timestamp(_to_naive_utc(end))
+    ts = pd.to_datetime(normalized["timestamp"])
+    mask = (ts >= start_ts) & (ts < end_ts)
+    return normalized.loc[mask].reset_index(drop=True)
+
+
 def _values_equal(a: Any, b: Any) -> bool:
     if pd.isna(a) and pd.isna(b):
         return True

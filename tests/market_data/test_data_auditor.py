@@ -14,6 +14,8 @@ from market_data.data.auditor import (
     BarDataAuditor,
     bars_match_first_and_last,
     canonical_filename,
+    filter_bars_to_window,
+    month_bounds_utc,
     parse_asof,
     parse_timeframe,
 )
@@ -90,6 +92,7 @@ class _FakeHistoricalClient:
         self._bars = bars_by_sym_month
         self._fail_symbols = fail_symbols or set()
         self.calls: list[tuple[str, str, int, int]] = []
+        self.request_ends: dict[tuple[str, int, int], Any] = {}
         self.month_calls: list[list[str]] = []
         self.seen_asof: set[str | None] = set()
 
@@ -149,6 +152,7 @@ class _FakeHistoricalClient:
 
         ym = (request.start.year, request.start.month)
         self.calls.append((sym, tf_str, ym[0], ym[1]))
+        self.request_ends[(sym, ym[0], ym[1])] = request.end
         df = self._bars.get(sym, {}).get(ym, pd.DataFrame())
         return _FakeBarSet(df)
 
@@ -315,6 +319,38 @@ class HelperFunctionTest(unittest.TestCase):
         ok, reason = bars_match_first_and_last(df1, df_extra)
         self.assertFalse(ok)
         self.assertIn("row count", reason)
+
+    def test_filter_bars_to_window_half_open(self) -> None:
+        start, end = month_bounds_utc(2025, 12)
+        rows = [
+            ("2025-11-30T23:59:00Z", 99.0),
+            ("2025-12-01T00:00:00Z", 100.0),
+            ("2025-12-31T23:59:00Z", 101.0),
+            ("2026-01-01T00:00:00Z", 102.0),
+        ]
+        df = pd.DataFrame(
+            [
+                {
+                    "symbol": "AAA",
+                    "timestamp": pd.Timestamp(ts),
+                    "open": px,
+                    "high": px,
+                    "low": px,
+                    "close": px,
+                    "volume": 100.0,
+                }
+                for ts, px in rows
+            ]
+        ).set_index(["symbol", "timestamp"])
+
+        filtered = filter_bars_to_window(df, start, end)
+        self.assertEqual(
+            list(filtered["timestamp"]),
+            [
+                pd.Timestamp("2025-12-01 00:00:00"),
+                pd.Timestamp("2025-12-31 23:59:00"),
+            ],
+        )
 
 
 class BarDataAuditorTest(unittest.TestCase):
@@ -676,6 +712,106 @@ class BarDataAuditorTest(unittest.TestCase):
             # Corrupted month 3 was auto-repaired
             m3_df = pd.read_parquet(sym_dir / canonical_filename(2026, 3))
             self.assertAlmostEqual(float(m3_df.iloc[0]["open"]), 103.0)
+
+    def test_month_end_boundary_bar_excluded_on_fetch_and_rewritten_on_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sym_dir = root / "AAA" / "1Min"
+            sym_dir.mkdir(parents=True)
+
+            dec_in_month = _make_month_bars("AAA", 2025, 12, open_price=100.0, close_price=101.0)
+            boundary_row = pd.DataFrame(
+                [
+                    {
+                        "symbol": "AAA",
+                        "timestamp": pd.Timestamp("2026-01-01T00:00:00Z"),
+                        "open": 102.0,
+                        "high": 103.0,
+                        "low": 101.0,
+                        "close": 102.5,
+                        "volume": 500.0,
+                        "trade_count": 5.0,
+                        "vwap": 102.2,
+                    }
+                ]
+            ).set_index(["symbol", "timestamp"])
+            before_row = pd.DataFrame(
+                [
+                    {
+                        "symbol": "AAA",
+                        "timestamp": pd.Timestamp("2025-11-30T23:59:00Z"),
+                        "open": 99.0,
+                        "high": 99.5,
+                        "low": 98.5,
+                        "close": 99.2,
+                        "volume": 100.0,
+                        "trade_count": 1.0,
+                        "vwap": 99.1,
+                    }
+                ]
+            ).set_index(["symbol", "timestamp"])
+
+            dec_with_stray = pd.concat([before_row, dec_in_month, boundary_row])
+            jan_bars = _make_month_bars("AAA", 2026, 1, open_price=102.0, close_price=103.0)
+            feb_bars = _make_month_bars("AAA", 2026, 2, open_price=103.0, close_price=104.0)
+
+            # Seed existing 2025-12 local parquet with a stray 2026-01-01 00:00:00Z bar
+            dec_path = sym_dir / canonical_filename(2025, 12)
+            pd.concat([dec_in_month, boundary_row]).reset_index().assign(
+                timestamp=lambda d: pd.to_datetime(d["timestamp"]).dt.tz_localize(None)
+            ).to_parquet(dec_path, index=False)
+
+            # Also seed 2026-01 so 2025-12 goes through the audit comparison path (not last-existing)
+            jan_path = sym_dir / canonical_filename(2026, 1)
+            jan_bars.reset_index().assign(
+                timestamp=lambda d: pd.to_datetime(d["timestamp"]).dt.tz_localize(None)
+            ).to_parquet(jan_path, index=False)
+
+            # Client returns stray boundary bars even if caller inspects request.end
+            client = _FakeHistoricalClient(
+                {
+                    "AAA": {
+                        (2025, 12): dec_with_stray,
+                        (2026, 1): jan_bars,
+                        (2026, 2): feb_bars,
+                    }
+                }
+            )
+            bar_repo = _InMemoryBarIndexRepo()
+            now = datetime.datetime(2026, 2, 10, 20, 0, tzinfo=datetime.timezone.utc)
+            end_cap = now - datetime.timedelta(minutes=20)
+            auditor = self._make_auditor(root, client, bar_repo, ["AAA"], now)
+
+            res = auditor.audit_symbol("AAA", full_audit=True)
+            self.assertEqual(res.replaced_on_mismatch, 1)
+
+            # Completed month uses exclusive end (month_end - 1us); current month keeps end_cap_utc.
+            # StockBarsRequest normalizes UTC-aware datetimes to naive UTC.
+            self.assertEqual(
+                client.request_ends[("AAA", 2025, 12)],
+                datetime.datetime(2025, 12, 31, 23, 59, 59, 999999),
+            )
+            self.assertEqual(
+                client.request_ends[("AAA", 2026, 2)],
+                end_cap.replace(tzinfo=None),
+            )
+
+            # Existing 2025-12 parquet was rewritten cleanly without the stray boundary bars
+            repaired_dec = pd.read_parquet(dec_path)
+            dec_ts = pd.to_datetime(repaired_dec["timestamp"])
+            self.assertTrue((dec_ts >= pd.Timestamp("2025-12-01 00:00:00")).all())
+            self.assertTrue((dec_ts < pd.Timestamp("2026-01-01 00:00:00")).all())
+            self.assertEqual(len(repaired_dec), len(dec_in_month))
+
+            # Fresh download also excludes stray boundary bars
+            dec_path.unlink()
+            res2 = auditor.audit_symbol("AAA")
+            self.assertGreaterEqual(res2.downloaded, 1)
+            redownloaded_dec = pd.read_parquet(dec_path)
+            self.assertEqual(len(redownloaded_dec), len(dec_in_month))
+            self.assertTrue(
+                (pd.to_datetime(redownloaded_dec["timestamp"]) < pd.Timestamp("2026-01-01 00:00:00")).all()
+            )
 
 
 class AlpacaRateLimiterTest(unittest.TestCase):

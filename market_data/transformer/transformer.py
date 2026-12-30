@@ -138,6 +138,37 @@ def month_bounds_utc_ns(year: int, month: int) -> tuple[int, int]:
     return dt_to_epoch_ns(start), dt_to_epoch_ns(end)
 
 
+def filter_raw_bars_to_month(
+    df: pd.DataFrame,
+    *,
+    month_start_ns: int,
+    month_end_ns: int,
+) -> tuple[pd.DataFrame, int]:
+    """Filter raw bars to the half-open UTC window ``[month_start_ns, month_end_ns)``.
+
+    Operates on raw open timestamps prior to the close shift in ``prepare_bars_df``.
+    Returns ``(filtered_df, dropped_count)``.
+    """
+    if df.empty:
+        return df, 0
+
+    out = df.reset_index() if "timestamp" not in df.columns else df.copy()
+    if "timestamp" not in out.columns:
+        return df, 0
+
+    ts = pd.to_datetime(out["timestamp"])
+    if ts.dt.tz is None:
+        ts = ts.dt.tz_localize("UTC")
+    else:
+        ts = ts.dt.tz_convert("UTC")
+    ts_ns = pd.DatetimeIndex(ts).as_unit("ns").asi8
+    mask = (ts_ns >= month_start_ns) & (ts_ns < month_end_ns)
+    dropped = int((~mask).sum())
+    if dropped == 0:
+        return df, 0
+    return out.loc[mask].reset_index(drop=True), dropped
+
+
 def prepare_bars_df(
     df: pd.DataFrame,
     bar_step: datetime.timedelta,
@@ -422,9 +453,25 @@ class CatalogDataTransformer:
         if df.empty:
             return MonthTransformOutcome(status="skipped_empty", raw_bar_count=0)
 
-        bars_df = prepare_bars_df(df, bar_step)
-        raw_count, raw_first, raw_last, first_ns, last_ns = expected_bar_summary(bars_df)
         month_start_ns, month_end_ns = month_bounds_utc_ns(year, month)
+        filtered_df, dropped_count = filter_raw_bars_to_month(
+            df,
+            month_start_ns=month_start_ns,
+            month_end_ns=month_end_ns,
+        )
+        if dropped_count > 0:
+            logger.warning(
+                "Dropped {} out-of-window raw bar(s) outside {:04d}-{:02d} UTC [month_start, month_end) for {}",
+                dropped_count,
+                year,
+                month,
+                bar_type,
+            )
+        if filtered_df.empty:
+            return MonthTransformOutcome(status="skipped_empty", raw_bar_count=0)
+
+        bars_df = prepare_bars_df(filtered_df, bar_step)
+        raw_count, raw_first, raw_last, first_ns, last_ns = expected_bar_summary(bars_df)
         bar_step_ns = int(bar_step.total_seconds() * 1_000_000_000)
 
         target_bar_dir = self.bar_dir(bar_type)

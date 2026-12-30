@@ -25,6 +25,7 @@ from market_data.data.auditor.helpers import (
     _write_parquet_atomic,
     bars_match_first_and_last,
     canonical_filename,
+    filter_bars_to_window,
     month_bounds_utc,
     parse_adjustment,
     parse_asof,
@@ -152,6 +153,40 @@ class BarDataAuditor:
             asof=asof,
         )
 
+    def _fetch_month_bars(
+        self,
+        *,
+        symbol: str,
+        month_start: datetime.datetime,
+        month_end: datetime.datetime,
+        fetch_end: datetime.datetime,
+        timeframe: TimeFrame,
+        feed_enum: DataFeed,
+        adj_enum: Adjustment,
+        effective_asof: str | None,
+    ) -> pd.DataFrame:
+        """Fetch a month's bars enforcing half-open ``[month_start, month_end)`` semantics.
+
+        Alpaca's ``StockBarsRequest`` treats ``end`` as inclusive, so when fetching through
+        ``month_end`` we request ``month_end - 1µs`` and filter the returned DataFrame to
+        ``[month_start, month_end)`` so exact boundary bars never leak across adjacent months.
+        """
+        request_end = (
+            month_end - datetime.timedelta(microseconds=1)
+            if fetch_end >= month_end
+            else fetch_end
+        )
+        remote_df = self._fetch_bars(
+            symbol=symbol,
+            start=month_start,
+            end=request_end,
+            timeframe=timeframe,
+            feed=feed_enum,
+            adjustment=adj_enum,
+            asof=effective_asof,
+        )
+        return filter_bars_to_window(remote_df, month_start, month_end)
+
     def _download_and_index_month(
         self,
         *,
@@ -170,14 +205,15 @@ class BarDataAuditor:
         effective_asof: str | None,
     ) -> bool:
         """Fetch a month's bars, atomically persist parquet, remove stale copies, and upsert bar_index."""
-        remote_df = self._fetch_bars(
+        remote_df = self._fetch_month_bars(
             symbol=symbol,
-            start=month_start,
-            end=fetch_end,
+            month_start=month_start,
+            month_end=month_end,
+            fetch_end=fetch_end,
             timeframe=tf,
-            feed=feed_enum,
-            adjustment=adj_enum,
-            asof=effective_asof,
+            feed_enum=feed_enum,
+            adj_enum=adj_enum,
+            effective_asof=effective_asof,
         )
         if remote_df.empty:
             return False
@@ -331,14 +367,15 @@ class BarDataAuditor:
             )
 
             if should_audit:
-                remote_df = self._fetch_bars(
+                remote_df = self._fetch_month_bars(
                     symbol=symbol,
-                    start=month_start,
-                    end=fetch_end,
+                    month_start=month_start,
+                    month_end=month_end,
+                    fetch_end=fetch_end,
                     timeframe=tf,
-                    feed=feed_enum,
-                    adjustment=adj_enum,
-                    asof=effective_asof,
+                    feed_enum=feed_enum,
+                    adj_enum=adj_enum,
+                    effective_asof=effective_asof,
                 )
                 if remote_df.empty:
                     skipped_empty_remote += 1
