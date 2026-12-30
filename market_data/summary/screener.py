@@ -43,6 +43,18 @@ from market_data.summary.screeners.registry import (
     get_screener,
     list_custom_metrics,
 )
+from market_data.summary.timeframes import (
+    get_timeframe_spec,
+    normalize_summary_timeframe,
+)
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    MarketTimezoneInfo,
+    normalize_market_timezone,
+    resolve_market_timezone,
+    slug_to_timezone,
+    timezone_to_slug,
+)
 
 # Process-level cache keyed by (file_path_str, mtime_ns, file_size_bytes)
 _MONTH_DETAIL_CACHE: dict[tuple[str, int, int], SummaryMonthDetail] = {}
@@ -73,18 +85,39 @@ def discover_extra_numeric_columns(schema: pa.Schema) -> list[str]:
     return sorted(extras)
 
 
+def _normalize_legacy_local_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """In-memory compatibility alias mapping legacy ``*_et`` columns to ``*_local``."""
+    renames: dict[str, str] = {}
+    if "started_at_local" not in df.columns and "started_at_et" in df.columns:
+        renames["started_at_et"] = "started_at_local"
+    if "ended_at_local" not in df.columns and "ended_at_et" in df.columns:
+        renames["ended_at_et"] = "ended_at_local"
+    return df.rename(columns=renames) if renames else df
+
+
 def sidecar_path(
     summary_dir: Path,
     timeframe: SummaryTimeframe,
     month_key: str,
+    *,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
 ) -> Path | None:
     """Return optional pre-computed sidecar Parquet path if present on disk.
 
-    Future derived indicator jobs can write ``summary/indicators_1Day/YYYY-MM.parquet``
-    or ``summary/indicators_1Hour/YYYY-MM.parquet`` without altering base OHLCV files.
+    Primary layout: ``<summary_dir>/<tz_slug>/indicators_<timeframe>/<YYYY>-<MM>.parquet``.
+    Falls back to legacy flat ``<summary_dir>/indicators_<timeframe>/<YYYY>-<MM>.parquet``
+    when ``timezone`` is ``America/New_York``.
     """
-    candidate = summary_dir / f"indicators_{timeframe}" / f"{month_key}.parquet"
-    return candidate if candidate.is_file() else None
+    tz_name = normalize_market_timezone(timezone)
+    tz_slug = timezone_to_slug(tz_name)
+    primary = summary_dir / tz_slug / f"indicators_{timeframe}" / f"{month_key}.parquet"
+    if primary.is_file():
+        return primary
+    if tz_name == DEFAULT_MARKET_TIMEZONE:
+        legacy = summary_dir / f"indicators_{timeframe}" / f"{month_key}.parquet"
+        if legacy.is_file():
+            return legacy
+    return None
 
 
 def read_month_with_sidecar(
@@ -94,47 +127,66 @@ def read_month_with_sidecar(
     columns: Sequence[str] | None,
     filters: list[tuple[str, str, object]] | None,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Read a monthly Parquet slice and left-join optional sidecar numeric columns."""
+    """Read a monthly Parquet slice, normalize legacy columns, and left-join optional sidecars."""
     schema = pq.read_schema(meta.file_path)
     extra_cols = discover_extra_numeric_columns(schema)
+    spec = get_timeframe_spec(meta.timeframe)
     if columns is None:
         read_cols = list(schema.names)
     else:
-        wanted = list(dict.fromkeys([*columns, *extra_cols]))
+        wanted_list = [*columns, *spec.sidecar_join_keys, *extra_cols]
+        # Ensure legacy *_et columns are also read if *_local was requested on an old Parquet.
+        if "started_at_local" in wanted_list and "started_at_et" in schema.names:
+            wanted_list.append("started_at_et")
+        if "ended_at_local" in wanted_list and "ended_at_et" in schema.names:
+            wanted_list.append("ended_at_et")
+        wanted = list(dict.fromkeys(wanted_list))
         read_cols = [c for c in wanted if c in schema.names]
 
     table = pq.read_table(meta.file_path, columns=read_cols, filters=filters)
-    df = table.to_pandas()
+    df = _normalize_legacy_local_columns(table.to_pandas())
 
-    sidecar = sidecar_path(summary_dir, meta.timeframe, meta.month_key)
+    sidecar = sidecar_path(
+        summary_dir, meta.timeframe, meta.month_key, timezone=meta.timezone
+    )
     if sidecar is not None and not df.empty:
         try:
             sc_schema = pq.read_schema(sidecar)
             sc_extras = discover_extra_numeric_columns(sc_schema)
-            ts_join_col = (
-                "started_at_local"
-                if "started_at_local" in df.columns and "started_at_local" in sc_schema.names
-                else "started_at_et"
-            )
-            join_keys = (
-                ["symbol", "date", "session"]
-                if meta.timeframe == "1Day"
-                else ["symbol", ts_join_col, "session"]
-            )
-            if (
-                sc_extras
-                and all(k in sc_schema.names for k in join_keys)
-                and all(k in df.columns for k in join_keys)
+            preferred_keys = list(spec.sidecar_join_keys)
+            join_keys: list[str] | None = None
+            sc_rename_for_join: dict[str, str] = {}
+
+            if all(k in sc_schema.names for k in preferred_keys) and all(
+                k in df.columns for k in preferred_keys
             ):
+                join_keys = preferred_keys
+            elif spec.kind in ("subminute", "intraday"):
+                # Fallback for legacy sidecars lacking started_at_utc
+                if "started_at_local" in sc_schema.names and "started_at_local" in df.columns:
+                    join_keys = ["symbol", "started_at_local", "session"]
+                elif "started_at_et" in sc_schema.names and "started_at_local" in df.columns:
+                    join_keys = ["symbol", "started_at_local", "session"]
+                    sc_rename_for_join = {"started_at_et": "started_at_local"}
+
+            if sc_extras and join_keys is not None:
+                sc_read_keys = [
+                    "started_at_et"
+                    if (k == "started_at_local" and "started_at_et" in sc_rename_for_join)
+                    else k
+                    for k in join_keys
+                ]
                 sc_filters: list[tuple[str, str, object]] | None = None
                 if filters:
                     sc_filters = [f for f in filters if f[0] in sc_schema.names] or None
                 sc_table = pq.read_table(
                     sidecar,
-                    columns=[*join_keys, *sc_extras],
+                    columns=[*sc_read_keys, *sc_extras],
                     filters=sc_filters,
                 )
                 sc_df = sc_table.to_pandas()
+                if sc_rename_for_join:
+                    sc_df = sc_df.rename(columns=sc_rename_for_join)
                 if not sc_df.empty:
                     df = df.merge(sc_df, on=join_keys, how="left", suffixes=("", "_sc"))
                     for col in sc_extras:
@@ -146,24 +198,84 @@ def read_month_with_sidecar(
     return df, sorted(set(extra_cols))
 
 
-def discover_summary_months(
-    summary_dir: Path | str,
-    timeframe: SummaryTimeframe | None = None,
-) -> list[SummaryMonthMeta]:
-    """Scan ``summary_dir/{1Day,1Hour}/*.parquet`` using fast Parquet footer reads."""
+def _dir_has_summary_parquets(directory: Path) -> bool:
+    for tf in SUMMARY_TIMEFRAMES:
+        tf_dir = directory / tf
+        if tf_dir.is_dir():
+            for path in tf_dir.glob("*.parquet"):
+                if MONTH_FILE_RE.match(path.name) is not None:
+                    return True
+    return False
+
+
+def discover_summary_timezones(summary_dir: Path | str) -> list[MarketTimezoneInfo]:
+    """Discover available market timezone folders under ``summary_dir``.
+
+    Scans ``<summary_dir>/<tz_slug>/`` folders whose slug resolves to a valid IANA
+    timezone and contains at least one summary Parquet file. Falls back gracefully
+    to ``America/New_York`` if legacy flat ``<summary_dir>/<timeframe>/*.parquet``
+    files exist directly under ``summary_dir``.
+    """
     root = Path(summary_dir)
     if not root.is_dir():
         return []
 
+    found: dict[str, MarketTimezoneInfo] = {}
+    for child in sorted(root.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if child.name in SUMMARY_TIMEFRAMES or child.name.startswith("indicators_"):
+            continue
+        try:
+            iana = slug_to_timezone(child.name)
+        except ValueError:
+            continue
+        if _dir_has_summary_parquets(child):
+            info = resolve_market_timezone(iana)
+            found[info.iana_name] = info
+
+    if DEFAULT_MARKET_TIMEZONE not in found and _dir_has_summary_parquets(root):
+        info = resolve_market_timezone(DEFAULT_MARKET_TIMEZONE)
+        found[info.iana_name] = info
+
+    return sorted(
+        found.values(),
+        key=lambda info: (0 if info.iana_name == DEFAULT_MARKET_TIMEZONE else 1, info.slug),
+    )
+
+
+def discover_summary_months(
+    summary_dir: Path | str,
+    timeframe: SummaryTimeframe | str | None = None,
+    *,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
+) -> list[SummaryMonthMeta]:
+    """Scan ``<summary_dir>/<tz_slug>/<timeframe>/*.parquet`` using fast Parquet footer reads.
+
+    Falls back to legacy flat ``<summary_dir>/<timeframe>/*.parquet`` when ``timezone``
+    is ``America/New_York`` and ``<summary_dir>/new_york/<timeframe>`` does not exist.
+    """
+    root = Path(summary_dir)
+    if not root.is_dir():
+        return []
+
+    tz_name = normalize_market_timezone(timezone)
+    tz_slug = timezone_to_slug(tz_name)
+
     timeframes: tuple[SummaryTimeframe, ...] = (
-        (timeframe,) if timeframe is not None else SUMMARY_TIMEFRAMES
+        (normalize_summary_timeframe(timeframe),)
+        if timeframe is not None
+        else SUMMARY_TIMEFRAMES
     )
     results: list[SummaryMonthMeta] = []
 
     for tf in timeframes:
-        tf_dir = root / tf
+        tf_dir = root / tz_slug / tf
         if not tf_dir.is_dir():
-            continue
+            if tz_name == DEFAULT_MARKET_TIMEZONE and (root / tf).is_dir():
+                tf_dir = root / tf
+            else:
+                continue
         for path in sorted(tf_dir.glob("*.parquet")):
             match = MONTH_FILE_RE.match(path.name)
             if match is None:
@@ -181,6 +293,7 @@ def discover_summary_months(
                 continue
             results.append(
                 SummaryMonthMeta(
+                    timezone=tz_name,
                     timeframe=tf,
                     year=year,
                     month=month,
@@ -192,7 +305,8 @@ def discover_summary_months(
                 )
             )
 
-    results.sort(key=lambda m: (m.timeframe, m.year, m.month))
+    tf_order = {tf: idx for idx, tf in enumerate(SUMMARY_TIMEFRAMES)}
+    results.sort(key=lambda m: (tf_order.get(m.timeframe, 999), m.year, m.month))
     return results
 
 
@@ -235,6 +349,7 @@ def inspect_summary_month(
             date_max = str(non_null_dates.max())
 
     detail = SummaryMonthDetail(
+        timezone=meta.timezone,
         timeframe=meta.timeframe,
         month_key=meta.month_key,
         unique_symbols=unique_symbols,
@@ -392,6 +507,7 @@ def aggregate_screener_universe(
     end_month: str | None,
     sessions: Sequence[SummarySession],
     *,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
     start_date: datetime.date | None = None,
     end_date: datetime.date | None = None,
     symbols: Collection[str] | None = None,
@@ -433,7 +549,8 @@ def aggregate_screener_universe(
         return [], []
 
     root = Path(summary_dir)
-    all_metas = discover_summary_months(root, timeframe=timeframe)
+    tz_name = normalize_market_timezone(timezone)
+    all_metas = discover_summary_months(root, timeframe=timeframe, timezone=tz_name)
     metas = select_month_range(all_metas, eff_start_month, eff_end_month)
     if not metas:
         return [], []
@@ -464,7 +581,11 @@ def aggregate_screener_universe(
             continue
 
         all_extra_metrics.update(extra_cols)
-        ts_col = "started_at_local" if "started_at_local" in df.columns else "started_at_et"
+        ts_col = (
+            "started_at_utc"
+            if "started_at_utc" in df.columns
+            else ("started_at_local" if "started_at_local" in df.columns else "started_at_et")
+        )
         df = df.sort_values(["symbol", ts_col], kind="mergesort")
 
         close_arr = df["close"].to_numpy(dtype=float)
@@ -614,6 +735,7 @@ def aggregate_screener_date_range(
     end_date: datetime.date,
     sessions: Sequence[SummarySession],
     *,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
     symbols: Collection[str] | None = None,
     include_custom_metrics: bool = True,
 ) -> tuple[list[ScreenerSymbolRow], list[str]]:
@@ -624,6 +746,7 @@ def aggregate_screener_date_range(
         start_month=None,
         end_month=None,
         sessions=sessions,
+        timezone=timezone,
         start_date=start_date,
         end_date=end_date,
         symbols=symbols,
@@ -755,6 +878,7 @@ def run_screener(
             start_month=spec.start_month,
             end_month=spec.end_month,
             sessions=spec.sessions,
+            timezone=spec.timezone,
             start_date=start_date,
             end_date=end_date,
             symbols=symbols,

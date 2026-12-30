@@ -837,6 +837,67 @@ class TestWarmupCoverageAlignmentAndStatuses(unittest.TestCase):
             self.assertEqual(diag.lookback.end_date, datetime.date(2025, 2, 3))
             self.assertEqual(diag.lookback.reference_start_date, datetime.date(2025, 2, 4))
 
+    def test_prefilter_multi_timezone_tokyo_and_weekly_and_error_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary_dir = Path(tmp) / "summary"
+            _write_summary_month(
+                summary_dir / "tokyo" / "1Day" / "2025-01.parquet",
+                [
+                    _make_summary_row(symbol="7203", day=datetime.date(2025, 1, 10), close=3000.0),
+                    _make_summary_row(symbol="6758", day=datetime.date(2025, 1, 10), close=50.0),
+                ],
+            )
+            _write_summary_month(
+                summary_dir / "new_york" / "1Week" / "2025-01.parquet",
+                [
+                    _make_summary_row(symbol="AAPL", day=datetime.date(2025, 1, 10), close=200.0),
+                ],
+            )
+
+            tokyo_pf = CoarsePreFilterUniverseProvider(
+                base_provider=StaticUniverseProvider(["7203", "6758"]),
+                summary_dir=summary_dir,
+                spec=ScreenerFilterSpec(
+                    timezone="tokyo",
+                    timeframe="1Day",
+                    sessions=["rth"],
+                    min_close=1000.0,
+                ),
+                lookback=TrailingLookbackConfig(value=5, unit="trading_days"),
+            )
+            syms, diag = tokyo_pf.resolve_with_diagnostics(
+                datetime.date(2025, 1, 14),
+                datetime.date(2025, 1, 20),
+            )
+            self.assertEqual(syms, ["7203"])
+            self.assertEqual(diag.spec.timezone, "Asia/Tokyo")
+
+            ny_week_pf = CoarsePreFilterUniverseProvider(
+                base_provider=StaticUniverseProvider(["AAPL"]),
+                summary_dir=summary_dir,
+                spec=ScreenerFilterSpec(
+                    timezone="new_york",
+                    timeframe="1wk",  # type: ignore[arg-type]
+                    sessions=["rth"],
+                    min_close=100.0,
+                ),
+                lookback=TrailingLookbackConfig(value=5, unit="trading_days"),
+            )
+            w_syms = ny_week_pf.get_symbols(
+                datetime.date(2025, 1, 14),
+                datetime.date(2025, 1, 20),
+            )
+            self.assertEqual(w_syms, ["AAPL"])
+
+            # Missing summary error includes timezone + timeframe context
+            with self.assertRaises(MissingSummaryDataError) as ctx:
+                tokyo_pf.resolve_with_diagnostics(
+                    datetime.date(2025, 3, 5),
+                    datetime.date(2025, 3, 10),
+                )
+            self.assertIn("Asia/Tokyo", str(ctx.exception))
+            self.assertIn("1Day", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

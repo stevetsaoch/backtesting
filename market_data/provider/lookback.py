@@ -5,10 +5,15 @@ from __future__ import annotations
 import calendar
 import datetime
 from typing import Literal, Protocol
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from market_data.provider.calendar import NY_TZ, UTC_TZ, TradingCalendarService
+from market_data.provider.calendar import UTC_TZ, TradingCalendarService
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    normalize_market_timezone,
+)
 
 LookbackUnit = Literal["trading_days", "months"]
 
@@ -53,15 +58,24 @@ class LookbackWindow(BaseModel):
         return self
 
 
-def to_ny_trading_date(value: datetime.datetime | datetime.date) -> datetime.date:
-    """Convert a date or UTC datetime (naive treated as UTC) to its America/New_York date."""
+def to_market_trading_date(
+    value: datetime.datetime | datetime.date,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
+) -> datetime.date:
+    """Convert a date or UTC datetime (naive treated as UTC) to its market-local date."""
     if isinstance(value, datetime.datetime):
         if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
             aware_utc = value.replace(tzinfo=UTC_TZ)
         else:
             aware_utc = value.astimezone(UTC_TZ)
-        return aware_utc.astimezone(NY_TZ).date()
+        tz = ZoneInfo(normalize_market_timezone(timezone))
+        return aware_utc.astimezone(tz).date()
     return value
+
+
+def to_ny_trading_date(value: datetime.datetime | datetime.date) -> datetime.date:
+    """Convert a date or UTC datetime (naive treated as UTC) to its America/New_York date."""
+    return to_market_trading_date(value, DEFAULT_MARKET_TIMEZONE)
 
 
 def _subtract_calendar_months(d: datetime.date, months: int) -> datetime.date:
@@ -77,14 +91,25 @@ def resolve_trailing_lookback(
     window_start: datetime.datetime | datetime.date,
     config: TrailingLookbackConfig,
     calendar_service: TradingCalendarService | None = None,
+    *,
+    timezone: str | None = None,
 ) -> LookbackWindow:
     """Compute an exact trailing ``[start_date, end_date]`` strictly before ``window_start``.
 
-    UTC ``datetime`` inputs are converted to ``America/New_York`` dates before
+    UTC ``datetime`` inputs are converted to the market timezone date before
     computing prior trading days so midnight-UTC / late-ETH timestamps never
     leak the target trading day into the lookback window.
     """
-    ref_date = to_ny_trading_date(window_start)
+    eff_tz = (
+        normalize_market_timezone(timezone)
+        if timezone is not None
+        else (
+            calendar_service.timezone
+            if calendar_service is not None
+            else DEFAULT_MARKET_TIMEZONE
+        )
+    )
+    ref_date = to_market_trading_date(window_start, eff_tz)
 
     if config.unit == "trading_days":
         if calendar_service is not None:

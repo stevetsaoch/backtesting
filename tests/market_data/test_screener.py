@@ -27,6 +27,8 @@ from market_data.summary.screener import (
     apply_screener_filters,
     clear_summary_caches,
     discover_summary_months,
+    discover_summary_timezones,
+    read_month_with_sidecar,
     run_screener,
 )
 from market_data.summary.screener_models import (
@@ -460,6 +462,176 @@ class TestPhase2DateBoundedScreenerEngine(unittest.TestCase):
                 ),
             )
             self.assertEqual(res2.passed_symbols, 0)
+
+
+class TestPhase7MultiTimezoneAndTimeframeExpansion(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_summary_caches()
+
+    def test_multi_timezone_discovery_all_kinds_and_legacy_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Multi-timezone layout: new_york + tokyo across multiple timeframe kinds
+            for tf in ("5Sec", "5Min", "1Hour", "1Day", "1Week", "1Month"):
+                _write_summary_parquet(
+                    root / "new_york" / tf / "2024-02.parquet",
+                    [_make_summary_row(symbol="AAPL", day=datetime.date(2024, 2, 2))],
+                )
+            _write_summary_parquet(
+                root / "tokyo" / "1Day" / "2024-02.parquet",
+                [_make_summary_row(symbol="7203", day=datetime.date(2024, 2, 2))],
+            )
+
+            tzs = discover_summary_timezones(root)
+            self.assertEqual([t.slug for t in tzs], ["new_york", "tokyo"])
+
+            ny_metas = discover_summary_months(root, timezone="America/New_York")
+            self.assertEqual(
+                [m.timeframe for m in ny_metas],
+                ["5Sec", "5Min", "1Hour", "1Day", "1Week", "1Month"],
+            )
+            self.assertTrue(all(m.timezone == "America/New_York" for m in ny_metas))
+
+            tokyo_metas = discover_summary_months(root, timezone="jst")
+            self.assertEqual(len(tokyo_metas), 1)
+            self.assertEqual(tokyo_metas[0].timezone, "Asia/Tokyo")
+            self.assertEqual(tokyo_metas[0].timezone_slug, "tokyo")
+            self.assertEqual(tokyo_metas[0].timeframe, "1Day")
+
+            # Legacy flat layout fallback for America/New_York
+            legacy_root = Path(tmp) / "legacy"
+            _write_summary_parquet(
+                legacy_root / "1Day" / "2024-02.parquet",
+                [_make_summary_row(symbol="MSFT", day=datetime.date(2024, 2, 2))],
+            )
+            self.assertEqual(
+                [t.slug for t in discover_summary_timezones(legacy_root)],
+                ["new_york"],
+            )
+            self.assertEqual(len(discover_summary_months(legacy_root, "1Day")), 1)
+            self.assertEqual(
+                len(discover_summary_months(legacy_root, "1Day", timezone="tokyo")), 0
+            )
+
+    def test_dst_fallback_started_at_utc_sidecar_join_and_legacy_et_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # DST Fall-Back 2024-11-03: two bars share started_at_local 01:00 but have distinct started_at_utc!
+            rows = [
+                {
+                    "symbol": "SPY",
+                    "date": datetime.date(2024, 11, 4),
+                    "started_at_local": datetime.datetime(2024, 11, 3, 1, 0),
+                    "ended_at_local": datetime.datetime(2024, 11, 3, 2, 0),
+                    "started_at_utc": datetime.datetime(2024, 11, 3, 5, 0),
+                    "ended_at_utc": datetime.datetime(2024, 11, 3, 6, 0),
+                    "session": "overnight",
+                    "open": 100.0,
+                    "high": 101.0,
+                    "low": 99.0,
+                    "close": 100.5,
+                    "volume": 10.0,
+                    "vwap": 100.2,
+                    "dollar_volume": 1002.0,
+                    "trade_count": 1,
+                    "bar_count": 1,
+                },
+                {
+                    "symbol": "SPY",
+                    "date": datetime.date(2024, 11, 4),
+                    "started_at_local": datetime.datetime(2024, 11, 3, 1, 0),
+                    "ended_at_local": datetime.datetime(2024, 11, 3, 2, 0),
+                    "started_at_utc": datetime.datetime(2024, 11, 3, 6, 0),
+                    "ended_at_utc": datetime.datetime(2024, 11, 3, 7, 0),
+                    "session": "overnight",
+                    "open": 100.5,
+                    "high": 102.0,
+                    "low": 100.0,
+                    "close": 101.5,
+                    "volume": 20.0,
+                    "vwap": 101.0,
+                    "dollar_volume": 2020.0,
+                    "trade_count": 2,
+                    "bar_count": 1,
+                },
+            ]
+            _write_summary_parquet(root / "new_york" / "1Hour" / "2024-11.parquet", rows)
+
+            sc_path = root / "new_york" / "indicators_1Hour" / "2024-11.parquet"
+            sc_path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(
+                pa.table(
+                    {
+                        "symbol": ["SPY", "SPY"],
+                        "started_at_utc": [
+                            datetime.datetime(2024, 11, 3, 5, 0),
+                            datetime.datetime(2024, 11, 3, 6, 0),
+                        ],
+                        "session": ["overnight", "overnight"],
+                        "custom_score": [1.25, 2.75],
+                    }
+                ),
+                sc_path,
+            )
+
+            metas = discover_summary_months(root, "1Hour", timezone="America/New_York")
+            df, extras = read_month_with_sidecar(
+                root, metas[0], columns=None, filters=None
+            )
+            self.assertEqual(len(df), 2)  # zero Cartesian duplication!
+            self.assertEqual(extras, ["custom_score"])
+            df_sorted = df.sort_values("started_at_utc")
+            self.assertEqual(list(df_sorted["custom_score"]), [1.25, 2.75])
+
+            # Legacy Parquet with started_at_et / ended_at_et is normalized on read
+            legacy_dir = Path(tmp) / "legacy_et"
+            legacy_path = legacy_dir / "1Day" / "2024-01.parquet"
+            legacy_path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(
+                pa.table(
+                    {
+                        "symbol": ["AAPL"],
+                        "date": [datetime.date(2024, 1, 15)],
+                        "started_at_et": [datetime.datetime(2024, 1, 15, 9, 30)],
+                        "ended_at_et": [datetime.datetime(2024, 1, 15, 16, 0)],
+                        "started_at_utc": [datetime.datetime(2024, 1, 15, 14, 30)],
+                        "ended_at_utc": [datetime.datetime(2024, 1, 15, 21, 0)],
+                        "session": ["rth"],
+                        "open": [100.0],
+                        "high": [102.0],
+                        "low": [99.0],
+                        "close": [101.0],
+                        "volume": [1000.0],
+                        "vwap": [100.5],
+                        "dollar_volume": [100500.0],
+                        "trade_count": [50],
+                        "bar_count": [390],
+                    }
+                ),
+                legacy_path,
+            )
+            leg_metas = discover_summary_months(legacy_dir, "1Day")
+            leg_df, leg_extras = read_month_with_sidecar(
+                legacy_dir, leg_metas[0], columns=None, filters=None
+            )
+            self.assertIn("started_at_local", leg_df.columns)
+            self.assertIn("ended_at_local", leg_df.columns)
+            self.assertEqual(leg_extras, [])
+
+    def test_screener_filter_spec_alias_normalization_and_fail_fast(self) -> None:
+        spec = ScreenerFilterSpec.model_validate(
+            {"timezone": "tokyo", "timeframe": "5m", "sessions": ["rth"]}
+        )
+        self.assertEqual(spec.timezone, "Asia/Tokyo")
+        self.assertEqual(spec.timezone_slug, "tokyo")
+        self.assertEqual(spec.timeframe, "5Min")
+
+        for bad_tf in ("1Tick", "1Sec", "1Min", "2Hour"):
+            with self.assertRaises(ValueError):
+                ScreenerFilterSpec.model_validate({"timeframe": bad_tf})
+
+        with self.assertRaises(ValueError):
+            ScreenerFilterSpec.model_validate({"timezone": "Mars/Olympus"})
 
 
 if __name__ == "__main__":

@@ -15,7 +15,7 @@ from market_data.provider.lookback import (
     LookbackWindow,
     TrailingLookbackConfig,
     resolve_trailing_lookback,
-    to_ny_trading_date,
+    to_market_trading_date,
 )
 from market_data.provider.universe import (
     PostgresUniverseProvider,
@@ -28,6 +28,7 @@ from market_data.summary.screener_models import (
     ScreenerFunnelStage,
     SummaryTimeframe,
 )
+from market_data.summary.timezones import DEFAULT_MARKET_TIMEZONE
 
 MissingSummaryPolicy = Literal["raise", "empty", "bypass"]
 
@@ -42,14 +43,16 @@ class MissingSummaryDataError(RuntimeError):
         timeframe: SummaryTimeframe,
         lookback: LookbackWindow,
         missing_months: Sequence[str],
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> None:
         self.summary_dir = summary_dir
         self.timeframe = timeframe
+        self.timezone = timezone
         self.lookback = lookback
         self.missing_months = tuple(missing_months)
         missing_csv = ", ".join(self.missing_months)
         super().__init__(
-            f"Missing {timeframe} summary Parquet month(s) [{missing_csv}] in "
+            f"Missing {timeframe} ({timezone}) summary Parquet month(s) [{missing_csv}] in "
             f"'{summary_dir}' for trailing lookback "
             f"{lookback.start_date.isoformat()}..{lookback.end_date.isoformat()} "
             f"(reference window start {lookback.reference_start_date.isoformat()})."
@@ -158,10 +161,11 @@ class CoarsePreFilterUniverseProvider:
         check (e.g. warmup-aligned months). The trailing pre-filter lookback always
         anchors strictly to ``start_dt``.
         """
-        window_start_date = to_ny_trading_date(start_dt)
-        window_end_date = to_ny_trading_date(end_dt)
+        tz_name = self._spec.timezone
+        window_start_date = to_market_trading_date(start_dt, tz_name)
+        window_end_date = to_market_trading_date(end_dt, tz_name)
         lookback_window = resolve_trailing_lookback(
-            start_dt, self._lookback, self._calendar_service
+            start_dt, self._lookback, self._calendar_service, timezone=tz_name
         )
 
         # 1. Structural & catalog eligibility from base provider
@@ -200,7 +204,7 @@ class CoarsePreFilterUniverseProvider:
         discovered_months = {
             meta.month_key
             for meta in discover_summary_months(
-                self._summary_dir, timeframe=self._spec.timeframe
+                self._summary_dir, timeframe=self._spec.timeframe, timezone=tz_name
             )
         }
         missing_months = [m for m in required_months if m not in discovered_months]
@@ -210,6 +214,7 @@ class CoarsePreFilterUniverseProvider:
                 raise MissingSummaryDataError(
                     summary_dir=self._summary_dir,
                     timeframe=self._spec.timeframe,
+                    timezone=tz_name,
                     lookback=lookback_window,
                     missing_months=missing_months,
                 )

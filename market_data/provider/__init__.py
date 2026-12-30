@@ -21,6 +21,7 @@ from market_data.provider.lookback import (
     WarmupDeltaSpec,
     resolve_trailing_lookback,
     resolve_warmup_start_datetime,
+    to_market_trading_date,
     to_ny_trading_date,
 )
 from market_data.provider.prefilter import (
@@ -62,6 +63,7 @@ __all__ = [
     "next_et_time_utc",
     "resolve_trailing_lookback",
     "resolve_warmup_start_datetime",
+    "to_market_trading_date",
     "to_ny_trading_date",
     "utc_to_ny_time",
 ]
