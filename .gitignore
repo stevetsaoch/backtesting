@@ -34,4 +34,6 @@ test.py
 # Generated runtime files
 docker-compose.yml
 
+brain/
+
 
