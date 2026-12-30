@@ -25,6 +25,11 @@ from gui.settings import GuiSettings
 from gui.summary.registry import SymbolSummaryLoadResult
 from gui.summary_indicators import IndicatorRequest, parse_periods
 from market_data.summary.screeners.registry import list_custom_metrics
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    MarketTimezoneInfo,
+    normalize_market_timezone,
+)
 
 COVERAGE_TABLE_COLUMNS: list[dict[str, Any]] = [
     {"name": "month_key", "label": "Month", "field": "month_key", "align": "left", "sortable": True},
@@ -161,6 +166,8 @@ class SummaryPageState:
 
     def __init__(self, settings: GuiSettings) -> None:
         self.summary_dir: Path = settings.summary_dir
+        self.timezone: str = DEFAULT_MARKET_TIMEZONE
+        self.discovered_timezones: list[MarketTimezoneInfo] = []
         self.timeframe: SummaryTimeframe = "1Day"
         self.months_all: list[SummaryMonthMeta] = []
         self.month_details: dict[tuple[SummaryTimeframe, str], SummaryMonthDetail] = {}
@@ -215,7 +222,14 @@ class SummaryPageState:
         self.inspector_generation: int = 0
 
     def months_for_current_tf(self) -> list[SummaryMonthMeta]:
-        return [m for m in self.months_all if m.timeframe == self.timeframe]
+        return [
+            m
+            for m in self.months_all
+            if m.timezone == self.timezone and m.timeframe == self.timeframe
+        ]
+
+    def available_timeframes_on_disk(self) -> set[SummaryTimeframe]:
+        return {m.timeframe for m in self.months_all if m.timezone == self.timezone}
 
     def ordered_sessions(self, session_set: set[SummarySession]) -> list[SummarySession]:
         return [s for s in SUMMARY_SESSIONS if s in session_set]
@@ -226,6 +240,7 @@ class SummaryPageState:
             params = parse_screener_params_json(self.screener_params_text)
         return ScreenerFilterSpec(
             schema_version=1,
+            timezone=self.timezone,
             timeframe=self.timeframe,
             start_month=self.start_month,
             end_month=self.end_month,
@@ -255,13 +270,16 @@ class SummaryPageState:
         (indicating that a fresh Parquet scan is needed to match the spec).
         """
         new_sessions: set[SummarySession] = set(spec.sessions) or {"rth"}
+        norm_tz = normalize_market_timezone(spec.timezone)
         needs_rescan = (
-            spec.timeframe != self.timeframe
+            norm_tz != self.timezone
+            or spec.timeframe != self.timeframe
             or new_sessions != self.screener_sessions
             or (spec.start_month is not None and spec.start_month != self.start_month)
             or (spec.end_month is not None and spec.end_month != self.end_month)
         )
 
+        self.timezone = norm_tz
         self.timeframe = spec.timeframe
         if spec.start_month is not None:
             self.start_month = spec.start_month

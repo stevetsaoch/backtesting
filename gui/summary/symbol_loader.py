@@ -29,6 +29,11 @@ from gui.summary_indicators import (
     compute_indicator_series,
     max_warmup_bars,
 )
+from market_data.summary.timeframes import get_timeframe_spec
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    normalize_market_timezone,
+)
 
 
 def _estimate_warmup_months(
@@ -38,11 +43,14 @@ def _estimate_warmup_months(
     """Conservatively estimate prior calendar months needed to satisfy ``warmup_bars``."""
     if warmup_bars <= 0:
         return 0
-    if timeframe == "1Day":
-        # Conservative ~18 trading days/month + 1 safety month
-        return math.ceil(warmup_bars / 18) + 1
-    # 1Hour RTH has ~120+ hourly bars/month + 1 safety month
-    return math.ceil(warmup_bars / 120) + 1
+    spec = get_timeframe_spec(timeframe)
+    bars_per_month = spec.approx_rth_bars_per_month
+    conservative_bpm = (
+        bars_per_month
+        if bars_per_month <= 4
+        else max(1, int(bars_per_month * 0.86))
+    )
+    return math.ceil(warmup_bars / conservative_bpm) + 1
 
 
 def _select_contiguous_warmup_months(
@@ -142,6 +150,7 @@ def load_symbol_summary(
     end_month: str | None,
     sessions: Sequence[SummarySession],
     *,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
     combine_daily: bool = True,
     indicator_requests: Sequence[IndicatorRequest] = (),
 ) -> SymbolSummaryLoadResult:
@@ -150,6 +159,7 @@ def load_symbol_summary(
     Uses PyArrow predicate pushdown on ``symbol`` and ``session`` so reading even
     10+ warm-up months from 10,000-symbol Parquets stays fast.
     """
+    tz_name = normalize_market_timezone(timezone)
     clean_symbol = symbol.strip().upper()
     active_sessions = [s for s in sessions if s in SUMMARY_SESSIONS]
     if not clean_symbol or not active_sessions:
@@ -163,10 +173,11 @@ def load_symbol_summary(
             loaded_months=(),
             warmup_months=(),
             combined_daily=False,
+            timezone=tz_name,
         )
 
     root = Path(summary_dir)
-    all_metas = discover_summary_months(root, timeframe=timeframe)
+    all_metas = discover_summary_months(root, timeframe=timeframe, timezone=tz_name)
     display_metas = select_month_range(all_metas, start_month, end_month)
     if not display_metas:
         return SymbolSummaryLoadResult(
@@ -179,6 +190,7 @@ def load_symbol_summary(
             loaded_months=(),
             warmup_months=(),
             combined_daily=False,
+            timezone=tz_name,
         )
 
     # Determine strictly contiguous prior calendar months for rolling indicator warm-up
@@ -224,21 +236,23 @@ def load_symbol_summary(
             loaded_months=tuple(m.month_key for m in display_metas),
             warmup_months=tuple(m.month_key for m in warmup_metas),
             combined_daily=False,
+            timezone=tz_name,
         )
 
     extra_columns = tuple(sorted(extra_cols_set))
     full_df = pd.concat(frames, ignore_index=True)
     ts_col = "started_at_local" if "started_at_local" in full_df.columns else "started_at_et"
-    full_df = full_df.sort_values([ts_col, "date"], kind="mergesort").reset_index(
+    sort_col = "started_at_utc" if "started_at_utc" in full_df.columns else ts_col
+    full_df = full_df.sort_values([sort_col, "date"], kind="mergesort").reset_index(
         drop=True
     )
 
-    should_combine = (
-        timeframe == "1Day" and combine_daily and len(active_sessions) > 1
-    )
+    spec = get_timeframe_spec(timeframe)
+    is_daily_plus = spec.kind in ("daily", "weekly", "monthly")
+    should_combine = is_daily_plus and combine_daily and len(active_sessions) > 1
     if should_combine:
         full_df = combine_daily_sessions_df(full_df, extra_columns=extra_columns)
-    elif timeframe == "1Day" and len(active_sessions) == 1:
+    elif is_daily_plus and len(active_sessions) == 1:
         full_df["timestamp"] = pd.to_datetime(full_df["date"])
     else:
         full_df["timestamp"] = pd.to_datetime(full_df[ts_col])
@@ -269,4 +283,5 @@ def load_symbol_summary(
         loaded_months=tuple(m.month_key for m in display_metas),
         warmup_months=tuple(m.month_key for m in warmup_metas),
         combined_daily=should_combine,
+        timezone=tz_name,
     )

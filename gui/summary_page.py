@@ -13,10 +13,13 @@ from loguru import logger
 from nicegui import run, ui
 
 from gui.components.nav import apply_viewer_theme, render_top_nav
-from gui.models import SummaryTimeframe
+from gui.models import SUMMARY_TIMEFRAMES, SummaryTimeframe
 from gui.settings import GuiSettings
 from gui.summary.coverage_tab import CoverageTabController, build_coverage_tab
-from gui.summary.discovery import discover_summary_months
+from gui.summary.discovery import (
+    discover_summary_months,
+    discover_summary_timezones,
+)
 from gui.summary.inspector_tab import InspectorTabController, build_inspector_tab
 from gui.summary.page_state import (
     COVERAGE_TABLE_COLUMNS,
@@ -25,6 +28,11 @@ from gui.summary.page_state import (
     SummaryPageState,
 )
 from gui.summary.screener_tab import ScreenerTabController, build_screener_tab
+from market_data.summary.timeframes import get_timeframe_spec
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    resolve_market_timezone,
+)
 
 __all__ = [
     "COVERAGE_TABLE_COLUMNS",
@@ -46,6 +54,8 @@ def register_summary_page(settings: GuiSettings) -> None:
 
         # Forward-declared shared UI & tab controller handles
         tabs: ui.tabs
+        timezone_select: ui.select
+        timeframe_select: ui.select
         start_month_select: ui.select
         end_month_select: ui.select
         rescan_btn: ui.button
@@ -54,6 +64,28 @@ def register_summary_page(settings: GuiSettings) -> None:
         coverage_ctrl: CoverageTabController
         screener_ctrl: ScreenerTabController
         inspector_ctrl: InspectorTabController
+
+        def _build_timeframe_options() -> dict[SummaryTimeframe, str]:
+            available = state.available_timeframes_on_disk()
+            return {
+                tf: (f"{tf} ●" if tf in available else tf)
+                for tf in SUMMARY_TIMEFRAMES
+            }
+
+        def sync_timezone_and_timeframe_selectors() -> None:
+            tz_infos = list(state.discovered_timezones)
+            if not tz_infos:
+                tz_infos = [resolve_market_timezone(state.timezone)]
+            elif all(info.iana_name != state.timezone for info in tz_infos):
+                tz_infos.append(resolve_market_timezone(state.timezone))
+            tz_options = {info.iana_name: info.display_label for info in tz_infos}
+            timezone_select.options = tz_options
+            timezone_select.value = state.timezone
+            timezone_select.update()
+
+            timeframe_select.options = _build_timeframe_options()
+            timeframe_select.value = state.timeframe
+            timeframe_select.update()
 
         def set_loading(loading: bool) -> None:
             if loading:
@@ -109,16 +141,33 @@ def register_summary_page(settings: GuiSettings) -> None:
             set_status(f"Scanning {state.summary_dir}...")
             t0 = time.perf_counter()
             try:
-                metas = await run.io_bound(discover_summary_months, state.summary_dir, None)
+                tzs = await run.io_bound(discover_summary_timezones, state.summary_dir)
+                if gen != state.scan_generation:
+                    return
+                state.discovered_timezones = tzs
+                if tzs and all(info.iana_name != state.timezone for info in tzs):
+                    state.timezone = tzs[0].iana_name
+                metas = await run.io_bound(
+                    discover_summary_months,
+                    state.summary_dir,
+                    None,
+                    timezone=state.timezone,
+                )
                 if gen != state.scan_generation:
                     return
                 state.months_all = metas
+                sync_timezone_and_timeframe_selectors()
                 sync_month_selectors()
+                inspector_ctrl.set_combine_visible(
+                    get_timeframe_spec(state.timeframe).kind
+                    in ("daily", "weekly", "monthly")
+                )
                 coverage_ctrl.refresh_views()
                 await inspector_ctrl.refresh_symbol_list()
                 ms = (time.perf_counter() - t0) * 1000.0
+                tz_label = resolve_market_timezone(state.timezone).display_label
                 set_status(
-                    f"Discovered {len(metas):,} summary files in {state.summary_dir} ({ms:.0f} ms)"
+                    f"Discovered {len(metas):,} summary files for {tz_label} in {state.summary_dir} ({ms:.0f} ms)"
                 )
             except Exception as exc:
                 if gen != state.scan_generation:
@@ -130,11 +179,30 @@ def register_summary_page(settings: GuiSettings) -> None:
                 if gen == state.scan_generation:
                     set_loading(False)
 
-        async def on_timeframe_change(new_tf: SummaryTimeframe) -> None:
+        async def on_timezone_change(new_tz: str | None) -> None:
+            if not new_tz or new_tz == state.timezone:
+                return
+            state.timezone = new_tz
+            state.selected_coverage_month = None
+            state.month_details.clear()
+            state.screener_raw_rows = []
+            state.screener_result = None
+            state.inspector_result = None
+            await rescan_summary_dir()
+            if state.active_tab == "screener" and state.start_month:
+                await screener_ctrl.run_scan()
+            elif state.active_tab == "inspector" and state.inspector_symbol:
+                await inspector_ctrl.load_symbol()
+
+        async def on_timeframe_change(new_tf: SummaryTimeframe | None) -> None:
+            if not new_tf or new_tf == state.timeframe:
+                return
             state.timeframe = new_tf
             state.selected_coverage_month = None
             sync_month_selectors()
-            inspector_ctrl.set_combine_visible(new_tf == "1Day")
+            inspector_ctrl.set_combine_visible(
+                get_timeframe_spec(new_tf).kind in ("daily", "weekly", "monthly")
+            )
             coverage_ctrl.refresh_views()
             await inspector_ctrl.refresh_symbol_list()
             if state.active_tab == "screener" and state.start_month:
@@ -192,11 +260,23 @@ def register_summary_page(settings: GuiSettings) -> None:
                                     "dense color=primary"
                                 )
 
-                    ui.toggle(
-                        {"1Day": "1Day", "1Hour": "1Hour"},
+                    timezone_select = ui.select(
+                        options={
+                            DEFAULT_MARKET_TIMEZONE: resolve_market_timezone(
+                                DEFAULT_MARKET_TIMEZONE
+                            ).display_label
+                        },
+                        value=state.timezone,
+                        label="Timezone",
+                        on_change=lambda e: on_timezone_change(e.value),
+                    ).props("dense outlined stack-label options-dense").classes("w-56")
+
+                    timeframe_select = ui.select(
+                        options={tf: tf for tf in SUMMARY_TIMEFRAMES},
                         value=state.timeframe,
+                        label="Timeframe",
                         on_change=lambda e: on_timeframe_change(e.value),
-                    ).props("dense no-caps toggle-color=primary")
+                    ).props("dense outlined stack-label options-dense").classes("w-32")
 
                     start_month_select = ui.select(
                         options=[],

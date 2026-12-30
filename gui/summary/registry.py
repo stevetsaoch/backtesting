@@ -24,6 +24,7 @@ from market_data.summary.screener_registry import (
     ScreenerMetricDef,
     format_bound,
 )
+from market_data.summary.timezones import DEFAULT_MARKET_TIMEZONE
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,7 @@ class SymbolSummaryLoadResult:
     loaded_months: tuple[str, ...]
     warmup_months: tuple[str, ...]
     combined_daily: bool
+    timezone: str = DEFAULT_MARKET_TIMEZONE
 
 
 __all__ = [

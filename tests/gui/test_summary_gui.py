@@ -559,5 +559,213 @@ class TestSummaryChartsAndDeepLink(unittest.TestCase):
         self.assertEqual(resolve_symbol_query_param(refs, "ZZZ"), (None, None))
 
 
+class TestPhase8MultiTimezoneAndTimeframeLoader(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_summary_caches()
+
+    def test_estimate_warmup_months_across_timeframes(self) -> None:
+        from gui.summary.symbol_loader import _estimate_warmup_months
+
+        self.assertEqual(_estimate_warmup_months(0, "1Day"), 0)
+        self.assertEqual(_estimate_warmup_months(20, "1Month"), 21)
+        self.assertEqual(_estimate_warmup_months(20, "1Week"), 6)
+        self.assertEqual(_estimate_warmup_months(20, "1Day"), 3)
+        self.assertEqual(_estimate_warmup_months(50, "1Hour"), 2)
+        self.assertEqual(_estimate_warmup_months(50, "5Min"), 2)
+        self.assertEqual(_estimate_warmup_months(50, "5Sec"), 2)
+
+    def test_load_symbol_summary_multi_timezone_timeframes_and_legacy_et(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) new_york 5Sec
+            _write_summary_parquet(
+                root / "new_york" / "5Sec" / "2024-02.parquet",
+                [
+                    {
+                        **_make_summary_row(
+                            symbol="AAPL",
+                            day=datetime.date(2024, 2, 2),
+                            session="rth",
+                            o=185.0,
+                            c=185.5,
+                        ),
+                        "started_at_local": datetime.datetime(2024, 2, 2, 9, 30, 0),
+                        "ended_at_local": datetime.datetime(2024, 2, 2, 9, 30, 5),
+                        "started_at_utc": datetime.datetime(2024, 2, 2, 14, 30, 0),
+                        "ended_at_utc": datetime.datetime(2024, 2, 2, 14, 30, 5),
+                    },
+                    {
+                        **_make_summary_row(
+                            symbol="AAPL",
+                            day=datetime.date(2024, 2, 2),
+                            session="rth",
+                            o=185.5,
+                            c=186.0,
+                        ),
+                        "started_at_local": datetime.datetime(2024, 2, 2, 9, 30, 5),
+                        "ended_at_local": datetime.datetime(2024, 2, 2, 9, 30, 10),
+                        "started_at_utc": datetime.datetime(2024, 2, 2, 14, 30, 5),
+                        "ended_at_utc": datetime.datetime(2024, 2, 2, 14, 30, 10),
+                    },
+                ],
+            )
+            res_5s = load_symbol_summary(
+                root,
+                "AAPL",
+                "5Sec",
+                "2024-02",
+                "2024-02",
+                ["rth"],
+                timezone="America/New_York",
+            )
+            self.assertEqual(res_5s.timezone, "America/New_York")
+            self.assertEqual(len(res_5s.display_df), 2)
+            self.assertFalse(res_5s.combined_daily)
+
+            # 2) new_york 1Week with 2 sessions -> supports combine_daily toggle!
+            _write_summary_parquet(
+                root / "new_york" / "1Week" / "2024-02.parquet",
+                [
+                    _make_summary_row(
+                        symbol="AAPL",
+                        day=datetime.date(2024, 2, 2),
+                        session="pre",
+                        start_hour=4,
+                        start_minute=0,
+                        end_hour=9,
+                        end_minute=30,
+                        o=180.0,
+                        c=181.0,
+                        volume=1000.0,
+                    ),
+                    _make_summary_row(
+                        symbol="AAPL",
+                        day=datetime.date(2024, 2, 2),
+                        session="rth",
+                        o=181.0,
+                        c=185.0,
+                        volume=5000.0,
+                    ),
+                ],
+            )
+            res_w_comb = load_symbol_summary(
+                root,
+                "AAPL",
+                "1Week",
+                "2024-02",
+                "2024-02",
+                ["pre", "rth"],
+                combine_daily=True,
+            )
+            self.assertTrue(res_w_comb.combined_daily)
+            self.assertEqual(len(res_w_comb.display_df), 1)
+            self.assertAlmostEqual(float(res_w_comb.display_df.iloc[0]["volume"]), 6000.0)
+
+            res_w_sep = load_symbol_summary(
+                root,
+                "AAPL",
+                "1Week",
+                "2024-02",
+                "2024-02",
+                ["pre", "rth"],
+                combine_daily=False,
+            )
+            self.assertFalse(res_w_sep.combined_daily)
+            self.assertEqual(len(res_w_sep.display_df), 2)
+
+            # 3) tokyo 1Day
+            _write_summary_parquet(
+                root / "tokyo" / "1Day" / "2024-02.parquet",
+                [
+                    _make_summary_row(
+                        symbol="7203",
+                        day=datetime.date(2024, 2, 2),
+                        session="rth",
+                        o=3000.0,
+                        c=3050.0,
+                    )
+                ],
+            )
+            res_tokyo = load_symbol_summary(
+                root,
+                "7203",
+                "1Day",
+                "2024-02",
+                "2024-02",
+                ["rth"],
+                timezone="tokyo",
+            )
+            self.assertEqual(res_tokyo.timezone, "Asia/Tokyo")
+            self.assertEqual(len(res_tokyo.display_df), 1)
+
+            # 4) Legacy started_at_et Parquet fallback
+            leg_root = Path(tmp) / "legacy"
+            leg_path = leg_root / "1Day" / "2024-02.parquet"
+            leg_path.parent.mkdir(parents=True, exist_ok=True)
+            pq.write_table(
+                pa.table(
+                    {
+                        "symbol": ["MSFT"],
+                        "date": [datetime.date(2024, 2, 2)],
+                        "started_at_et": [datetime.datetime(2024, 2, 2, 9, 30)],
+                        "ended_at_et": [datetime.datetime(2024, 2, 2, 16, 0)],
+                        "started_at_utc": [datetime.datetime(2024, 2, 2, 14, 30)],
+                        "ended_at_utc": [datetime.datetime(2024, 2, 2, 21, 0)],
+                        "session": ["rth"],
+                        "open": [400.0],
+                        "high": [405.0],
+                        "low": [398.0],
+                        "close": [404.0],
+                        "volume": [2000.0],
+                        "vwap": [402.0],
+                        "dollar_volume": [804000.0],
+                        "trade_count": [100],
+                        "bar_count": [390],
+                    }
+                ),
+                leg_path,
+            )
+            res_leg = load_symbol_summary(
+                leg_root, "MSFT", "1Day", "2024-02", "2024-02", ["rth"]
+            )
+            self.assertEqual(len(res_leg.display_df), 1)
+            self.assertIn("started_at_local", res_leg.display_df.columns)
+
+    def test_page_state_json_roundtrip_with_timezone_and_legacy_json(self) -> None:
+        from gui.settings import GuiSettings
+        from gui.summary.page_state import SummaryPageState
+
+        settings = GuiSettings(
+            catalog_path=Path("/tmp/cat"),
+            events_dir=Path("/tmp/ev"),
+            summary_dir=Path("/tmp/sum"),
+        )
+        state = SummaryPageState(settings)
+        state.timezone = "Asia/Tokyo"
+        state.timeframe = "1Week"
+        state.start_month = "2024-01"
+        state.end_month = "2024-02"
+        spec = state.build_screener_spec()
+        self.assertEqual(spec.timezone, "Asia/Tokyo")
+        self.assertEqual(spec.timeframe, "1Week")
+
+        # Round-trip via JSON into a fresh SummaryPageState
+        json_text = spec.model_dump_json()
+        state2 = SummaryPageState(settings)
+        needs_rescan = state2.apply_screener_spec(
+            ScreenerFilterSpec.model_validate_json(json_text)
+        )
+        self.assertTrue(needs_rescan)
+        self.assertEqual(state2.timezone, "Asia/Tokyo")
+        self.assertEqual(state2.timeframe, "1Week")
+
+        # Legacy JSON without timezone defaults cleanly to America/New_York
+        legacy_spec = ScreenerFilterSpec.model_validate_json(
+            '{"timeframe": "1Hour", "sessions": ["rth"]}'
+        )
+        self.assertEqual(legacy_spec.timezone, "America/New_York")
+        self.assertEqual(legacy_spec.timeframe, "1Hour")
+
+
 if __name__ == "__main__":
     unittest.main()
