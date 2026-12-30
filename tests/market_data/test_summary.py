@@ -38,6 +38,7 @@ from market_data.summary.protocol import (
     write_parquet_atomic,
 )
 from market_data.summary.repository import SummaryIndexRepository
+from market_data.summary.timeframes import validate_summary_assignment
 from market_data.summary.runner import MarketDataSummaryRunner, parse_year_month
 from schemas import MarketDataConfig
 
@@ -987,8 +988,8 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
             self.assertEqual(len(bundle.batch_calls), 2)  # single pass per month!
 
             # Verify Jan 2024 captured the 19:30 EST bar from Feb's UTC file!
-            jan_day_path = summary_dir / JOB_BAR_1DAY_ET / "2024-01.parquet"
-            feb_day_path = summary_dir / JOB_BAR_1DAY_ET / "2024-02.parquet"
+            jan_day_path = summary_dir / "new_york" / JOB_BAR_1DAY_ET / "2024-01.parquet"
+            feb_day_path = summary_dir / "new_york" / JOB_BAR_1DAY_ET / "2024-02.parquet"
             jan_df = pq.read_table(jan_day_path).to_pandas()
             feb_df = pq.read_table(feb_day_path).to_pandas()
             self.assertEqual(set(jan_df["session"]), {"rth", "post"})
@@ -1225,7 +1226,9 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
             dry_report = runner_ok.run(job_names=["custom_test_summary"], dry_run=True)
             self.assertEqual(dry_report.months_built, 1)
             self.assertEqual(idx_repo.upsert_calls, 0)
-            self.assertFalse((summary_dir / "custom_test_summary" / "2024-03.parquet").exists())
+            self.assertFalse(
+                (summary_dir / "new_york" / "custom_test_summary" / "2024-03.parquet").exists()
+            )
 
             # Failing job reports failure without writing broken rows to summary_index
             runner_fail = MarketDataSummaryRunner(
@@ -1240,6 +1243,299 @@ class TestMarketDataSummaryRunner(unittest.TestCase):
             self.assertEqual(fail_report.months_failed, 1)
             self.assertIn("boom in custom job", fail_report.failed_items[0])
             self.assertNotIn(("custom_test_summary", 2024, 3), idx_repo.rows)
+
+    def test_multi_source_and_multi_timezone_layout_and_weekly_watermark(self) -> None:
+        class _MultiTzCalendarRepo:
+            def __init__(self, days: Sequence[MarketCalendarFields]) -> None:
+                self._days = sorted(days, key=lambda c: c.date)
+
+            def get_range(
+                self,
+                start_date: datetime.date,
+                end_date: datetime.date,
+                *,
+                timezone: str = "America/New_York",
+            ) -> list[MarketCalendarFields]:
+                return [
+                    c
+                    for c in self._days
+                    if c.timezone == timezone and start_date <= c.date <= end_date
+                ]
+
+        class _MultiTzIndexRepo:
+            def __init__(self) -> None:
+                self.rows: dict[tuple[str, str, int, int], SummaryIndexRecord] = {}
+                self.symbols: dict[tuple[str, str, int, int], dict[str, int]] = {}
+
+            def get_by_month(
+                self,
+                year: int,
+                month: int,
+                *,
+                timeframes: Sequence[str] | None = None,
+                timezone: str = "America/New_York",
+            ) -> dict[str, SummaryIndexRecord]:
+                out: dict[str, SummaryIndexRecord] = {}
+                for (tz, tf, y, m), rec in self.rows.items():
+                    if tz == timezone and y == year and m == month:
+                        if timeframes is None or tf in timeframes:
+                            out[tf] = rec
+                return out
+
+            def upsert(
+                self,
+                record: SummaryIndexRecord,
+                *,
+                symbol_row_counts: Sequence[tuple[str, int]] | None = None,
+            ) -> None:
+                key = (record.timezone, record.timeframe, record.year, record.month)
+                self.rows[key] = record
+                if symbol_row_counts is not None:
+                    self.symbols[key] = {s: c for s, c in symbol_row_counts}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_dir = root / "raw"
+            summary_dir = root / "summary"
+
+            cal_days: list[MarketCalendarFields] = [
+                _make_cal_day(datetime.date(2024, 1, 29)),
+                _make_cal_day(datetime.date(2024, 1, 31)),
+                _make_cal_day(datetime.date(2024, 2, 2)),
+                MarketCalendarFields(
+                    timezone="Asia/Tokyo",
+                    date=datetime.date(2024, 1, 29),
+                    open=datetime.datetime(2024, 1, 29, 9, 0),
+                    close=datetime.datetime(2024, 1, 29, 15, 0),
+                    open_utc=datetime.datetime(2024, 1, 29, 0, 0),
+                    close_utc=datetime.datetime(2024, 1, 29, 6, 0),
+                    session_open=datetime.datetime(2024, 1, 29, 9, 0),
+                    session_close=datetime.datetime(2024, 1, 29, 15, 0),
+                    session_open_utc=datetime.datetime(2024, 1, 29, 0, 0),
+                    session_close_utc=datetime.datetime(2024, 1, 29, 6, 0),
+                ),
+                MarketCalendarFields(
+                    timezone="Asia/Tokyo",
+                    date=datetime.date(2024, 2, 2),
+                    open=datetime.datetime(2024, 2, 2, 9, 0),
+                    close=datetime.datetime(2024, 2, 2, 15, 0),
+                    open_utc=datetime.datetime(2024, 2, 2, 0, 0),
+                    close_utc=datetime.datetime(2024, 2, 2, 6, 0),
+                    session_open=datetime.datetime(2024, 2, 2, 9, 0),
+                    session_close=datetime.datetime(2024, 2, 2, 15, 0),
+                    session_open_utc=datetime.datetime(2024, 2, 2, 0, 0),
+                    session_close_utc=datetime.datetime(2024, 2, 2, 6, 0),
+                ),
+            ]
+            cal_repo = _MultiTzCalendarRepo(cal_days)
+            idx_repo = _MultiTzIndexRepo()
+
+            sec_feb_path = raw_dir / "1Sec" / "AAPL_2024-02.parquet"
+            _write_raw_1min_parquet(
+                sec_feb_path,
+                [
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 2, 2), 9, 30)
+                        + datetime.timedelta(seconds=2),
+                        "open": 100.0,
+                        "high": 101.0,
+                        "low": 99.5,
+                        "close": 100.5,
+                        "volume": 50.0,
+                        "trade_count": 3.0,
+                        "vwap": 100.2,
+                    },
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 2, 2), 9, 30)
+                        + datetime.timedelta(seconds=12),
+                        "open": 100.5,
+                        "high": 102.0,
+                        "low": 100.0,
+                        "close": 101.5,
+                        "volume": 75.0,
+                        "trade_count": 5.0,
+                        "vwap": 101.0,
+                    },
+                ],
+            )
+            min_jan_path = raw_dir / "1Min" / "AAPL_2024-01.parquet"
+            min_feb_path = raw_dir / "1Min" / "AAPL_2024-02.parquet"
+            _write_raw_1min_parquet(
+                min_jan_path,
+                [
+                    {
+                        "timestamp": datetime.datetime(2024, 1, 29, 1, 0),
+                        "open": 95.0,
+                        "high": 96.0,
+                        "low": 94.0,
+                        "close": 95.5,
+                        "volume": 40.0,
+                    },
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 1, 29), 10, 0),
+                        "open": 100.0,
+                        "high": 102.0,
+                        "low": 99.0,
+                        "close": 101.0,
+                        "volume": 100.0,
+                    },
+                ],
+            )
+            _write_raw_1min_parquet(
+                min_feb_path,
+                [
+                    {
+                        "timestamp": datetime.datetime(2024, 2, 2, 2, 0),
+                        "open": 96.0,
+                        "high": 98.0,
+                        "low": 95.0,
+                        "close": 97.5,
+                        "volume": 60.0,
+                    },
+                    {
+                        "timestamp": _et_to_utc(datetime.date(2024, 2, 2), 14, 0),
+                        "open": 101.0,
+                        "high": 105.0,
+                        "low": 100.5,
+                        "close": 104.0,
+                        "volume": 200.0,
+                    },
+                ],
+            )
+
+            t1 = datetime.datetime(2024, 2, 3, 12, 0)
+            bar_records = [
+                BarIndexRecord(
+                    symbol="AAPL",
+                    timeframe="1Sec",
+                    year=2024,
+                    month=2,
+                    started_at=datetime.datetime(2024, 2, 1),
+                    ended_at=datetime.datetime(2024, 3, 1),
+                    file_path=str(sec_feb_path),
+                    is_audited=True,
+                    audited_at=t1,
+                ),
+                BarIndexRecord(
+                    symbol="AAPL",
+                    timeframe="1Min",
+                    year=2024,
+                    month=1,
+                    started_at=datetime.datetime(2024, 1, 1),
+                    ended_at=datetime.datetime(2024, 2, 1),
+                    file_path=str(min_jan_path),
+                    is_audited=True,
+                    audited_at=t1,
+                ),
+                BarIndexRecord(
+                    symbol="AAPL",
+                    timeframe="1Min",
+                    year=2024,
+                    month=2,
+                    started_at=datetime.datetime(2024, 2, 1),
+                    ended_at=datetime.datetime(2024, 3, 1),
+                    file_path=str(min_feb_path),
+                    is_audited=True,
+                    audited_at=t1,
+                ),
+            ]
+            bar_repo = _FakeBarIndexRepo(bar_records)
+
+            ny_runner = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=bar_repo,
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+                market_timezone="America/New_York",
+            )
+            ny_assignments = (
+                validate_summary_assignment("1Sec", ("5Sec", "15Sec")),
+                validate_summary_assignment(
+                    "1Min", ("5Min", "1Hour", "1Day", "1Week", "1Month")
+                ),
+            )
+            ny_report = ny_runner.run(assignments=ny_assignments, max_workers=1)
+            self.assertEqual(ny_report.timezone, "America/New_York")
+            self.assertEqual(ny_report.timezone_slug, "new_york")
+            self.assertEqual(ny_report.months_failed, 0)
+            self.assertTrue((summary_dir / "new_york" / "5Sec" / "2024-02.parquet").is_file())
+            self.assertTrue((summary_dir / "new_york" / "15Sec" / "2024-02.parquet").is_file())
+            self.assertTrue((summary_dir / "new_york" / "5Min" / "2024-02.parquet").is_file())
+            self.assertTrue((summary_dir / "new_york" / "1Week" / "2024-02.parquet").is_file())
+            self.assertTrue((summary_dir / "new_york" / "1Month" / "2024-02.parquet").is_file())
+            self.assertEqual(
+                idx_repo.rows[("America/New_York", "5Sec", 2024, 2)].source_timeframe,
+                "1Sec",
+            )
+            self.assertEqual(
+                idx_repo.rows[("America/New_York", "1Week", 2024, 2)].source_timeframe,
+                "1Min",
+            )
+            self.assertEqual(
+                idx_repo.rows[("America/New_York", "1Week", 2024, 2)].source_file_count,
+                2,
+            )
+
+            ny_rerun = ny_runner.run(assignments=ny_assignments, max_workers=1)
+            self.assertEqual(ny_rerun.months_built, 0)
+
+            # Advance Jan 2024 audited_at -> invalidates Feb 2024 1Week (prior-month peek)!
+            bar_records[1] = bar_records[1].model_copy(
+                update={"audited_at": datetime.datetime(2024, 2, 4, 12, 0)}
+            )
+            bar_repo_updated = _FakeBarIndexRepo(bar_records)
+            ny_runner_updated = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=bar_repo_updated,
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+                market_timezone="America/New_York",
+            )
+            feb_only = ny_runner_updated.run(
+                assignments=(validate_summary_assignment("1Min", ("1Day", "1Week")),),
+                start_ym=(2024, 2),
+                end_ym=(2024, 2),
+                max_workers=1,
+            )
+            self.assertEqual(feb_only.months_built, 1)
+            self.assertEqual(feb_only.months_skipped_up_to_date, 1)
+
+            # Multi-timezone build in Asia/Tokyo -> disjoint summary/tokyo/ folder & index rows
+            tokyo_runner = MarketDataSummaryRunner(
+                summary_dir=summary_dir,
+                bar_index_repo=bar_repo,
+                calendar_repo=cal_repo,
+                summary_index_repo=idx_repo,
+                market_timezone="tokyo",
+            )
+            tokyo_report = tokyo_runner.run(
+                assignments=(validate_summary_assignment("1Min", ("1Day", "1Week")),),
+                max_workers=1,
+            )
+            self.assertEqual(tokyo_report.timezone, "Asia/Tokyo")
+            self.assertEqual(tokyo_report.timezone_slug, "tokyo")
+            self.assertTrue((summary_dir / "tokyo" / "1Day" / "2024-02.parquet").is_file())
+            self.assertTrue((summary_dir / "tokyo" / "1Week" / "2024-02.parquet").is_file())
+            self.assertIn(("Asia/Tokyo", "1Day", 2024, 2), idx_repo.rows)
+            self.assertIn(("America/New_York", "1Day", 2024, 2), idx_repo.rows)
+
+            # Fail-fast on invalid timezone or 1Tick
+            with self.assertRaises(ValueError):
+                MarketDataSummaryRunner(
+                    summary_dir=summary_dir,
+                    bar_index_repo=bar_repo,
+                    calendar_repo=cal_repo,
+                    summary_index_repo=idx_repo,
+                    market_timezone="Mars/Olympus",
+                )
+            with self.assertRaises(ValueError):
+                MarketDataSummaryRunner(
+                    summary_dir=summary_dir,
+                    bar_index_repo=bar_repo,
+                    calendar_repo=cal_repo,
+                    summary_index_repo=idx_repo,
+                    source_timeframe="1Tick",
+                )
 
 
 class TestSummaryConfigAndHelpers(unittest.TestCase):

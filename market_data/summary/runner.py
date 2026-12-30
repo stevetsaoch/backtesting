@@ -3,11 +3,12 @@ from __future__ import annotations
 import argparse
 import calendar as py_calendar
 import datetime
+import inspect
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, cast
 
 import numpy as np
 from loguru import logger
@@ -22,9 +23,10 @@ from market_data.schemas import (
 from market_data.summary.bar_aggregator import (
     JOB_BAR_1DAY_ET,
     JOB_BAR_1HOUR_ET,
-    ETBarSummaryBundle,
+    MarketBarSummaryBundle,
     build_calendar_month_segments,
-    et_month_bounds,
+    build_calendar_week_segments,
+    local_month_bounds,
 )
 from market_data.summary.protocol import (
     MonthSummaryContext,
@@ -34,6 +36,7 @@ from market_data.summary.protocol import (
     write_parquet_atomic,
 )
 from market_data.summary.timeframes import (
+    RAW_TO_SUMMARY_TIMEFRAMES,
     RawTimeframe,
     SummaryAssignment,
     normalize_raw_timeframe,
@@ -41,6 +44,7 @@ from market_data.summary.timeframes import (
     validate_summary_assignment,
 )
 from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
     normalize_market_timezone,
     timezone_to_slug,
 )
@@ -186,6 +190,7 @@ class _NoOpSummaryIndexStore:
         month: int,
         *,
         timeframes: Sequence[str] | None = None,
+        timezone: str = DEFAULT_MARKET_TIMEZONE,
     ) -> dict[str, SummaryIndexRecord]:
         return {}
 
@@ -196,6 +201,13 @@ class _NoOpSummaryIndexStore:
         symbol_row_counts: Sequence[tuple[str, int]] | None = None,
     ) -> None:
         return None
+
+
+def _supports_kwarg(fn: object, kwarg_name: str) -> bool:
+    sig = inspect.signature(cast(Callable[..., object], fn))
+    return kwarg_name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 def _prev_ym(year: int, month: int) -> tuple[int, int]:
@@ -258,7 +270,7 @@ def _is_up_to_date(
 
 
 class MarketDataSummaryRunner:
-    """Orchestrates incremental monthly market_data summary jobs."""
+    """Orchestrates incremental multi-source, multi-timezone monthly market_data summary jobs."""
 
     def __init__(
         self,
@@ -268,6 +280,7 @@ class MarketDataSummaryRunner:
         calendar_repo: CalendarRangeReader,
         summary_index_repo: SummaryIndexStore,
         source_timeframe: str = "1Min",
+        market_timezone: str = DEFAULT_MARKET_TIMEZONE,
         bundles: Sequence[MultiOutputSummaryJob] | None = None,
         jobs: Sequence[SummaryJob] | None = None,
         index_tracking_enabled: bool = True,
@@ -277,18 +290,37 @@ class MarketDataSummaryRunner:
         self._bar_index_repo = bar_index_repo
         self._calendar_repo = calendar_repo
         self._summary_index_repo = summary_index_repo
+        self._market_timezone = normalize_market_timezone(market_timezone)
+        self._tz_slug = timezone_to_slug(self._market_timezone)
         self._source_timeframe = source_timeframe
         self._index_tracking_enabled = index_tracking_enabled
         self._now_fn = now_fn
+        self._cal_supports_tz = _supports_kwarg(calendar_repo.get_range, "timezone")
+        self._idx_supports_tz = _supports_kwarg(
+            summary_index_repo.get_by_month, "timezone"
+        )
 
         self._bundles: dict[str, MultiOutputSummaryJob] = {}
         self._standalone_jobs: dict[str, SummaryJob] = {}
 
-        effective_bundles: Sequence[MultiOutputSummaryJob] = (
-            bundles
-            if bundles is not None
-            else (ETBarSummaryBundle(source_timeframe=source_timeframe),)
-        )
+        effective_bundles: Sequence[MultiOutputSummaryJob]
+        if bundles is not None:
+            effective_bundles = bundles
+        else:
+            norm_src = normalize_raw_timeframe(source_timeframe)
+            allowed_targets = RAW_TO_SUMMARY_TIMEFRAMES[norm_src]
+            if not allowed_targets:
+                raise ValueError(
+                    f"Raw source {norm_src!r} does not support any summary timeframes."
+                )
+            effective_bundles = (
+                MarketBarSummaryBundle(
+                    source_timeframe=norm_src,
+                    target_timeframes=allowed_targets,
+                    market_timezone=self._market_timezone,
+                ),
+            )
+
         for bundle in effective_bundles:
             for jname in bundle.job_names:
                 if jname in self._bundles or jname in self._standalone_jobs:
@@ -302,8 +334,49 @@ class MarketDataSummaryRunner:
                 self._standalone_jobs[job.name] = job
 
     @property
+    def market_timezone(self) -> str:
+        return self._market_timezone
+
+    @property
+    def timezone_slug(self) -> str:
+        return self._tz_slug
+
+    @property
     def registered_jobs(self) -> tuple[str, ...]:
         return tuple(list(self._bundles.keys()) + list(self._standalone_jobs.keys()))
+
+    def _get_calendar_range(
+        self,
+        start_date: datetime.date,
+        end_date: datetime.date,
+    ) -> list[MarketCalendarFields]:
+        if self._cal_supports_tz:
+            return self._calendar_repo.get_range(
+                start_date, end_date, timezone=self._market_timezone  # type: ignore[call-arg]
+            )
+        return [
+            c
+            for c in self._calendar_repo.get_range(start_date, end_date)
+            if normalize_market_timezone(c.timezone) == self._market_timezone
+        ]
+
+    def _get_existing_by_month(
+        self,
+        year: int,
+        month: int,
+        *,
+        timeframes: Sequence[str],
+    ) -> dict[str, SummaryIndexRecord]:
+        if self._idx_supports_tz:
+            return self._summary_index_repo.get_by_month(
+                year,
+                month,
+                timeframes=timeframes,
+                timezone=self._market_timezone,  # type: ignore[call-arg]
+            )
+        return self._summary_index_repo.get_by_month(
+            year, month, timeframes=timeframes
+        )
 
     def _resolve_requested_jobs(
         self, job_names: Sequence[str] | None
@@ -324,7 +397,12 @@ class MarketDataSummaryRunner:
         return tuple(deduped)
 
     def _output_path(self, timeframe: str, year: int, month: int) -> Path:
-        return self._summary_dir / timeframe / f"{year:04d}-{month:02d}.parquet"
+        return (
+            self._summary_dir
+            / self._tz_slug
+            / timeframe
+            / f"{year:04d}-{month:02d}.parquet"
+        )
 
     def run_month(
         self,
@@ -336,27 +414,63 @@ class MarketDataSummaryRunner:
         prev_records: Sequence[BarIndexRecord],
         next_records: Sequence[BarIndexRecord],
         calendar_days: Sequence[MarketCalendarFields],
+        source_timeframe: str | None = None,
+        bundle_override: MultiOutputSummaryJob | None = None,
         is_subset: bool = False,
         max_workers: int = 4,
         force: bool = False,
         dry_run: bool = False,
     ) -> list[MonthSummaryResult]:
-        resolved_jobs = self._resolve_requested_jobs(job_names)
-        segments = build_calendar_month_segments(year, month, calendar_days)
+        eff_source_tf = (
+            source_timeframe if source_timeframe is not None else self._source_timeframe
+        )
+        if bundle_override is not None:
+            resolved_jobs = tuple(dict.fromkeys(job_names))
+        else:
+            resolved_jobs = self._resolve_requested_jobs(job_names)
 
-        # Determine which source records actually contribute to this ET month's UTC window.
-        contributing: list[BarIndexRecord] = list(primary_records)
+        segments = build_calendar_month_segments(
+            year, month, calendar_days, market_timezone=self._market_timezone
+        )
+        m_start_utc, m_end_utc = _month_utc_bounds(year, month)
+
+        # Standard contributing records for non-weekly timeframes.
+        std_contributing: list[BarIndexRecord] = list(primary_records)
         if segments is not None:
-            m_start_utc, m_end_utc = _month_utc_bounds(year, month)
             if segments.window_start_utc < m_start_utc:
-                contributing.extend(prev_records)
+                std_contributing.extend(prev_records)
             if segments.window_end_utc > m_end_utc:
-                contributing.extend(next_records)
+                std_contributing.extend(next_records)
+        std_file_count, std_max_audited = _compute_source_watermark(std_contributing)
+        std_cand_syms = len({r.symbol for r in std_contributing})
 
-        source_file_count, source_max_audited_at = _compute_source_watermark(contributing)
-        candidate_symbol_count = len({r.symbol for r in contributing})
+        # Weekly contributing records may additionally depend on prev_records for cross-month weeks.
+        week_file_count = std_file_count
+        week_max_audited = std_max_audited
+        week_cand_syms = std_cand_syms
+        if "1Week" in resolved_jobs:
+            week_segments, _weeks = build_calendar_week_segments(
+                year, month, calendar_days, market_timezone=self._market_timezone
+            )
+            week_contributing: list[BarIndexRecord] = list(primary_records)
+            if week_segments is not None:
+                if week_segments.window_start_utc < m_start_utc:
+                    week_contributing.extend(prev_records)
+                if week_segments.window_end_utc > m_end_utc:
+                    week_contributing.extend(next_records)
+            week_file_count, week_max_audited = _compute_source_watermark(
+                week_contributing
+            )
+            week_cand_syms = len({r.symbol for r in week_contributing})
 
-        existing_by_job = self._summary_index_repo.get_by_month(
+        def _watermark_for_job(
+            jname: str,
+        ) -> tuple[int, datetime.datetime | None, int]:
+            if jname == "1Week":
+                return week_file_count, week_max_audited, week_cand_syms
+            return std_file_count, std_max_audited, std_cand_syms
+
+        existing_by_job = self._get_existing_by_month(
             year, month, timeframes=resolved_jobs
         )
 
@@ -364,24 +478,27 @@ class MarketDataSummaryRunner:
         pending_jobs: list[str] = []
         for jname in resolved_jobs:
             existing = existing_by_job.get(jname)
+            j_file_count, j_max_audited, j_cand_syms = _watermark_for_job(jname)
             if is_subset:
                 if (
                     existing is not None
-                    and existing.symbol_count > candidate_symbol_count
+                    and existing.symbol_count > j_cand_syms
                     and not force
                 ):
                     logger.warning(
-                        "Skipping protected month {} {:04d}-{:02d} during subset run "
+                        "Skipping protected month {} ({}) {:04d}-{:02d} during subset run "
                         "(existing symbol_count={} > subset symbol_count={}; pass --force, "
                         "--dry-run, or a custom --summary-dir to override).",
                         jname,
+                        self._market_timezone,
                         year,
                         month,
                         existing.symbol_count,
-                        candidate_symbol_count,
+                        j_cand_syms,
                     )
                     results.append(
                         MonthSummaryResult(
+                            timezone=self._market_timezone,
                             timeframe=jname,
                             year=year,
                             month=month,
@@ -402,11 +519,12 @@ class MarketDataSummaryRunner:
 
             if not force and _is_up_to_date(
                 existing,
-                source_file_count=source_file_count,
-                source_max_audited_at=source_max_audited_at,
+                source_file_count=j_file_count,
+                source_max_audited_at=j_max_audited,
             ):
                 results.append(
                     MonthSummaryResult(
+                        timezone=self._market_timezone,
                         timeframe=jname,
                         year=year,
                         month=month,
@@ -416,7 +534,7 @@ class MarketDataSummaryRunner:
                         started_at_utc=existing.started_at_utc if existing else None,
                         ended_at_utc=existing.ended_at_utc if existing else None,
                         output_file_path=existing.output_file_path if existing else None,
-                        source_file_count=source_file_count,
+                        source_file_count=j_file_count,
                         row_count=existing.row_count if existing else 0,
                         symbol_count=existing.symbol_count if existing else 0,
                     )
@@ -430,26 +548,30 @@ class MarketDataSummaryRunner:
         context = MonthSummaryContext(
             year=year,
             month=month,
-            source_timeframe=self._source_timeframe,
+            source_timeframe=eff_source_tf,
             primary_records=tuple(primary_records),
             prev_records=tuple(prev_records),
             next_records=tuple(next_records),
             calendar_days=tuple(calendar_days),
+            market_timezone=self._market_timezone,
             max_workers=max_workers,
         )
 
         # Group pending jobs by bundle instance so bundled jobs share a single read pass.
         bundle_groups: dict[int, tuple[MultiOutputSummaryJob, list[str]]] = {}
         standalone_pending: list[SummaryJob] = []
-        for jname in pending_jobs:
-            if jname in self._bundles:
-                bundle = self._bundles[jname]
-                bid = id(bundle)
-                if bid not in bundle_groups:
-                    bundle_groups[bid] = (bundle, [])
-                bundle_groups[bid][1].append(jname)
-            else:
-                standalone_pending.append(self._standalone_jobs[jname])
+        if bundle_override is not None:
+            bundle_groups[id(bundle_override)] = (bundle_override, list(pending_jobs))
+        else:
+            for jname in pending_jobs:
+                if jname in self._bundles:
+                    bundle = self._bundles[jname]
+                    bid = id(bundle)
+                    if bid not in bundle_groups:
+                        bundle_groups[bid] = (bundle, [])
+                    bundle_groups[bid][1].append(jname)
+                else:
+                    standalone_pending.append(self._standalone_jobs[jname])
 
         for bundle, target_names in bundle_groups.values():
             try:
@@ -457,20 +579,23 @@ class MarketDataSummaryRunner:
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 logger.exception(
-                    "Summary bundle failed for {:04d}-{:02d} jobs={}: {}",
+                    "Summary bundle failed for {:04d}-{:02d} tz={} jobs={}: {}",
                     year,
                     month,
+                    self._market_timezone,
                     target_names,
                     err_msg,
                 )
                 for jname in target_names:
+                    j_file_count, _, _ = _watermark_for_job(jname)
                     results.append(
                         MonthSummaryResult(
+                            timezone=self._market_timezone,
                             timeframe=jname,
                             year=year,
                             month=month,
                             status="failed",
-                            source_file_count=source_file_count,
+                            source_file_count=j_file_count,
                             error_message=err_msg,
                         )
                     )
@@ -478,36 +603,41 @@ class MarketDataSummaryRunner:
 
             for jname in target_names:
                 out = outputs[jname]
+                j_file_count, j_max_audited, _ = _watermark_for_job(jname)
                 results.append(
                     self._persist_job_output(
                         out,
                         year=year,
                         month=month,
-                        source_file_count=source_file_count,
-                        source_max_audited_at=source_max_audited_at,
+                        source_timeframe=eff_source_tf,
+                        source_file_count=j_file_count,
+                        source_max_audited_at=j_max_audited,
                         dry_run=dry_run,
                     )
                 )
 
         for job in standalone_pending:
+            j_file_count, j_max_audited, _ = _watermark_for_job(job.name)
             try:
                 out = job.run_month(context)
             except Exception as exc:
                 err_msg = f"{type(exc).__name__}: {exc}"
                 logger.exception(
-                    "Summary job {} failed for {:04d}-{:02d}: {}",
+                    "Summary job {} failed for {:04d}-{:02d} tz={}: {}",
                     job.name,
                     year,
                     month,
+                    self._market_timezone,
                     err_msg,
                 )
                 results.append(
                     MonthSummaryResult(
+                        timezone=self._market_timezone,
                         timeframe=job.name,
                         year=year,
                         month=month,
                         status="failed",
-                        source_file_count=source_file_count,
+                        source_file_count=j_file_count,
                         error_message=err_msg,
                     )
                 )
@@ -518,8 +648,9 @@ class MarketDataSummaryRunner:
                     out,
                     year=year,
                     month=month,
-                    source_file_count=source_file_count,
-                    source_max_audited_at=source_max_audited_at,
+                    source_timeframe=eff_source_tf,
+                    source_file_count=j_file_count,
+                    source_max_audited_at=j_max_audited,
                     dry_run=dry_run,
                 )
             )
@@ -532,12 +663,14 @@ class MarketDataSummaryRunner:
         *,
         year: int,
         month: int,
+        source_timeframe: str,
         source_file_count: int,
         source_max_audited_at: datetime.datetime | None,
         dry_run: bool,
     ) -> MonthSummaryResult:
         if output.row_count == 0:
             return MonthSummaryResult(
+                timezone=self._market_timezone,
                 timeframe=output.timeframe,
                 year=year,
                 month=month,
@@ -546,11 +679,11 @@ class MarketDataSummaryRunner:
             )
 
         now = self._now_fn()
-        default_s_et, default_e_et, default_s_utc, default_e_utc = et_month_bounds(
-            year, month
+        default_s_local, default_e_local, default_s_utc, default_e_utc = (
+            local_month_bounds(year, month, self._market_timezone)
         )
-        started_at_local = output.started_at_local or default_s_et
-        ended_at_local = output.ended_at_local or default_e_et
+        started_at_local = output.started_at_local or default_s_local
+        ended_at_local = output.ended_at_local or default_e_local
         started_at_utc = output.started_at_utc or default_s_utc
         ended_at_utc = output.ended_at_utc or default_e_utc
         symbol_row_counts = _extract_symbol_row_counts(output)
@@ -560,8 +693,9 @@ class MarketDataSummaryRunner:
             write_parquet_atomic(output.table, out_path)
             self._summary_index_repo.upsert(
                 SummaryIndexRecord(
+                    timezone=self._market_timezone,
                     timeframe=output.timeframe,
-                    source_timeframe=self._source_timeframe,
+                    source_timeframe=source_timeframe,
                     year=year,
                     month=month,
                     started_at_local=started_at_local,
@@ -580,6 +714,7 @@ class MarketDataSummaryRunner:
             )
 
         return MonthSummaryResult(
+            timezone=self._market_timezone,
             timeframe=output.timeframe,
             year=year,
             month=month,
@@ -594,20 +729,21 @@ class MarketDataSummaryRunner:
             symbol_count=output.symbol_count,
         )
 
-    def run(
+    def _run_source_group(
         self,
         *,
-        job_names: Sequence[str] | None = None,
-        start_ym: tuple[int, int] | None = None,
-        end_ym: tuple[int, int] | None = None,
-        symbols: Sequence[str] | None = None,
-        exchanges: Sequence[str] | None = None,
-        statuses: Sequence[str] | None = None,
-        max_workers: int = 4,
-        force: bool = False,
-        dry_run: bool = False,
+        source_timeframe: str,
+        resolved_jobs: Sequence[str],
+        bundle_override: MultiOutputSummaryJob | None,
+        start_ym: tuple[int, int] | None,
+        end_ym: tuple[int, int] | None,
+        symbols: Sequence[str] | None,
+        exchanges: Sequence[str] | None,
+        statuses: Sequence[str] | None,
+        max_workers: int,
+        force: bool,
+        dry_run: bool,
     ) -> SummaryRunReport:
-        resolved_jobs = self._resolve_requested_jobs(job_names)
         is_subset = bool(symbols or exchanges or statuses)
         if is_subset and not dry_run and self._index_tracking_enabled:
             logger.warning(
@@ -616,7 +752,7 @@ class MarketDataSummaryRunner:
             )
 
         audited_rows = self._bar_index_repo.get_audited(
-            timeframe=self._source_timeframe,
+            timeframe=source_timeframe,
             symbols=symbols,
             exchanges=exchanges,
             statuses=statuses,
@@ -636,14 +772,21 @@ class MarketDataSummaryRunner:
 
         report = SummaryRunReport(
             summary_dir=str(self._summary_dir),
-            source_timeframe=self._source_timeframe,
+            timezone=self._market_timezone,
+            timezone_slug=self._tz_slug,
+            source_timeframe=source_timeframe,
+            assignments={source_timeframe: list(resolved_jobs)},
             jobs=list(resolved_jobs),
             dry_run=dry_run,
             index_tracking_enabled=self._index_tracking_enabled,
             months_total=len(target_yms) * len(resolved_jobs),
         )
         if not target_yms:
-            logger.info("No audited {} months matched for summary.", self._source_timeframe)
+            logger.info(
+                "No audited {} months matched for summary (tz={}).",
+                source_timeframe,
+                self._market_timezone,
+            )
             return report
 
         min_y, min_m = target_yms[0]
@@ -655,7 +798,7 @@ class MarketDataSummaryRunner:
         cal_end = datetime.date(max_y, max_m, last_dom) + datetime.timedelta(
             days=_CALENDAR_BUFFER_DAYS
         )
-        all_calendar = self._calendar_repo.get_range(cal_start, cal_end)
+        all_calendar = self._get_calendar_range(cal_start, cal_end)
 
         for idx, (year, month) in enumerate(target_yms, start=1):
             month_start_d = datetime.date(year, month, 1) - datetime.timedelta(
@@ -680,6 +823,8 @@ class MarketDataSummaryRunner:
                 prev_records=by_ym.get(prev_key, ()),
                 next_records=by_ym.get(next_key, ()),
                 calendar_days=month_cal,
+                source_timeframe=source_timeframe,
+                bundle_override=bundle_override,
                 is_subset=is_subset,
                 max_workers=max_workers,
                 force=force,
@@ -690,10 +835,11 @@ class MarketDataSummaryRunner:
                 if res.status == "built":
                     report.months_built += 1
                     logger.info(
-                        "[{}/{}] Built {} {:04d}-{:02d}: rows={} symbols={} files={} local=[{}, {}] utc=[{}, {}]",
+                        "[{}/{}] Built {} ({}) {:04d}-{:02d}: rows={} symbols={} files={} local=[{}, {}] utc=[{}, {}]",
                         idx,
                         len(target_yms),
                         res.timeframe,
+                        self._tz_slug,
                         year,
                         month,
                         res.row_count,
@@ -717,6 +863,124 @@ class MarketDataSummaryRunner:
                     )
 
         return report
+
+    def run_assignments(
+        self,
+        assignments: Sequence[SummaryAssignment],
+        *,
+        start_ym: tuple[int, int] | None = None,
+        end_ym: tuple[int, int] | None = None,
+        symbols: Sequence[str] | None = None,
+        exchanges: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        max_workers: int = 4,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> SummaryRunReport:
+        """Validate and execute one or more raw-to-summary assignments in ``self.market_timezone``."""
+        if not assignments:
+            raise ValueError("At least one SummaryAssignment is required.")
+        validated = resolve_summary_assignments(
+            {a.source_timeframe: a.target_timeframes for a in assignments}
+        )
+
+        reports: list[SummaryRunReport] = []
+        for assignment in validated:
+            bundle = MarketBarSummaryBundle(
+                source_timeframe=assignment.source_timeframe,
+                target_timeframes=assignment.target_timeframes,
+                market_timezone=self._market_timezone,
+            )
+            reports.append(
+                self._run_source_group(
+                    source_timeframe=assignment.source_timeframe,
+                    resolved_jobs=assignment.target_timeframes,
+                    bundle_override=bundle,
+                    start_ym=start_ym,
+                    end_ym=end_ym,
+                    symbols=symbols,
+                    exchanges=exchanges,
+                    statuses=statuses,
+                    max_workers=max_workers,
+                    force=force,
+                    dry_run=dry_run,
+                )
+            )
+
+        if len(reports) == 1:
+            return reports[0]
+
+        merged_jobs: list[str] = []
+        merged_failed: list[str] = []
+        merged_assignments: dict[str, list[str]] = {}
+        for assignment, rep in zip(validated, reports, strict=True):
+            merged_assignments[assignment.source_timeframe] = list(
+                assignment.target_timeframes
+            )
+            merged_jobs.extend(rep.jobs)
+            merged_failed.extend(rep.failed_items)
+
+        return SummaryRunReport(
+            summary_dir=str(self._summary_dir),
+            timezone=self._market_timezone,
+            timezone_slug=self._tz_slug,
+            source_timeframe=",".join(a.source_timeframe for a in validated),
+            assignments=merged_assignments,
+            jobs=merged_jobs,
+            dry_run=dry_run,
+            index_tracking_enabled=self._index_tracking_enabled,
+            months_total=sum(r.months_total for r in reports),
+            months_built=sum(r.months_built for r in reports),
+            months_skipped_up_to_date=sum(r.months_skipped_up_to_date for r in reports),
+            months_skipped_protected=sum(r.months_skipped_protected for r in reports),
+            months_skipped_empty=sum(r.months_skipped_empty for r in reports),
+            months_failed=sum(r.months_failed for r in reports),
+            failed_items=merged_failed,
+        )
+
+    def run(
+        self,
+        *,
+        job_names: Sequence[str] | None = None,
+        assignments: Sequence[SummaryAssignment] | None = None,
+        start_ym: tuple[int, int] | None = None,
+        end_ym: tuple[int, int] | None = None,
+        symbols: Sequence[str] | None = None,
+        exchanges: Sequence[str] | None = None,
+        statuses: Sequence[str] | None = None,
+        max_workers: int = 4,
+        force: bool = False,
+        dry_run: bool = False,
+    ) -> SummaryRunReport:
+        if assignments is not None:
+            if job_names is not None:
+                raise ValueError("Cannot pass both 'assignments' and 'job_names'.")
+            return self.run_assignments(
+                assignments,
+                start_ym=start_ym,
+                end_ym=end_ym,
+                symbols=symbols,
+                exchanges=exchanges,
+                statuses=statuses,
+                max_workers=max_workers,
+                force=force,
+                dry_run=dry_run,
+            )
+
+        resolved_jobs = self._resolve_requested_jobs(job_names)
+        return self._run_source_group(
+            source_timeframe=self._source_timeframe,
+            resolved_jobs=resolved_jobs,
+            bundle_override=None,
+            start_ym=start_ym,
+            end_ym=end_ym,
+            symbols=symbols,
+            exchanges=exchanges,
+            statuses=statuses,
+            max_workers=max_workers,
+            force=force,
+            dry_run=dry_run,
+        )
 
 
 def run_market_data_summary(
@@ -797,51 +1061,25 @@ def run_market_data_summary(
             )
             index_store = _NoOpSummaryIndexStore()
 
-        reports: list[SummaryRunReport] = []
-        for assignment in effective_assignments:
-            runner = MarketDataSummaryRunner(
-                summary_dir=target_dir,
-                bar_index_repo=BarIndexRepository(pool),
-                calendar_repo=MarketCalendarRepository(pool),
-                summary_index_repo=index_store,
-                source_timeframe=assignment.source_timeframe,
-                index_tracking_enabled=index_tracking_enabled,
-            )
-            reports.append(
-                runner.run(
-                    job_names=assignment.target_timeframes,
-                    start_ym=start_ym,
-                    end_ym=end_ym,
-                    symbols=symbols,
-                    exchanges=exchanges,
-                    statuses=statuses,
-                    max_workers=max_workers,
-                    force=force,
-                    dry_run=dry_run,
-                )
-            )
-
-        if len(reports) == 1:
-            return reports[0]
-
-        merged_jobs: list[str] = []
-        merged_failed: list[str] = []
-        for rep in reports:
-            merged_jobs.extend(rep.jobs)
-            merged_failed.extend(rep.failed_items)
-        return SummaryRunReport(
-            summary_dir=str(target_dir),
-            source_timeframe=",".join(a.source_timeframe for a in effective_assignments),
-            jobs=merged_jobs,
-            dry_run=dry_run,
+        runner = MarketDataSummaryRunner(
+            summary_dir=target_dir,
+            bar_index_repo=BarIndexRepository(pool),
+            calendar_repo=MarketCalendarRepository(pool),
+            summary_index_repo=index_store,
+            source_timeframe=effective_assignments[0].source_timeframe,
+            market_timezone=effective_timezone,
             index_tracking_enabled=index_tracking_enabled,
-            months_total=sum(r.months_total for r in reports),
-            months_built=sum(r.months_built for r in reports),
-            months_skipped_up_to_date=sum(r.months_skipped_up_to_date for r in reports),
-            months_skipped_protected=sum(r.months_skipped_protected for r in reports),
-            months_skipped_empty=sum(r.months_skipped_empty for r in reports),
-            months_failed=sum(r.months_failed for r in reports),
-            failed_items=merged_failed,
+        )
+        return runner.run_assignments(
+            effective_assignments,
+            start_ym=start_ym,
+            end_ym=end_ym,
+            symbols=symbols,
+            exchanges=exchanges,
+            statuses=statuses,
+            max_workers=max_workers,
+            force=force,
+            dry_run=dry_run,
         )
     finally:
         if owns_pool:

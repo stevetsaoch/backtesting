@@ -351,7 +351,10 @@ class MonthSummaryResult(BaseModel):
 
 class SummaryRunReport(BaseModel):
     summary_dir: str
+    timezone: str = "America/New_York"
+    timezone_slug: str = "new_york"
     source_timeframe: str
+    assignments: dict[str, list[str]] = Field(default_factory=dict)
     jobs: list[str] = Field(default_factory=list)
     dry_run: bool = False
     index_tracking_enabled: bool = True
