@@ -182,3 +182,51 @@ require_positive_return = true
 plateau_weight = 0.35
 embargo_days = 0
 allow_fallback = false
+
+# Optional point-in-time coarse universe pre-filter backed by trailing summary Parquets.
+# Flip enabled = true to activate before IS/OOS window execution.
+#
+# Field names match preset/schemas.py (UniversePreFilterConfig),
+# market_data/provider/lookback.py (TrailingLookbackConfig), and
+# market_data/summary/screener_models.py (ScreenerFilterSpec).
+# All three schemas use extra="forbid".
+[universe.prefilter]
+enabled = false
+on_missing_summary = "raise" # "raise" | "empty" | "bypass"
+
+# Alternative mode 1: override summary directory (defaults to env/config.toml when omitted).
+# summary_dir = "data/summary"
+
+# Alternative mode 2: load a base ScreenerFilterSpec JSON exported from /summary.
+# Inline [universe.prefilter.spec] keys override loaded JSON fields.
+# spec_json_path = "preset/specs/my_screener_spec.json"
+
+# Alternative mode 3: run a custom screener plugin registered under market_data/summary/screeners/.
+# screener = "my_custom_screener" # also accepted as spec.screener_name
+# screener_params = { min_score = 0.8 }
+
+[universe.prefilter.lookback]
+value = 20
+unit = "trading_days" # "trading_days" | "months"
+# Alternative lookback window using calendar months:
+# value = 3
+# unit = "months"
+
+[universe.prefilter.spec]
+timeframe = "1Day" # "1Day" | "1Hour"
+sessions = ["rth"] # subset of ["overnight", "pre", "rth", "post"]
+min_close = 5.0
+min_avg_dollar_volume = 10_000_000.0
+min_active_days = 15
+# Optional additional thresholds:
+# max_close = 500.0
+# max_avg_dollar_volume = 500_000_000.0
+# min_avg_volume = 500_000.0
+# min_active_bars = 100
+# min_avg_trade_count = 1_000.0
+# min_avg_bar_count = 100.0
+# min_return_pct = -0.20
+# max_return_pct = 0.50
+# min_avg_range_pct = 0.01
+# max_avg_range_pct = 0.15
+# extra_rules = [{ field = "my_metric", operator = ">=", threshold = 1.0, enabled = true }]
