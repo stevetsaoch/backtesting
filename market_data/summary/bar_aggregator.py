@@ -5,6 +5,7 @@ import datetime
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -12,32 +13,34 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from loguru import logger
 
-from market_data.provider.calendar import et_datetime_to_naive_utc
 from market_data.schemas import BarIndexRecord, MarketCalendarFields, MarketSession
 from market_data.summary.protocol import (
     BAR_SUMMARY_ARROW_SCHEMA,
-    ET_TIMEZONE,
     MonthSummaryContext,
     SummaryJobOutput,
     empty_bar_summary_table,
+)
+from market_data.summary.timeframes import (
+    RawTimeframe,
+    SummaryTimeframe,
+    get_timeframe_spec,
+    normalize_summary_timeframe,
+    validate_summary_assignment,
+)
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    local_datetime_to_naive_utc,
+    normalize_market_timezone,
 )
 
 JOB_BAR_1HOUR_ET = "1Hour"
 JOB_BAR_1DAY_ET = "1Day"
 
 _EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-_HOUR_US = 3_600 * 1_000_000
 _DEFAULT_SESSION_OPEN_ET = datetime.time(4, 0)
 _DEFAULT_SESSION_CLOSE_ET = datetime.time(20, 0)
 _REQUIRED_RAW_COLS = ("timestamp", "open", "high", "low", "close", "volume")
 _OPTIONAL_RAW_COLS = ("trade_count", "vwap")
-
-_SESSION_ORDER: tuple[str, ...] = (
-    MarketSession.OVERNIGHT.value,
-    MarketSession.PRE.value,
-    MarketSession.RTH.value,
-    MarketSession.POST.value,
-)
 
 
 def _to_naive_utc(dt: datetime.datetime) -> datetime.datetime:
@@ -59,14 +62,18 @@ def _epoch_us_to_naive_utc(us: int) -> datetime.datetime:
     )
 
 
-def _epoch_us_to_naive_et_arrow(us_arr: np.ndarray) -> pa.Array:
-    """Convert UTC int64 epoch microseconds to a timezone-naive ET Arrow timestamp array."""
-    dt_et_naive = (
+def _epoch_us_to_naive_local_arrow(us_arr: np.ndarray, market_timezone: str) -> pa.Array:
+    """Convert UTC int64 epoch microseconds to a timezone-naive local Arrow timestamp array."""
+    tz_name = normalize_market_timezone(market_timezone)
+    dt_local_naive = (
         pd.to_datetime(us_arr, unit="us", utc=True)
-        .tz_convert(ET_TIMEZONE)
+        .tz_convert(tz_name)
         .tz_localize(None)
     )
-    return pa.array(dt_et_naive.to_numpy(dtype="datetime64[us]"), type=pa.timestamp("us"))
+    return pa.array(
+        dt_local_naive.to_numpy(dtype="datetime64[us]"),
+        type=pa.timestamp("us"),
+    )
 
 
 def _month_utc_bounds(year: int, month: int) -> tuple[datetime.datetime, datetime.datetime]:
@@ -78,39 +85,71 @@ def _month_utc_bounds(year: int, month: int) -> tuple[datetime.datetime, datetim
     return start, end
 
 
+def local_month_bounds(
+    year: int,
+    month: int,
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE,
+) -> tuple[datetime.datetime, datetime.datetime, datetime.datetime, datetime.datetime]:
+    """Return ``(started_at_local, ended_at_local, started_at_utc, ended_at_utc)`` for a local calendar month.
+
+    Bounds cover ``[YYYY-MM-01 00:00:00 local, next-month-01 00:00:00 local)`` with DST-adjusted naive UTC.
+    """
+    tz_name = normalize_market_timezone(market_timezone)
+    started_at_local, ended_at_local = _month_utc_bounds(year, month)
+    started_at_utc = local_datetime_to_naive_utc(
+        started_at_local.date(), datetime.time(0, 0), tz_name
+    )
+    ended_at_utc = local_datetime_to_naive_utc(
+        ended_at_local.date(), datetime.time(0, 0), tz_name
+    )
+    return started_at_local, ended_at_local, started_at_utc, ended_at_utc
+
+
 def et_month_bounds(
     year: int,
     month: int,
 ) -> tuple[datetime.datetime, datetime.datetime, datetime.datetime, datetime.datetime]:
-    """Return ``(started_at_et, ended_at_et, started_at_utc, ended_at_utc)`` for an ET calendar month.
-
-    Bounds cover ``[YYYY-MM-01 00:00:00 ET, next-month-01 00:00:00 ET)`` with DST-adjusted naive UTC.
-    """
-    started_at_et, ended_at_et = _month_utc_bounds(year, month)
-    started_at_utc = et_datetime_to_naive_utc(started_at_et.date(), datetime.time(0, 0))
-    ended_at_utc = et_datetime_to_naive_utc(ended_at_et.date(), datetime.time(0, 0))
-    return started_at_et, ended_at_et, started_at_utc, ended_at_utc
+    """Backwards-compatible alias for ``local_month_bounds(..., 'America/New_York')``."""
+    return local_month_bounds(year, month, DEFAULT_MARKET_TIMEZONE)
 
 
-def _resolve_session_open_utc(cal: MarketCalendarFields) -> datetime.datetime:
+def _resolve_session_open_utc(
+    cal: MarketCalendarFields,
+    market_timezone: str,
+) -> datetime.datetime:
     if cal.session_open_utc is not None:
         return _to_naive_utc(cal.session_open_utc)
     if cal.session_open is not None:
-        return et_datetime_to_naive_utc(cal.date, cal.session_open.time())
-    return et_datetime_to_naive_utc(cal.date, _DEFAULT_SESSION_OPEN_ET)
+        return local_datetime_to_naive_utc(
+            cal.date, cal.session_open.time(), market_timezone
+        )
+    if market_timezone == DEFAULT_MARKET_TIMEZONE:
+        return local_datetime_to_naive_utc(
+            cal.date, _DEFAULT_SESSION_OPEN_ET, market_timezone
+        )
+    return _to_naive_utc(cal.open_utc)
 
 
-def _resolve_session_close_utc(cal: MarketCalendarFields) -> datetime.datetime:
+def _resolve_session_close_utc(
+    cal: MarketCalendarFields,
+    market_timezone: str,
+) -> datetime.datetime:
     if cal.session_close_utc is not None:
         return _to_naive_utc(cal.session_close_utc)
     if cal.session_close is not None:
-        return et_datetime_to_naive_utc(cal.date, cal.session_close.time())
-    return et_datetime_to_naive_utc(cal.date, _DEFAULT_SESSION_CLOSE_ET)
+        return local_datetime_to_naive_utc(
+            cal.date, cal.session_close.time(), market_timezone
+        )
+    if market_timezone == DEFAULT_MARKET_TIMEZONE:
+        return local_datetime_to_naive_utc(
+            cal.date, _DEFAULT_SESSION_CLOSE_ET, market_timezone
+        )
+    return _to_naive_utc(cal.close_utc)
 
 
 @dataclass(frozen=True)
 class CalendarMonthSegments:
-    """Contiguous UTC session segments covering all trading dates of an ET month."""
+    """Contiguous UTC session segments covering trading dates in a market-local timezone."""
 
     year: int
     month: int
@@ -122,30 +161,18 @@ class CalendarMonthSegments:
     seg_ends_us: np.ndarray  # int64
     seg_dates: tuple[datetime.date, ...]
     seg_sessions: tuple[str, ...]
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE
 
 
-def build_calendar_month_segments(
+def _build_segments_for_indices(
+    *,
     year: int,
     month: int,
-    calendar_days: Sequence[MarketCalendarFields],
+    sorted_cal: Sequence[MarketCalendarFields],
+    target_indices: Sequence[int],
+    market_timezone: str,
 ) -> CalendarMonthSegments | None:
-    """Build gapless UTC session segments for every trading day in ``(year, month)``.
-
-    Each trading day ``d_i`` owns four contiguous segments in UTC:
-    - ``overnight``: ``[prev_session_close_utc(d_{i-1}), session_open_utc(d_i))``
-    - ``pre``:       ``[session_open_utc(d_i), open_utc(d_i))``
-    - ``rth``:       ``[open_utc(d_i), close_utc(d_i))``
-    - ``post``:      ``[close_utc(d_i), session_close_utc(d_i))``
-
-    Returns ``None`` if ``calendar_days`` contains no trading days in ``(year, month)``.
-    """
-    sorted_cal = sorted(calendar_days, key=lambda c: c.date)
-    month_indices = [
-        idx
-        for idx, c in enumerate(sorted_cal)
-        if c.date.year == year and c.date.month == month
-    ]
-    if not month_indices:
+    if not target_indices:
         return None
 
     starts: list[int] = []
@@ -153,20 +180,27 @@ def build_calendar_month_segments(
     dates: list[datetime.date] = []
     sessions: list[str] = []
 
-    for idx in month_indices:
+    for idx in target_indices:
         cal = sorted_cal[idx]
         if idx > 0:
-            prev_close_utc = _resolve_session_close_utc(sorted_cal[idx - 1])
-        else:
-            prev_close_utc = et_datetime_to_naive_utc(
+            prev_close_utc = _resolve_session_close_utc(
+                sorted_cal[idx - 1], market_timezone
+            )
+        elif market_timezone == DEFAULT_MARKET_TIMEZONE:
+            prev_close_utc = local_datetime_to_naive_utc(
                 cal.date - datetime.timedelta(days=1),
                 _DEFAULT_SESSION_CLOSE_ET,
+                market_timezone,
+            )
+        else:
+            prev_close_utc = local_datetime_to_naive_utc(
+                cal.date, datetime.time(0, 0), market_timezone
             )
 
-        sess_open_utc = _resolve_session_open_utc(cal)
+        sess_open_utc = _resolve_session_open_utc(cal, market_timezone)
         rth_open_utc = _to_naive_utc(cal.open_utc)
         rth_close_utc = _to_naive_utc(cal.close_utc)
-        sess_close_utc = _resolve_session_close_utc(cal)
+        sess_close_utc = _resolve_session_close_utc(cal, market_timezone)
 
         # Clamp any unusual boundary inversions so segments stay monotonically ordered.
         if sess_open_utc < prev_close_utc:
@@ -212,6 +246,40 @@ def build_calendar_month_segments(
         seg_ends_us=ends_arr,
         seg_dates=tuple(dates),
         seg_sessions=tuple(sessions),
+        market_timezone=market_timezone,
+    )
+
+
+def build_calendar_month_segments(
+    year: int,
+    month: int,
+    calendar_days: Sequence[MarketCalendarFields],
+    *,
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE,
+) -> CalendarMonthSegments | None:
+    """Build gapless UTC session segments for every trading day in ``(year, month)``.
+
+    Each trading day ``d_i`` owns up to four contiguous segments in UTC:
+    - ``overnight``: ``[prev_session_close_utc(d_{i-1}), session_open_utc(d_i))``
+    - ``pre``:       ``[session_open_utc(d_i), open_utc(d_i))``
+    - ``rth``:       ``[open_utc(d_i), close_utc(d_i))``
+    - ``post``:      ``[close_utc(d_i), session_close_utc(d_i))``
+
+    Returns ``None`` if ``calendar_days`` contains no trading days in ``(year, month)``.
+    """
+    tz_name = normalize_market_timezone(market_timezone)
+    sorted_cal = sorted(calendar_days, key=lambda c: c.date)
+    month_indices = [
+        idx
+        for idx, c in enumerate(sorted_cal)
+        if c.date.year == year and c.date.month == month
+    ]
+    return _build_segments_for_indices(
+        year=year,
+        month=month,
+        sorted_cal=sorted_cal,
+        target_indices=month_indices,
+        market_timezone=tz_name,
     )
 
 
@@ -228,7 +296,8 @@ def _timestamps_to_epoch_us(series: pd.Series) -> np.ndarray:
 def _build_arrow_table_from_groups(
     *,
     symbol: str,
-    seg_indices: np.ndarray,
+    dates_list: Sequence[datetime.date],
+    sessions_list: Sequence[str],
     bucket_starts_us: np.ndarray,
     bucket_ends_us: np.ndarray,
     opens: np.ndarray,
@@ -239,21 +308,18 @@ def _build_arrow_table_from_groups(
     dollar_volumes: np.ndarray,
     trade_counts: np.ndarray,
     bar_counts: np.ndarray,
-    segments: CalendarMonthSegments,
+    market_timezone: str,
 ) -> pa.Table:
-    n = len(seg_indices)
+    n = len(dates_list)
     if n == 0:
         return empty_bar_summary_table()
-
-    dates_list = [segments.seg_dates[int(i)] for i in seg_indices]
-    sessions_list = [segments.seg_sessions[int(i)] for i in seg_indices]
 
     vwaps = np.full(n, np.nan, dtype=np.float64)
     positive_vol = volumes > 0.0
     vwaps[positive_vol] = dollar_volumes[positive_vol] / volumes[positive_vol]
 
-    started_at_et = _epoch_us_to_naive_et_arrow(bucket_starts_us)
-    ended_at_et = _epoch_us_to_naive_et_arrow(bucket_ends_us)
+    started_at_local = _epoch_us_to_naive_local_arrow(bucket_starts_us, market_timezone)
+    ended_at_local = _epoch_us_to_naive_local_arrow(bucket_ends_us, market_timezone)
     started_at_utc = pa.array(bucket_starts_us, type=pa.timestamp("us"))
     ended_at_utc = pa.array(bucket_ends_us, type=pa.timestamp("us"))
 
@@ -263,8 +329,8 @@ def _build_arrow_table_from_groups(
         [
             pa.array([symbol] * n, type=pa.string()),
             pa.array(dates_list, type=pa.date32()),
-            started_at_et,
-            ended_at_et,
+            started_at_local,
+            ended_at_local,
             started_at_utc,
             ended_at_utc,
             pa.array(sessions_list, type=pa.string()),
@@ -297,9 +363,9 @@ def _aggregate_sorted_groups(
     bar_dv: np.ndarray,
     trade_counts: np.ndarray,
     segments: CalendarMonthSegments,
+    market_timezone: str,
 ) -> pa.Table:
     """Aggregate arrays already sorted chronologically by ``ts_us`` using numpy reduceat."""
-    # Stable lexsort by group keys preserves chronological order within each group.
     order = np.lexsort(group_keys[::-1])
     g_seg = seg_idx[order]
     g_start = bucket_start_us[order]
@@ -312,7 +378,6 @@ def _aggregate_sorted_groups(
     g_dv = bar_dv[order]
     g_tc = trade_counts[order]
 
-    # Identify group boundaries where any key changes.
     n = len(order)
     if n == 0:
         return empty_bar_summary_table()
@@ -340,9 +405,13 @@ def _aggregate_sorted_groups(
     agg_tc = np.rint(np.add.reduceat(g_tc, starts)).astype(np.int64)
     agg_cnt = (ends - starts).astype(np.int32)
 
+    dates_list = [segments.seg_dates[int(i)] for i in agg_seg]
+    sessions_list = [segments.seg_sessions[int(i)] for i in agg_seg]
+
     return _build_arrow_table_from_groups(
         symbol=symbol,
-        seg_indices=agg_seg,
+        dates_list=dates_list,
+        sessions_list=sessions_list,
         bucket_starts_us=agg_start,
         bucket_ends_us=agg_end,
         opens=agg_open,
@@ -353,7 +422,7 @@ def _aggregate_sorted_groups(
         dollar_volumes=agg_dv,
         trade_counts=agg_tc,
         bar_counts=agg_cnt,
-        segments=segments,
+        market_timezone=market_timezone,
     )
 
 
@@ -362,15 +431,21 @@ def aggregate_symbol_bars(
     *,
     symbol: str,
     segments: CalendarMonthSegments,
-    build_hourly: bool = True,
-    build_daily: bool = True,
-) -> tuple[pa.Table | None, pa.Table | None]:
-    """Aggregate one symbol's raw 1-minute bars into ET 1-Hour and/or 1-Day Arrow tables."""
-    if df.empty or (not build_hourly and not build_daily):
-        return (
-            empty_bar_summary_table() if build_hourly else None,
-            empty_bar_summary_table() if build_daily else None,
-        )
+    target_timeframes: Sequence[SummaryTimeframe] = ("1Hour", "1Day"),
+    market_timezone: str | None = None,
+) -> dict[SummaryTimeframe, pa.Table]:
+    """Aggregate one symbol's UTC raw bars into requested summary timeframes in one pass."""
+    tz_name = normalize_market_timezone(
+        market_timezone if market_timezone is not None else segments.market_timezone
+    )
+    normalized_targets: tuple[SummaryTimeframe, ...] = tuple(
+        dict.fromkeys(normalize_summary_timeframe(tf) for tf in target_timeframes)
+    )
+    if not normalized_targets:
+        return {}
+
+    if df.empty:
+        return {tf: empty_bar_summary_table() for tf in normalized_targets}
 
     missing = [c for c in _REQUIRED_RAW_COLS if c not in df.columns]
     if missing:
@@ -382,10 +457,7 @@ def aggregate_symbol_bars(
     ts_us = _timestamps_to_epoch_us(ts_col)
     in_window = (ts_us >= segments.window_start_us) & (ts_us < segments.window_end_us)
     if not np.any(in_window):
-        return (
-            empty_bar_summary_table() if build_hourly else None,
-            empty_bar_summary_table() if build_daily else None,
-        )
+        return {tf: empty_bar_summary_table() for tf in normalized_targets}
 
     ts_us = ts_us[in_window]
     opens = df["open"].to_numpy(dtype=np.float64)[in_window]
@@ -405,7 +477,9 @@ def aggregate_symbol_bars(
 
     if "vwap" in df.columns:
         raw_vwap = df["vwap"].to_numpy(dtype=np.float64)[in_window]
-        effective_price = np.where(np.isfinite(raw_vwap) & (raw_vwap > 0.0), raw_vwap, closes)
+        effective_price = np.where(
+            np.isfinite(raw_vwap) & (raw_vwap > 0.0), raw_vwap, closes
+        )
     else:
         effective_price = closes
 
@@ -416,10 +490,7 @@ def aggregate_symbol_bars(
         valid_seg[valid_seg] &= ts_us[valid_seg] < segments.seg_ends_us[seg_idx[valid_seg]]
 
     if not np.any(valid_seg):
-        return (
-            empty_bar_summary_table() if build_hourly else None,
-            empty_bar_summary_table() if build_daily else None,
-        )
+        return {tf: empty_bar_summary_table() for tf in normalized_targets}
 
     ts_us = ts_us[valid_seg]
     seg_idx = seg_idx[valid_seg]
@@ -447,48 +518,55 @@ def aggregate_symbol_bars(
     seg_starts = segments.seg_starts_us[seg_idx]
     seg_ends = segments.seg_ends_us[seg_idx]
 
-    hourly_table: pa.Table | None = None
-    if build_hourly:
-        # America/New_York UTC offsets (-5h / -4h) are whole hours, so flooring in UTC
-        # matches ET clock-hour boundaries while keeping DST fall-back hours distinct.
-        hour_floor_us = (ts_us // _HOUR_US) * _HOUR_US
-        bucket_start_us = np.maximum(hour_floor_us, seg_starts)
-        bucket_end_us = np.minimum(hour_floor_us + _HOUR_US, seg_ends)
-        hourly_table = _aggregate_sorted_groups(
-            symbol=symbol,
-            group_keys=(seg_idx, bucket_start_us, bucket_end_us),
-            seg_idx=seg_idx,
-            bucket_start_us=bucket_start_us,
-            bucket_end_us=bucket_end_us,
-            opens=opens,
-            highs=highs,
-            lows=lows,
-            closes=closes,
-            volumes=volumes,
-            bar_dv=bar_dv,
-            trade_counts=trade_counts,
-            segments=segments,
-        )
+    outputs: dict[SummaryTimeframe, pa.Table] = {}
+    for tf in normalized_targets:
+        spec = get_timeframe_spec(tf)
+        if spec.kind in ("subminute", "intraday"):
+            if spec.bucket_us is None:
+                raise ValueError(f"Missing bucket_us for fixed-width timeframe {tf!r}")
+            bucket_us = spec.bucket_us
+            floor_us = (ts_us // bucket_us) * bucket_us
+            bucket_start_us = np.maximum(floor_us, seg_starts)
+            bucket_end_us = np.minimum(floor_us + bucket_us, seg_ends)
+            outputs[tf] = _aggregate_sorted_groups(
+                symbol=symbol,
+                group_keys=(seg_idx, bucket_start_us, bucket_end_us),
+                seg_idx=seg_idx,
+                bucket_start_us=bucket_start_us,
+                bucket_end_us=bucket_end_us,
+                opens=opens,
+                highs=highs,
+                lows=lows,
+                closes=closes,
+                volumes=volumes,
+                bar_dv=bar_dv,
+                trade_counts=trade_counts,
+                segments=segments,
+                market_timezone=tz_name,
+            )
+        elif spec.kind == "daily":
+            outputs[tf] = _aggregate_sorted_groups(
+                symbol=symbol,
+                group_keys=(seg_idx,),
+                seg_idx=seg_idx,
+                bucket_start_us=seg_starts,
+                bucket_end_us=seg_ends,
+                opens=opens,
+                highs=highs,
+                lows=lows,
+                closes=closes,
+                volumes=volumes,
+                bar_dv=bar_dv,
+                trade_counts=trade_counts,
+                segments=segments,
+                market_timezone=tz_name,
+            )
+        else:
+            raise ValueError(
+                f"Timeframe {tf!r} (kind={spec.kind!r}) is not supported by fixed-width/daily aggregation."
+            )
 
-    daily_table: pa.Table | None = None
-    if build_daily:
-        daily_table = _aggregate_sorted_groups(
-            symbol=symbol,
-            group_keys=(seg_idx,),
-            seg_idx=seg_idx,
-            bucket_start_us=seg_starts,
-            bucket_end_us=seg_ends,
-            opens=opens,
-            highs=highs,
-            lows=lows,
-            closes=closes,
-            volumes=volumes,
-            bar_dv=bar_dv,
-            trade_counts=trade_counts,
-            segments=segments,
-        )
-
-    return hourly_table, daily_table
+    return outputs
 
 
 def _read_parquet_slice(
@@ -531,11 +609,10 @@ def read_symbol_month_window(
     next_rec: BarIndexRecord | None,
     segments: CalendarMonthSegments,
 ) -> pd.DataFrame:
-    """Read raw 1Min bars for a symbol covering ``[window_start_utc, window_end_utc)``.
+    """Read UTC raw bars for a symbol covering ``[window_start_utc, window_end_utc)``.
 
-    Peeks into ``prev_rec`` / ``next_rec`` only when the ET month's UTC window crosses
-    UTC month boundaries (e.g. evening post-market 19:00-20:00 ET or prior-month
-    overnight spillover into the 1st trading day).
+    Peeks into ``prev_rec`` / ``next_rec`` only when the market-local month's UTC window
+    crosses UTC month boundaries.
     """
     month_start_utc, next_month_start_utc = _month_utc_bounds(
         segments.year, segments.month
@@ -581,7 +658,10 @@ def _finalize_month_table(
     year: int,
     month: int,
     tables: Sequence[pa.Table],
+    *,
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE,
 ) -> SummaryJobOutput:
+    tz_name = normalize_market_timezone(market_timezone)
     non_empty = [t for t in tables if t.num_rows > 0]
     if not non_empty:
         return SummaryJobOutput(
@@ -589,8 +669,9 @@ def _finalize_month_table(
             table=empty_bar_summary_table(),
             started_at_utc=None,
             ended_at_utc=None,
-            started_at_et=None,
-            ended_at_et=None,
+            started_at_local=None,
+            ended_at_local=None,
+            market_timezone=tz_name,
             row_count=0,
             symbol_count=0,
             symbol_row_counts=(),
@@ -606,8 +687,8 @@ def _finalize_month_table(
         ]
     )
 
-    started_at_et, ended_at_et, started_at_utc, ended_at_utc = et_month_bounds(
-        year, month
+    started_at_local, ended_at_local, started_at_utc, ended_at_utc = local_month_bounds(
+        year, month, tz_name
     )
 
     sym_arr = combined["symbol"].to_numpy(zero_copy_only=False)
@@ -622,58 +703,84 @@ def _finalize_month_table(
         table=combined,
         started_at_utc=started_at_utc,
         ended_at_utc=ended_at_utc,
-        started_at_et=started_at_et,
-        ended_at_et=ended_at_et,
+        started_at_local=started_at_local,
+        ended_at_local=ended_at_local,
+        market_timezone=tz_name,
         row_count=combined.num_rows,
         symbol_count=len(symbol_row_counts),
         symbol_row_counts=symbol_row_counts,
     )
 
 
-class ETBarSummaryBundle:
-    """Single-pass aggregator producing ET 1-Hour and 1-Day bar summaries from 1Min bars."""
+class MarketBarSummaryBundle:
+    """Single-pass multi-timezone bar aggregator for a single raw source timeframe."""
 
-    def __init__(self, *, source_timeframe: str = "1Min") -> None:
-        self._source_timeframe = source_timeframe
+    def __init__(
+        self,
+        *,
+        source_timeframe: RawTimeframe = "1Min",
+        target_timeframes: Sequence[SummaryTimeframe] = (JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET),
+        market_timezone: str = DEFAULT_MARKET_TIMEZONE,
+    ) -> None:
+        assignment = validate_summary_assignment(source_timeframe, target_timeframes)
+        self._source_timeframe: RawTimeframe = assignment.source_timeframe
+        self._target_timeframes: tuple[SummaryTimeframe, ...] = assignment.target_timeframes
+        self._market_timezone: str = normalize_market_timezone(market_timezone)
 
     @property
-    def job_names(self) -> tuple[str, ...]:
-        return (JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET)
+    def job_names(self) -> tuple[SummaryTimeframe, ...]:
+        return self._target_timeframes
 
     @property
-    def source_timeframe(self) -> str:
+    def source_timeframe(self) -> RawTimeframe:
         return self._source_timeframe
+
+    @property
+    def market_timezone(self) -> str:
+        return self._market_timezone
 
     def run_month_batch(
         self,
         context: MonthSummaryContext,
         target_names: Sequence[str],
     ) -> dict[str, SummaryJobOutput]:
-        unknown = [n for n in target_names if n not in self.job_names]
-        if unknown:
-            raise ValueError(f"Unknown ETBarSummaryBundle job(s): {unknown}")
+        resolved_targets: list[SummaryTimeframe] = []
+        for raw_name in target_names:
+            tf = normalize_summary_timeframe(raw_name)
+            if tf not in self._target_timeframes:
+                raise ValueError(
+                    f"Unknown MarketBarSummaryBundle job {raw_name!r}; "
+                    f"configured targets for {self._source_timeframe!r}: {self._target_timeframes}"
+                )
+            if tf not in resolved_targets:
+                resolved_targets.append(tf)
 
-        build_hourly = JOB_BAR_1HOUR_ET in target_names
-        build_daily = JOB_BAR_1DAY_ET in target_names
+        effective_tz = normalize_market_timezone(
+            context.market_timezone or self._market_timezone
+        )
 
         segments = build_calendar_month_segments(
-            context.year, context.month, context.calendar_days
+            context.year,
+            context.month,
+            context.calendar_days,
+            market_timezone=effective_tz,
         )
         if segments is None:
-            empty_outputs: dict[str, SummaryJobOutput] = {}
-            for name in target_names:
-                empty_outputs[name] = SummaryJobOutput(
-                    timeframe=name,
+            return {
+                tf: SummaryJobOutput(
+                    timeframe=tf,
                     table=empty_bar_summary_table(),
                     started_at_utc=None,
                     ended_at_utc=None,
-                    started_at_et=None,
-                    ended_at_et=None,
+                    started_at_local=None,
+                    ended_at_local=None,
+                    market_timezone=effective_tz,
                     row_count=0,
                     symbol_count=0,
                     symbol_row_counts=(),
                 )
-            return empty_outputs
+                for tf in resolved_targets
+            }
 
         primary_by_sym = {r.symbol: r for r in context.primary_records}
         prev_by_sym = {r.symbol: r for r in context.prev_records}
@@ -689,7 +796,7 @@ class ETBarSummaryBundle:
             all_symbols.update(next_by_sym.keys())
         sorted_symbols = sorted(all_symbols)
 
-        def _process_symbol(sym: str) -> tuple[pa.Table | None, pa.Table | None]:
+        def _process_symbol(sym: str) -> dict[SummaryTimeframe, pa.Table]:
             df = read_symbol_month_window(
                 primary_rec=primary_by_sym.get(sym),
                 prev_rec=prev_by_sym.get(sym),
@@ -700,40 +807,50 @@ class ETBarSummaryBundle:
                 df,
                 symbol=sym,
                 segments=segments,
-                build_hourly=build_hourly,
-                build_daily=build_daily,
+                target_timeframes=resolved_targets,
+                market_timezone=effective_tz,
             )
 
-        hourly_tables: list[pa.Table] = []
-        daily_tables: list[pa.Table] = []
+        tables_by_tf: dict[SummaryTimeframe, list[pa.Table]] = {
+            tf: [] for tf in resolved_targets
+        }
 
         if context.max_workers <= 1 or len(sorted_symbols) <= 1:
             for sym in sorted_symbols:
-                h_tbl, d_tbl = _process_symbol(sym)
-                if h_tbl is not None and h_tbl.num_rows > 0:
-                    hourly_tables.append(h_tbl)
-                if d_tbl is not None and d_tbl.num_rows > 0:
-                    daily_tables.append(d_tbl)
+                sym_outputs = _process_symbol(sym)
+                for tf, tbl in sym_outputs.items():
+                    if tbl.num_rows > 0:
+                        tables_by_tf[tf].append(tbl)
         else:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=context.max_workers
             ) as executor:
-                for h_tbl, d_tbl in executor.map(_process_symbol, sorted_symbols):
-                    if h_tbl is not None and h_tbl.num_rows > 0:
-                        hourly_tables.append(h_tbl)
-                    if d_tbl is not None and d_tbl.num_rows > 0:
-                        daily_tables.append(d_tbl)
+                for sym_outputs in executor.map(_process_symbol, sorted_symbols):
+                    for tf, tbl in sym_outputs.items():
+                        if tbl.num_rows > 0:
+                            tables_by_tf[tf].append(tbl)
 
-        outputs: dict[str, SummaryJobOutput] = {}
-        if build_hourly:
-            outputs[JOB_BAR_1HOUR_ET] = _finalize_month_table(
-                JOB_BAR_1HOUR_ET, context.year, context.month, hourly_tables
+        return {
+            tf: _finalize_month_table(
+                tf,
+                context.year,
+                context.month,
+                tables_by_tf[tf],
+                market_timezone=effective_tz,
             )
-        if build_daily:
-            outputs[JOB_BAR_1DAY_ET] = _finalize_month_table(
-                JOB_BAR_1DAY_ET, context.year, context.month, daily_tables
-            )
-        return outputs
+            for tf in resolved_targets
+        }
+
+
+class ETBarSummaryBundle(MarketBarSummaryBundle):
+    """Backwards-compatible alias for America/New_York 1Hour + 1Day aggregation."""
+
+    def __init__(self, *, source_timeframe: str = "1Min") -> None:
+        super().__init__(
+            source_timeframe=cast(RawTimeframe, source_timeframe),
+            target_timeframes=(JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET),
+            market_timezone=DEFAULT_MARKET_TIMEZONE,
+        )
 
 
 class Bar1HourETJob:

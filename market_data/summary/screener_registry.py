@@ -16,6 +16,8 @@ BASE_SUMMARY_COLUMNS: frozenset[str] = frozenset(
     {
         "symbol",
         "date",
+        "started_at_local",
+        "ended_at_local",
         "started_at_et",
         "ended_at_et",
         "started_at_utc",
@@ -36,6 +38,7 @@ BASE_SUMMARY_COLUMNS: frozenset[str] = frozenset(
 SCREENER_CORE_COLUMNS: tuple[str, ...] = (
     "symbol",
     "date",
+    "started_at_local",
     "started_at_et",
     "session",
     "open",

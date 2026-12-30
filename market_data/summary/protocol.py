@@ -12,15 +12,16 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from market_data.schemas import BarIndexRecord, MarketCalendarFields
+from market_data.summary.timezones import DEFAULT_MARKET_TIMEZONE
 
-ET_TIMEZONE = "America/New_York"
+ET_TIMEZONE = DEFAULT_MARKET_TIMEZONE
 
 BAR_SUMMARY_ARROW_SCHEMA = pa.schema(
     [
         pa.field("symbol", pa.string(), nullable=False),
         pa.field("date", pa.date32(), nullable=False),
-        pa.field("started_at_et", pa.timestamp("us"), nullable=False),
-        pa.field("ended_at_et", pa.timestamp("us"), nullable=False),
+        pa.field("started_at_local", pa.timestamp("us"), nullable=False),
+        pa.field("ended_at_local", pa.timestamp("us"), nullable=False),
         pa.field("started_at_utc", pa.timestamp("us"), nullable=False),
         pa.field("ended_at_utc", pa.timestamp("us"), nullable=False),
         pa.field("session", pa.string(), nullable=False),
@@ -47,7 +48,7 @@ def empty_bar_summary_table() -> pa.Table:
 
 @dataclass(frozen=True)
 class MonthSummaryContext:
-    """Inputs provided to a summary job for a single ET calendar month."""
+    """Inputs provided to a summary job for a single market-local calendar month."""
 
     year: int
     month: int
@@ -56,12 +57,13 @@ class MonthSummaryContext:
     prev_records: tuple[BarIndexRecord, ...]
     next_records: tuple[BarIndexRecord, ...]
     calendar_days: tuple[MarketCalendarFields, ...]
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE
     max_workers: int = 4
 
 
 @dataclass(frozen=True)
 class SummaryJobOutput:
-    """Result produced by a summary job for a single ET calendar month."""
+    """Result produced by a summary job for a single market-local calendar month."""
 
     timeframe: str
     table: pa.Table
@@ -69,8 +71,9 @@ class SummaryJobOutput:
     ended_at_utc: datetime.datetime | None
     row_count: int
     symbol_count: int
-    started_at_et: datetime.datetime | None = None
-    ended_at_et: datetime.datetime | None = None
+    started_at_local: datetime.datetime | None = None
+    ended_at_local: datetime.datetime | None = None
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE
     symbol_row_counts: tuple[tuple[str, int], ...] = ()
 
 

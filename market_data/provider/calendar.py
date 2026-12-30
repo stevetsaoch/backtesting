@@ -11,6 +11,7 @@ from loguru import logger
 from market_data.schemas import MarketCalendarFields
 from market_data.summary.timezones import (
     DEFAULT_MARKET_TIMEZONE,
+    local_datetime_to_naive_utc,
     normalize_market_timezone,
 )
 
@@ -48,17 +49,6 @@ def _ensure_naive_utc(dt: datetime.datetime) -> datetime.datetime:
     if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
         return dt
     return dt.astimezone(UTC_TZ).replace(tzinfo=None)
-
-
-def local_datetime_to_naive_utc(
-    d: datetime.date,
-    t: datetime.time,
-    timezone: str = DEFAULT_MARKET_TIMEZONE,
-) -> datetime.datetime:
-    """Convert a market-local wall-clock ``(date, time)`` in ``timezone`` to naive UTC (DST-aware)."""
-    tz = ZoneInfo(normalize_market_timezone(timezone))
-    local_dt = datetime.datetime.combine(d, t, tzinfo=tz)
-    return local_dt.astimezone(UTC_TZ).replace(tzinfo=None)
 
 
 def et_datetime_to_naive_utc(

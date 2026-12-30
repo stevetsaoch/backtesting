@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import datetime
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
@@ -222,3 +223,14 @@ def resolve_market_timezone(value: str) -> MarketTimezoneInfo:
         slug=_derive_fallback_slug(canonical),
         display_label=_derive_fallback_display_label(canonical),
     )
+
+
+def local_datetime_to_naive_utc(
+    d: datetime.date,
+    t: datetime.time,
+    timezone: str = DEFAULT_MARKET_TIMEZONE,
+) -> datetime.datetime:
+    """Convert a market-local wall-clock ``(date, time)`` in ``timezone`` to naive UTC (DST-aware)."""
+    tz = ZoneInfo(normalize_market_timezone(timezone))
+    local_dt = datetime.datetime.combine(d, t, tzinfo=tz)
+    return local_dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)

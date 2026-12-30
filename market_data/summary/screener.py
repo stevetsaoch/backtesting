@@ -111,10 +111,15 @@ def read_month_with_sidecar(
         try:
             sc_schema = pq.read_schema(sidecar)
             sc_extras = discover_extra_numeric_columns(sc_schema)
+            ts_join_col = (
+                "started_at_local"
+                if "started_at_local" in df.columns and "started_at_local" in sc_schema.names
+                else "started_at_et"
+            )
             join_keys = (
                 ["symbol", "date", "session"]
                 if meta.timeframe == "1Day"
-                else ["symbol", "started_at_et", "session"]
+                else ["symbol", ts_join_col, "session"]
             )
             if (
                 sc_extras
@@ -459,7 +464,8 @@ def aggregate_screener_universe(
             continue
 
         all_extra_metrics.update(extra_cols)
-        df = df.sort_values(["symbol", "started_at_et"], kind="mergesort")
+        ts_col = "started_at_local" if "started_at_local" in df.columns else "started_at_et"
+        df = df.sort_values(["symbol", ts_col], kind="mergesort")
 
         close_arr = df["close"].to_numpy(dtype=float)
         high_arr = df["high"].to_numpy(dtype=float)
@@ -468,9 +474,9 @@ def aggregate_screener_universe(
         df["_range_pct"] = np.clip(range_pct_arr, 0.0, None)
 
         agg_spec: dict[str, tuple[str, str]] = {
-            "first_ts": ("started_at_et", "first"),
+            "first_ts": (ts_col, "first"),
             "first_open": ("open", "first"),
-            "last_ts": ("started_at_et", "last"),
+            "last_ts": (ts_col, "last"),
             "last_close": ("close", "last"),
             "sum_close": ("close", "sum"),
             "sum_dollar_volume": ("dollar_volume", "sum"),

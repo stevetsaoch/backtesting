@@ -167,6 +167,7 @@ def build_inspector_tab(
             )
         )
 
+        ts_col = "started_at_local" if "started_at_local" in df.columns else "started_at_et"
         raw_rows: list[dict[str, Any]] = []
         for row_idx, (_, row) in enumerate(df.tail(500).iloc[::-1].iterrows()):
             vw = row["vwap"]
@@ -174,7 +175,7 @@ def build_inspector_tab(
                 {
                     "_row_id": row_idx,
                     "date": str(row["date"]),
-                    "started_at_et": pd.Timestamp(row["started_at_et"]).strftime(
+                    "started_at_et": pd.Timestamp(row[ts_col]).strftime(
                         "%Y-%m-%d %H:%M"
                     ),
                     "session": str(row["session"]),

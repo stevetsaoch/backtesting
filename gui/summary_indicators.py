@@ -113,7 +113,12 @@ def _to_py_datetimes(values: Sequence[object]) -> list[datetime]:
 
 
 def _series_timestamps(df: pd.DataFrame) -> list[datetime]:
-    ts_col = "timestamp" if "timestamp" in df.columns else "started_at_et"
+    if "timestamp" in df.columns:
+        ts_col = "timestamp"
+    elif "started_at_local" in df.columns:
+        ts_col = "started_at_local"
+    else:
+        ts_col = "started_at_et"
     if ts_col not in df.columns or df.empty:
         return []
     return _to_py_datetimes(df[ts_col].tolist())

@@ -84,7 +84,9 @@ def combine_daily_sessions_df(
     if df.empty:
         return df.copy()
 
-    ordered = df.sort_values(["date", "started_at_et"], kind="mergesort")
+    ts_col = "started_at_local" if "started_at_local" in df.columns else "started_at_et"
+    end_col = "ended_at_local" if "ended_at_local" in df.columns else "ended_at_et"
+    ordered = df.sort_values(["date", ts_col], kind="mergesort")
     grouped = ordered.groupby("date", sort=True, as_index=False)
 
     records: list[dict[str, object]] = []
@@ -103,8 +105,8 @@ def combine_daily_sessions_df(
         rec: dict[str, object] = {
             "symbol": str(grp["symbol"].iloc[0]),
             "date": day_val,
-            "started_at_et": grp["started_at_et"].iloc[0],
-            "ended_at_et": grp["ended_at_et"].iloc[-1],
+            ts_col: grp[ts_col].iloc[0],
+            end_col: grp[end_col].iloc[-1],
             "started_at_utc": grp["started_at_utc"].iloc[0],
             "ended_at_utc": grp["ended_at_utc"].iloc[-1],
             "session": "+".join(ordered_sessions),
@@ -226,7 +228,8 @@ def load_symbol_summary(
 
     extra_columns = tuple(sorted(extra_cols_set))
     full_df = pd.concat(frames, ignore_index=True)
-    full_df = full_df.sort_values(["started_at_et", "date"], kind="mergesort").reset_index(
+    ts_col = "started_at_local" if "started_at_local" in full_df.columns else "started_at_et"
+    full_df = full_df.sort_values([ts_col, "date"], kind="mergesort").reset_index(
         drop=True
     )
 
@@ -238,7 +241,7 @@ def load_symbol_summary(
     elif timeframe == "1Day" and len(active_sessions) == 1:
         full_df["timestamp"] = pd.to_datetime(full_df["date"])
     else:
-        full_df["timestamp"] = pd.to_datetime(full_df["started_at_et"])
+        full_df["timestamp"] = pd.to_datetime(full_df[ts_col])
 
     display_mask = full_df["_month_key"].isin(list(display_month_keys))
     display_df = full_df.loc[display_mask].drop(columns=["_month_key"]).reset_index(

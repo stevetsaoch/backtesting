@@ -549,8 +549,8 @@ class MarketDataSummaryRunner:
         default_s_et, default_e_et, default_s_utc, default_e_utc = et_month_bounds(
             year, month
         )
-        started_at_local = output.started_at_et or default_s_et
-        ended_at_local = output.ended_at_et or default_e_et
+        started_at_local = output.started_at_local or default_s_et
+        ended_at_local = output.ended_at_local or default_e_et
         started_at_utc = output.started_at_utc or default_s_utc
         ended_at_utc = output.ended_at_utc or default_e_utc
         symbol_row_counts = _extract_symbol_row_counts(output)

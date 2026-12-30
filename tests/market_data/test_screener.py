@@ -63,8 +63,8 @@ def _make_summary_row(
     return {
         "symbol": symbol,
         "date": day,
-        "started_at_et": start_et,
-        "ended_at_et": end_et,
+        "started_at_local": start_et,
+        "ended_at_local": end_et,
         "started_at_utc": start_utc,
         "ended_at_utc": end_utc,
         "session": session,

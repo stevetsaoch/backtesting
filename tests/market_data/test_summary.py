@@ -23,8 +23,10 @@ from market_data.summary.bar_aggregator import (
     JOB_BAR_1DAY_ET,
     JOB_BAR_1HOUR_ET,
     ETBarSummaryBundle,
+    MarketBarSummaryBundle,
     aggregate_symbol_bars,
     build_calendar_month_segments,
+    local_month_bounds,
 )
 from market_data.summary.protocol import (
     BAR_SUMMARY_ARROW_SCHEMA,
@@ -258,10 +260,10 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
             },
         ]
         df = pd.DataFrame(rows)
-        hourly, daily = aggregate_symbol_bars(
-            df, symbol="AAPL", segments=segments, build_hourly=True, build_daily=True
+        agg = aggregate_symbol_bars(
+            df, symbol="AAPL", segments=segments, target_timeframes=("1Hour", "1Day")
         )
-        assert hourly is not None and daily is not None
+        hourly, daily = agg["1Hour"], agg["1Day"]
         self.assertEqual(hourly.schema, BAR_SUMMARY_ARROW_SCHEMA)
         self.assertEqual(daily.schema, BAR_SUMMARY_ARROW_SCHEMA)
 
@@ -269,7 +271,7 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
         # Mon 09:30-10:00 rth, Mon 10:00-11:00 rth, Mon 16:00-17:00 post)
         h_df = hourly.to_pandas()
         self.assertEqual(len(h_df), 5)
-        for ts_col in ("started_at_et", "ended_at_et", "started_at_utc", "ended_at_utc"):
+        for ts_col in ("started_at_local", "ended_at_local", "started_at_utc", "ended_at_utc"):
             self.assertIsNone(h_df[ts_col].dt.tz)
             self.assertEqual(hourly.schema.field(ts_col).type, pa.timestamp("us"))
         self.assertTrue((h_df["date"] == datetime.date(2024, 1, 15)).all())
@@ -277,15 +279,15 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
         # Check Sunday overnight row
         ov = h_df[h_df["session"] == MarketSession.OVERNIGHT.value].iloc[0]
         self.assertEqual(ov["date"], datetime.date(2024, 1, 15))
-        self.assertEqual(ov["started_at_et"], pd.Timestamp(2024, 1, 14, 21, 0))
-        self.assertEqual(ov["ended_at_et"], pd.Timestamp(2024, 1, 14, 22, 0))
+        self.assertEqual(ov["started_at_local"], pd.Timestamp(2024, 1, 14, 21, 0))
+        self.assertEqual(ov["ended_at_local"], pd.Timestamp(2024, 1, 14, 22, 0))
         self.assertEqual(ov["started_at_utc"], pd.Timestamp(2024, 1, 15, 2, 0))
         self.assertEqual(ov["ended_at_utc"], pd.Timestamp(2024, 1, 15, 3, 0))
 
         # Check PRE 09:00-09:30 clamped at 09:30
         pre = h_df[h_df["session"] == MarketSession.PRE.value].iloc[0]
-        self.assertEqual((pre["started_at_et"].hour, pre["started_at_et"].minute), (9, 0))
-        self.assertEqual((pre["ended_at_et"].hour, pre["ended_at_et"].minute), (9, 30))
+        self.assertEqual((pre["started_at_local"].hour, pre["started_at_local"].minute), (9, 0))
+        self.assertEqual((pre["ended_at_local"].hour, pre["ended_at_local"].minute), (9, 30))
         self.assertEqual((pre["started_at_utc"].hour, pre["started_at_utc"].minute), (14, 0))
         self.assertEqual((pre["ended_at_utc"].hour, pre["ended_at_utc"].minute), (14, 30))
 
@@ -293,8 +295,8 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
         rth_rows = h_df[h_df["session"] == MarketSession.RTH.value].sort_values("started_at_utc")
         self.assertEqual(len(rth_rows), 2)
         rth0 = rth_rows.iloc[0]
-        self.assertEqual((rth0["started_at_et"].hour, rth0["started_at_et"].minute), (9, 30))
-        self.assertEqual((rth0["ended_at_et"].hour, rth0["ended_at_et"].minute), (10, 0))
+        self.assertEqual((rth0["started_at_local"].hour, rth0["started_at_local"].minute), (9, 30))
+        self.assertEqual((rth0["ended_at_local"].hour, rth0["ended_at_local"].minute), (10, 0))
         self.assertEqual((rth0["started_at_utc"].hour, rth0["started_at_utc"].minute), (14, 30))
         self.assertEqual((rth0["ended_at_utc"].hour, rth0["ended_at_utc"].minute), (15, 0))
         self.assertAlmostEqual(rth0["open"], 100.0)
@@ -320,8 +322,8 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
             {"overnight", "pre", "rth", "post"},
         )
         d_rth = d_df[d_df["session"] == "rth"].iloc[0]
-        self.assertEqual((d_rth["started_at_et"].hour, d_rth["started_at_et"].minute), (9, 30))
-        self.assertEqual((d_rth["ended_at_et"].hour, d_rth["ended_at_et"].minute), (16, 0))
+        self.assertEqual((d_rth["started_at_local"].hour, d_rth["started_at_local"].minute), (9, 30))
+        self.assertEqual((d_rth["ended_at_local"].hour, d_rth["ended_at_local"].minute), (16, 0))
         self.assertEqual((d_rth["started_at_utc"].hour, d_rth["started_at_utc"].minute), (14, 30))
         self.assertEqual((d_rth["ended_at_utc"].hour, d_rth["ended_at_utc"].minute), (21, 0))
         self.assertAlmostEqual(d_rth["open"], 100.0)
@@ -360,15 +362,15 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
                 },
             ]
         )
-        h_jul, d_jul = aggregate_symbol_bars(df_jul, symbol="SPY", segments=segs_jul)
-        assert h_jul is not None and d_jul is not None
+        agg_jul = aggregate_symbol_bars(df_jul, symbol="SPY", segments=segs_jul)
+        d_jul = agg_jul["1Day"]
         d_jul_df = d_jul.to_pandas()
         rth_row = d_jul_df[d_jul_df["session"] == "rth"].iloc[0]
         post_row = d_jul_df[d_jul_df["session"] == "post"].iloc[0]
-        self.assertEqual(rth_row["ended_at_et"].hour, 13)
+        self.assertEqual(rth_row["ended_at_local"].hour, 13)
         self.assertEqual(rth_row["ended_at_utc"].hour, 17)  # EDT = UTC-4
-        self.assertEqual(post_row["started_at_et"].hour, 13)
-        self.assertEqual(post_row["ended_at_et"].hour, 20)
+        self.assertEqual(post_row["started_at_local"].hour, 13)
+        self.assertEqual(post_row["ended_at_local"].hour, 20)
         self.assertEqual(post_row["ended_at_utc"], pd.Timestamp(2024, 7, 4, 0, 0))
 
         # DST Fall-Back on 2024-11-03: 01:30 EDT (fold=0) vs 01:30 EST (fold=1)
@@ -401,14 +403,14 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
                 },
             ]
         )
-        h_nov, d_nov = aggregate_symbol_bars(df_nov, symbol="SPY", segments=segs_nov)
-        assert h_nov is not None and d_nov is not None
+        agg_nov = aggregate_symbol_bars(df_nov, symbol="SPY", segments=segs_nov)
+        h_nov, d_nov = agg_nov["1Hour"], agg_nov["1Day"]
         h_nov_df = h_nov.to_pandas()
         # The two 01:00-02:00 hours across fall-back MUST remain two distinct 1-hour bars!
         self.assertEqual(len(h_nov_df), 2)
         self.assertEqual(list(h_nov_df["volume"]), [10.0, 20.0])
         self.assertEqual(
-            list(h_nov_df["started_at_et"]),
+            list(h_nov_df["started_at_local"]),
             [pd.Timestamp(2024, 11, 3, 1, 0), pd.Timestamp(2024, 11, 3, 1, 0)],
         )
         self.assertEqual(
@@ -421,6 +423,169 @@ class TestMarketDataSummaryAggregation(unittest.TestCase):
         self.assertEqual(d_nov_df.iloc[0]["date"], datetime.date(2024, 11, 4))
         self.assertEqual(d_nov_df.iloc[0]["session"], "overnight")
         self.assertAlmostEqual(d_nov_df.iloc[0]["volume"], 30.0)
+
+    def test_subminute_1sec_and_intraday_multi_timeframe_single_pass(self) -> None:
+        day = _make_cal_day(datetime.date(2024, 1, 16))
+        segments = build_calendar_month_segments(2024, 1, [day])
+        assert segments is not None
+
+        # Synthetic 1Sec UTC bars spanning 09:29:56..09:30:24 ET (crosses PRE -> RTH boundary!)
+        base_pre = _et_to_utc(datetime.date(2024, 1, 16), 9, 29)
+        sec_rows: list[dict[str, Any]] = []
+        for sec_offset, price, vol in (
+            (56, 99.0, 10.0),
+            (58, 99.5, 20.0),
+            (60, 100.0, 30.0),  # 09:30:00 ET (RTH)
+            (64, 101.0, 40.0),  # 09:30:04 ET (same 5Sec bucket)
+            (67, 102.0, 50.0),  # 09:30:07 ET (next 5Sec bucket, same 10Sec/15Sec/30Sec)
+            (72, 103.0, 60.0),  # 09:30:12 ET
+            (78, 104.0, 70.0),  # 09:30:18 ET
+        ):
+            sec_rows.append(
+                {
+                    "timestamp": base_pre + datetime.timedelta(seconds=sec_offset),
+                    "open": price,
+                    "high": price + 0.5,
+                    "low": price - 0.5,
+                    "close": price + 0.25,
+                    "volume": vol,
+                    "trade_count": 2.0,
+                    "vwap": price + 0.1,
+                }
+            )
+        sec_df = pd.DataFrame(sec_rows)
+        sub_out = aggregate_symbol_bars(
+            sec_df,
+            symbol="NVDA",
+            segments=segments,
+            target_timeframes=("5Sec", "10Sec", "15Sec", "30Sec"),
+        )
+        self.assertEqual(set(sub_out.keys()), {"5Sec", "10Sec", "15Sec", "30Sec"})
+        for tf, tbl in sub_out.items():
+            self.assertEqual(tbl.schema, BAR_SUMMARY_ARROW_SCHEMA)
+            pdf = tbl.to_pandas()
+            self.assertAlmostEqual(pdf["volume"].sum(), sec_df["volume"].sum(), msg=tf)
+
+        # 5Sec: 1 PRE bar (09:29:55..09:30:00) + 4 RTH bars (00..05, 05..10, 10..15, 15..20)
+        df_5s = sub_out["5Sec"].to_pandas()
+        self.assertEqual(len(df_5s), 5)
+        pre_5s = df_5s[df_5s["session"] == "pre"].iloc[0]
+        self.assertEqual(pre_5s["started_at_local"], pd.Timestamp(2024, 1, 16, 9, 29, 55))
+        self.assertEqual(pre_5s["ended_at_local"], pd.Timestamp(2024, 1, 16, 9, 30, 0))
+        self.assertAlmostEqual(pre_5s["volume"], 30.0)
+        self.assertEqual(pre_5s["bar_count"], 2)
+
+        # 30Sec: 1 PRE bar (09:29:30..09:30:00) + 1 RTH bar (09:30:00..09:30:30)
+        df_30s = sub_out["30Sec"].to_pandas()
+        self.assertEqual(len(df_30s), 2)
+        self.assertEqual(list(df_30s["session"]), ["pre", "rth"])
+
+        # Synthetic 1Min UTC bars -> 5Min, 10Min, 15Min, 30Min, 1Hour, 1Day in one pass
+        min_rows: list[dict[str, Any]] = []
+        for minute_offset in (0, 3, 6, 12, 18, 35):
+            ts = _et_to_utc(datetime.date(2024, 1, 16), 9, 30) + datetime.timedelta(
+                minutes=minute_offset
+            )
+            min_rows.append(
+                {
+                    "timestamp": ts,
+                    "open": 100.0 + minute_offset,
+                    "high": 101.0 + minute_offset,
+                    "low": 99.0 + minute_offset,
+                    "close": 100.5 + minute_offset,
+                    "volume": 10.0,
+                    "trade_count": 1.0,
+                    "vwap": 100.2 + minute_offset,
+                }
+            )
+        min_df = pd.DataFrame(min_rows)
+        intraday_tfs = ("5Min", "10Min", "15Min", "30Min", "1Hour", "1Day")
+        intraday_out = aggregate_symbol_bars(
+            min_df,
+            symbol="NVDA",
+            segments=segments,
+            target_timeframes=intraday_tfs,
+        )
+        self.assertEqual(intraday_out["5Min"].num_rows, 5)
+        self.assertEqual(intraday_out["10Min"].num_rows, 3)
+        self.assertEqual(intraday_out["15Min"].num_rows, 3)
+        self.assertEqual(intraday_out["30Min"].num_rows, 2)
+        self.assertEqual(intraday_out["1Hour"].num_rows, 2)
+        self.assertEqual(intraday_out["1Day"].num_rows, 1)
+        for tf in intraday_tfs:
+            self.assertAlmostEqual(
+                intraday_out[tf].to_pandas()["volume"].sum(), 60.0, msg=tf
+            )
+
+    def test_tokyo_timezone_aggregation_and_bundle_fail_fast(self) -> None:
+        # Asia/Tokyo (UTC+9, no DST): trading day 2024-01-16 09:00-15:00 JST = 00:00-06:00 UTC
+        tokyo_day = MarketCalendarFields(
+            timezone="Asia/Tokyo",
+            date=datetime.date(2024, 1, 16),
+            open=datetime.datetime(2024, 1, 16, 9, 0),
+            close=datetime.datetime(2024, 1, 16, 15, 0),
+            open_utc=datetime.datetime(2024, 1, 16, 0, 0),
+            close_utc=datetime.datetime(2024, 1, 16, 6, 0),
+            session_open=datetime.datetime(2024, 1, 16, 9, 0),
+            session_close=datetime.datetime(2024, 1, 16, 15, 0),
+            session_open_utc=datetime.datetime(2024, 1, 16, 0, 0),
+            session_close_utc=datetime.datetime(2024, 1, 16, 6, 0),
+        )
+        s_loc, e_loc, s_utc, e_utc = local_month_bounds(2024, 1, "tokyo")
+        self.assertEqual(s_loc, datetime.datetime(2024, 1, 1, 0, 0))
+        self.assertEqual(e_loc, datetime.datetime(2024, 2, 1, 0, 0))
+        self.assertEqual(s_utc, datetime.datetime(2023, 12, 31, 15, 0))
+        self.assertEqual(e_utc, datetime.datetime(2024, 1, 31, 15, 0))
+
+        segs = build_calendar_month_segments(
+            2024, 1, [tokyo_day], market_timezone="Asia/Tokyo"
+        )
+        assert segs is not None
+        df = pd.DataFrame(
+            [
+                {
+                    "timestamp": datetime.datetime(2024, 1, 16, 0, 2),  # 09:02 JST
+                    "open": 3000.0,
+                    "high": 3010.0,
+                    "low": 2995.0,
+                    "close": 3005.0,
+                    "volume": 100.0,
+                },
+                {
+                    "timestamp": datetime.datetime(2024, 1, 16, 0, 4),  # 09:04 JST
+                    "open": 3005.0,
+                    "high": 3020.0,
+                    "low": 3000.0,
+                    "close": 3015.0,
+                    "volume": 200.0,
+                },
+            ]
+        )
+        out = aggregate_symbol_bars(
+            df,
+            symbol="7203",
+            segments=segs,
+            target_timeframes=("5Min", "1Day"),
+            market_timezone="Asia/Tokyo",
+        )
+        df_5m = out["5Min"].to_pandas()
+        self.assertEqual(len(df_5m), 1)
+        self.assertEqual(df_5m.iloc[0]["started_at_local"], pd.Timestamp(2024, 1, 16, 9, 0))
+        self.assertEqual(df_5m.iloc[0]["ended_at_local"], pd.Timestamp(2024, 1, 16, 9, 5))
+        self.assertEqual(df_5m.iloc[0]["started_at_utc"], pd.Timestamp(2024, 1, 16, 0, 0))
+        self.assertEqual(df_5m.iloc[0]["ended_at_utc"], pd.Timestamp(2024, 1, 16, 0, 5))
+
+        # Fail-fast validation on MarketBarSummaryBundle
+        with self.assertRaises(ValueError):
+            MarketBarSummaryBundle(source_timeframe="1Tick", target_timeframes=("5Sec",))
+        with self.assertRaises(ValueError):
+            MarketBarSummaryBundle(source_timeframe="1Sec", target_timeframes=("5Min",))
+        with self.assertRaises(ValueError):
+            MarketBarSummaryBundle(
+                source_timeframe="1Min",
+                target_timeframes=("1Day",),
+                market_timezone="Mars/Olympus",
+            )
 
 
 class TestMarketDataSummaryRunner(unittest.TestCase):

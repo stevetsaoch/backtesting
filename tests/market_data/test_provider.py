@@ -411,8 +411,8 @@ def _make_summary_row(
     return {
         "symbol": symbol,
         "date": day,
-        "started_at_et": start_et,
-        "ended_at_et": end_et,
+        "started_at_local": start_et,
+        "ended_at_local": end_et,
         "started_at_utc": start_et + datetime.timedelta(hours=5),
         "ended_at_utc": end_et + datetime.timedelta(hours=5),
         "session": "rth",
