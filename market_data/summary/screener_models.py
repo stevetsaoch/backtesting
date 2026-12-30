@@ -7,12 +7,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from market_data.summary.timeframes import SUMMARY_TIMEFRAMES, SummaryTimeframe
+
 FilterOperator = Literal[">", ">=", "<", "<=", "==", "!="]
 
-SummaryTimeframe = Literal["1Day", "1Hour"]
 SummarySession = Literal["overnight", "pre", "rth", "post"]
 
-SUMMARY_TIMEFRAMES: tuple[SummaryTimeframe, ...] = ("1Day", "1Hour")
 SUMMARY_SESSIONS: tuple[SummarySession, ...] = ("overnight", "pre", "rth", "post")
 
 
