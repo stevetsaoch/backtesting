@@ -227,6 +227,7 @@ class RepairTargetGroupResult(BaseModel):
     venue: str
     targeted_months: int = 0
     targeted_symbols: int = 0
+    expanded_months: int = 0
     audit_summary: DataAuditSummary | None = None
     transform_summary: CatalogTransformSummary | None = None
     remaining_failed: list[str] = Field(default_factory=list)
@@ -237,6 +238,7 @@ class RepairErrorsSummary(BaseModel):
     dry_run: bool = False
     targeted_count: int = 0
     targeted_symbols: int = 0
+    expanded_months: int = 0
     groups: list[RepairTargetGroupResult] = Field(default_factory=list)
     audit_files_downloaded: int = 0
     audit_files_audited: int = 0

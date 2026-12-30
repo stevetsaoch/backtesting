@@ -25,6 +25,8 @@ _CATALOG_INTERVAL_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-(\d{9})Z_"
     r"(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2})-(\d{9})Z\.parquet$"
 )
+_SPANNING_ERROR_PREFIX = "existing catalog file(s) span outside month window:"
+MAX_SPANNING_MONTHS_AUTO_REPAIR = 3
 _EPOCH_UTC = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
 _OHLC_COLS = ("open", "high", "low", "close")
 _REQUIRED_BAR_COLS = ("timestamp", "open", "high", "low", "close", "volume")
@@ -296,6 +298,52 @@ def parse_catalog_interval_ns(filename: str) -> tuple[int, int] | None:
     s_ns = dt_to_epoch_ns(s_dt) + int(m.group(2))
     e_ns = dt_to_epoch_ns(e_dt) + int(m.group(4))
     return s_ns, e_ns
+
+
+def catalog_file_covered_months(
+    filename: str,
+    bar_step: datetime.timedelta,
+) -> list[tuple[int, int]] | None:
+    """Return sorted ``(year, month)`` pairs covered by a close-shifted catalog file.
+
+    Subtracts ``bar_step`` from both interval endpoints to map close timestamps back
+    to raw open timestamps before enumerating calendar months.
+    """
+    parsed = parse_catalog_interval_ns(filename)
+    if parsed is None:
+        return None
+    bar_step_ns = int(bar_step.total_seconds() * 1_000_000_000)
+    start_open_ns = parsed[0] - bar_step_ns
+    end_open_ns = parsed[1] - bar_step_ns
+    if end_open_ns < start_open_ns:
+        return None
+    s_dt = epoch_ns_to_naive_utc(start_open_ns)
+    e_dt = epoch_ns_to_naive_utc(end_open_ns)
+    months: list[tuple[int, int]] = []
+    cur_y, cur_m = s_dt.year, s_dt.month
+    end_ym = (e_dt.year, e_dt.month)
+    while (cur_y, cur_m) <= end_ym:
+        months.append((cur_y, cur_m))
+        if cur_m == 12:
+            cur_y += 1
+            cur_m = 1
+        else:
+            cur_m += 1
+    return months
+
+
+def parse_spanning_filenames_from_error(error_message: str | None) -> list[str]:
+    """Extract parquet filenames from a cross-month spanning catalog error message."""
+    if not error_message:
+        return []
+    lower = error_message.lower()
+    idx = lower.find(_SPANNING_ERROR_PREFIX)
+    if idx < 0:
+        return []
+    tail = error_message[idx + len(_SPANNING_ERROR_PREFIX) :].strip()
+    if not tail:
+        return []
+    return [part.strip() for part in tail.split(",") if part.strip().endswith(".parquet")]
 
 
 def find_month_catalog_files(

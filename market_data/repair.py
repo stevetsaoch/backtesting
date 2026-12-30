@@ -19,6 +19,12 @@ from market_data.schemas import (
     RepairErrorsSummary,
     RepairTargetGroupResult,
 )
+from market_data.transformer.transformer import (
+    MAX_SPANNING_MONTHS_AUTO_REPAIR,
+    catalog_file_covered_months,
+    parse_spanning_filenames_from_error,
+    resolve_bar_spec,
+)
 
 _SPANNING_MARKER = "span outside month window"
 
@@ -74,6 +80,69 @@ def group_error_records(
         key: {sym: set(yms) for sym, yms in sorted(sym_map.items())}
         for key, sym_map in sorted(grouped.items())
     }
+
+
+def expand_spanning_error_targets(
+    records: Sequence[NautilusBarIndexRecord],
+    *,
+    max_spanning_months: int = MAX_SPANNING_MONTHS_AUTO_REPAIR,
+) -> tuple[
+    dict[tuple[str, str], dict[str, set[tuple[int, int]]]],
+    dict[tuple[str, str], int],
+]:
+    """Group error records and expand bounded cross-month spanning files.
+
+    When an error record reports a spanning catalog parquet file whose covered calendar
+    months are bounded (``2 <= len(covered) <= max_spanning_months``), all covered
+    ``(year, month)`` pairs are added to that symbol's repair batch so the adjacent
+    boundary-leaked month is re-audited and re-transformed alongside the failed month.
+    Files spanning more than ``max_spanning_months`` are NOT expanded.
+    """
+    grouped = group_error_records(records)
+    base_counts: dict[tuple[str, str], dict[str, set[tuple[int, int]]]] = {
+        key: {sym: set(yms) for sym, yms in sym_map.items()}
+        for key, sym_map in grouped.items()
+    }
+    expanded_counts: dict[tuple[str, str], int] = defaultdict(int)
+
+    for rec in records:
+        if not is_spanning_catalog_error(rec.error_message):
+            continue
+        try:
+            _, _, bar_step = resolve_bar_spec(rec.timeframe)
+        except ValueError:
+            logger.warning(
+                "Cannot expand spanning error for {} {} {:04d}-{:02d}: unsupported timeframe",
+                rec.symbol,
+                rec.timeframe,
+                rec.year,
+                rec.month,
+            )
+            continue
+        filenames = parse_spanning_filenames_from_error(rec.error_message)
+        key = (rec.timeframe, rec.venue)
+        sym_months = grouped[key][rec.symbol]
+        for fname in filenames:
+            covered = catalog_file_covered_months(fname, bar_step)
+            if covered is None or len(covered) <= 1:
+                continue
+            if len(covered) > max_spanning_months:
+                logger.warning(
+                    "Skipping auto-expansion for spanning catalog file {} on {} {} ({} months > max {}); manual remediation required",
+                    fname,
+                    rec.symbol,
+                    rec.timeframe,
+                    len(covered),
+                    max_spanning_months,
+                )
+                continue
+            for ym in covered:
+                if ym not in sym_months:
+                    sym_months.add(ym)
+                    if ym not in base_counts[key][rec.symbol]:
+                        expanded_counts[key] += 1
+
+    return grouped, dict(expanded_counts)
 
 
 def launch_repair_process(
@@ -137,7 +206,7 @@ def _execute_repair_groups(
     max_workers: int | None,
     dry_run: bool,
 ) -> RepairErrorsSummary:
-    grouped = group_error_records(error_records)
+    grouped, expanded_by_group = expand_spanning_error_targets(error_records)
     all_symbols: set[str] = {r.symbol for r in error_records}
 
     known_spanning_by_group: dict[tuple[str, str], list[str]] = defaultdict(list)
@@ -153,6 +222,7 @@ def _execute_repair_groups(
             len(yms) for sym_map in grouped.values() for yms in sym_map.values()
         ),
         targeted_symbols=len(all_symbols),
+        expanded_months=sum(expanded_by_group.values()),
     )
 
     if not grouped:
@@ -163,21 +233,24 @@ def _execute_repair_groups(
 
     for (tf, vn), target_map in grouped.items():
         group_months = sum(len(yms) for yms in target_map.values())
+        group_expanded = expanded_by_group.get((tf, vn), 0)
         group_res = RepairTargetGroupResult(
             timeframe=tf,
             venue=vn,
             targeted_months=group_months,
             targeted_symbols=len(target_map),
+            expanded_months=group_expanded,
             spanning_catalog_items=list(known_spanning_by_group.get((tf, vn), [])),
         )
 
         if dry_run:
             logger.info(
-                "DRY RUN repair group: timeframe={}, venue={}, symbols={}, months={}, known_spanning={}",
+                "DRY RUN repair group: timeframe={}, venue={}, symbols={}, months={} (expanded={}), known_spanning={}",
                 tf,
                 vn,
                 len(target_map),
                 group_months,
+                group_expanded,
                 len(group_res.spanning_catalog_items),
             )
             summary.groups.append(group_res)

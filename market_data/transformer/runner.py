@@ -20,9 +20,11 @@ from market_data.schemas import (
     SymbolTransformResult,
 )
 from market_data.transformer.transformer import (
+    MAX_SPANNING_MONTHS_AUTO_REPAIR,
     CatalogDataTransformer,
     build_bar_type,
     build_equity_instrument,
+    catalog_file_covered_months,
 )
 
 _VALID_PRIOR_STATUSES = frozenset({"transformed", "audited_match", "replaced"})
@@ -338,6 +340,75 @@ class CatalogTransformRunner:
 
         return summary
 
+    def _remove_covered_spanning_files(
+        self,
+        *,
+        symbol: str,
+        timeframe: str,
+        targeted_months: set[tuple[int, int]],
+        available_raw_months: set[tuple[int, int]],
+        max_spanning_months: int,
+    ) -> list[str]:
+        """Remove spanning catalog files only when every covered month is safely targeted.
+
+        Leaves files untouched if:
+        - they cover only 1 month (not spanning),
+        - they span more than ``max_spanning_months``,
+        - any covered month is missing from ``targeted_months``, or
+        - any covered month lacks an audited raw parquet file on disk.
+        """
+        bar_type, bar_step = build_bar_type(symbol, self._venue, timeframe)
+        transformer = self._transformer_factory(self._catalog_path)
+        bar_dir = transformer.bar_dir(bar_type)
+        if not bar_dir.is_dir():
+            return []
+
+        removed: list[str] = []
+        for entry in sorted(bar_dir.iterdir()):
+            if not entry.is_file() or entry.suffix != ".parquet":
+                continue
+            covered = catalog_file_covered_months(entry.name, bar_step)
+            if covered is None or len(covered) <= 1:
+                continue
+            if not any(ym in targeted_months for ym in covered):
+                continue
+            if len(covered) > max_spanning_months:
+                logger.warning(
+                    "Keeping spanning catalog file {} for {} ({} months > max {})",
+                    entry.name,
+                    bar_type,
+                    len(covered),
+                    max_spanning_months,
+                )
+                continue
+            missing_targets = [ym for ym in covered if ym not in targeted_months]
+            if missing_targets:
+                logger.warning(
+                    "Keeping spanning catalog file {} for {}: uncovered month(s) {}",
+                    entry.name,
+                    bar_type,
+                    missing_targets,
+                )
+                continue
+            missing_raw = [ym for ym in covered if ym not in available_raw_months]
+            if missing_raw:
+                logger.warning(
+                    "Keeping spanning catalog file {} for {}: missing audited raw file(s) for {}",
+                    entry.name,
+                    bar_type,
+                    missing_raw,
+                )
+                continue
+            logger.info(
+                "Removing spanning catalog file {} for {} covered by targeted repair months {}",
+                entry.name,
+                bar_type,
+                covered,
+            )
+            entry.unlink()
+            removed.append(entry.name)
+        return removed
+
     def transform_target_months(
         self,
         target_months: Mapping[str, Collection[tuple[int, int]]],
@@ -346,6 +417,7 @@ class CatalogTransformRunner:
         max_workers: int = 4,
         force: bool = True,
         dry_run: bool = False,
+        max_spanning_months: int = MAX_SPANNING_MONTHS_AUTO_REPAIR,
     ) -> CatalogTransformSummary:
         """Transform/audit only the exact targeted (symbol, year, month) pairs."""
         normalized: dict[str, list[tuple[int, int]]] = {}
@@ -412,6 +484,20 @@ class CatalogTransformRunner:
             recs = by_symbol.get(sym)
             if not recs:
                 return None
+            if not dry_run:
+                targeted_set = set(normalized[sym])
+                available_raw_months = {
+                    (r.year, r.month)
+                    for r in recs
+                    if Path(r.file_path).is_file()
+                }
+                self._remove_covered_spanning_files(
+                    symbol=sym,
+                    timeframe=timeframe,
+                    targeted_months=targeted_set,
+                    available_raw_months=available_raw_months,
+                    max_spanning_months=max_spanning_months,
+                )
             return self.transform_symbol(
                 sym,
                 timeframe,

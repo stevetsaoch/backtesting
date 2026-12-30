@@ -18,10 +18,18 @@ from gui.data_status.repair_trigger import (
 )
 from market_data.data.auditor import BarDataAuditor, canonical_filename
 from market_data.repair import (
+    expand_spanning_error_targets,
     group_error_records,
     is_spanning_catalog_error,
     main as repair_main,
     run_error_repair,
+)
+from market_data.transformer.transformer import (
+    CatalogDataTransformer,
+    build_bar_type,
+    build_equity_instrument,
+    catalog_file_covered_months,
+    parse_spanning_filenames_from_error,
 )
 from market_data.schemas import (
     BarIndexRecord,
@@ -648,9 +656,12 @@ class TestRepairOrchestratorAndCLI(unittest.TestCase):
             [
                 _make_nautilus_error_record(
                     symbol="AAPL",
-                    year=2025,
+                    year=2026,
                     month=12,
-                    error_message="Existing catalog file(s) span outside month window: x.parquet",
+                    error_message=(
+                        "Existing catalog file(s) span outside month window: "
+                        "2026-11-02T09-01-00-000000000Z_2026-12-01T00-01-00-000000000Z.parquet"
+                    ),
                 )
             ]
         )
@@ -669,8 +680,10 @@ class TestRepairOrchestratorAndCLI(unittest.TestCase):
             transformer_factory=_factory,
         )
         self.assertTrue(summary.dry_run)
-        self.assertEqual(summary.targeted_count, 1)
+        self.assertEqual(summary.targeted_count, 2)
+        self.assertEqual(summary.expanded_months, 1)
         self.assertEqual(summary.targeted_symbols, 1)
+        self.assertEqual(summary.groups[0].expanded_months, 1)
         self.assertEqual(len(summary.spanning_catalog_items), 1)
         self.assertEqual(auditor.calls, [])
         self.assertEqual(created, [])
@@ -728,6 +741,240 @@ class TestRepairOrchestratorAndCLI(unittest.TestCase):
         self.assertEqual(kwargs["extra_args"], ["--timeframe", "1Min", "--limit", "5"])
         self.assertEqual(kwargs["log_path"], Path("logs/custom_repair.log"))
         _ = args
+
+
+class TestSpanningMonthExpansionAndSafeReplace(unittest.TestCase):
+    def test_covered_months_and_parse_spanning_filenames(self) -> None:
+        msg = (
+            "Existing catalog file(s) span outside month window: "
+            "2026-11-02T09-01-00-000000000Z_2026-12-01T00-01-00-000000000Z.parquet"
+        )
+        self.assertEqual(
+            parse_spanning_filenames_from_error(msg),
+            ["2026-11-02T09-01-00-000000000Z_2026-12-01T00-01-00-000000000Z.parquet"],
+        )
+        covered = catalog_file_covered_months(
+            "2026-11-02T09-01-00-000000000Z_2026-12-01T00-01-00-000000000Z.parquet",
+            datetime.timedelta(minutes=1),
+        )
+        self.assertEqual(covered, [(2026, 11), (2026, 12)])
+        # Regular month-end close-shifted bar belongs strictly to 2026-11
+        normal = catalog_file_covered_months(
+            "2026-11-02T09-01-00-000000000Z_2026-12-01T00-00-00-000000000Z.parquet",
+            datetime.timedelta(minutes=1),
+        )
+        self.assertEqual(normal, [(2026, 11)])
+
+    def test_expand_skips_files_beyond_safe_month_bound(self) -> None:
+        rec = _make_nautilus_error_record(
+            symbol="AAPL",
+            timeframe="1Min",
+            venue="XNAS",
+            year=2026,
+            month=12,
+            error_message=(
+                "Existing catalog file(s) span outside month window: "
+                "2026-08-01T09-01-00-000000000Z_2026-12-01T00-01-00-000000000Z.parquet"
+            ),
+        )
+        grouped, expanded = expand_spanning_error_targets([rec], max_spanning_months=3)
+        self.assertEqual(grouped[("1Min", "XNAS")]["AAPL"], {(2026, 12)})
+        self.assertEqual(expanded, {})
+
+    def test_end_to_end_spanning_repair_replaces_both_months(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_dir = root / "catalog"
+            sym_dir = root / "AAPL" / "1Min"
+            sym_dir.mkdir(parents=True)
+
+            # Old 2026-11 raw parquet includes leaked 2026-12-01 00:00:00Z bar
+            nov_raw_with_leak = _make_month_bars_df(
+                "AAPL", 2026, 11, open_price=120.0, include_next_month_boundary=True
+            )
+            nov_path = sym_dir / canonical_filename(2026, 11)
+            nov_raw_with_leak.to_parquet(nov_path, engine="pyarrow", compression="snappy")
+
+            dec_raw = _make_month_bars_df("AAPL", 2026, 12, open_price=130.0)
+            dec_path = sym_dir / canonical_filename(2026, 12)
+            dec_raw.to_parquet(dec_path, engine="pyarrow", compression="snappy")
+
+            # Seed the exact spanning catalog file produced before 12e3859
+            bar_type, _ = build_bar_type("AAPL", "XNAS", "1Min")
+            bar_dir = CatalogDataTransformer(catalog_dir).bar_dir(bar_type)
+            bar_dir.mkdir(parents=True, exist_ok=True)
+            spanning_name = (
+                "2026-11-02T09-01-00-000000000Z_2026-12-01T00-01-00-000000000Z.parquet"
+            )
+            spanning_file = bar_dir / spanning_name
+            spanning_file.write_bytes(b"stale-spanning-placeholder")
+
+            # Fake Alpaca client returns clean 2026-11 (no leaked bar) and 2026-12
+            clean_nov = _make_month_bars_df("AAPL", 2026, 11, open_price=120.0)
+            client = _TargetedFakeClient(
+                {"AAPL": {(2026, 11): clean_nov, (2026, 12): dec_raw}}
+            )
+            bar_repo = _FakeBarIndexRepo(
+                [
+                    BarIndexRecord(
+                        symbol="AAPL",
+                        timeframe="1Min",
+                        year=2026,
+                        month=11,
+                        started_at=datetime.datetime(2026, 11, 1),
+                        ended_at=datetime.datetime(2026, 12, 1),
+                        file_path=str(nov_path),
+                        is_checked=True,
+                        is_audited=True,
+                        audited_at=datetime.datetime(2026, 12, 1),
+                    ),
+                    BarIndexRecord(
+                        symbol="AAPL",
+                        timeframe="1Min",
+                        year=2026,
+                        month=12,
+                        started_at=datetime.datetime(2026, 12, 1),
+                        ended_at=datetime.datetime(2027, 1, 1),
+                        file_path=str(dec_path),
+                        is_checked=True,
+                        is_audited=True,
+                        audited_at=datetime.datetime(2026, 12, 20),
+                    ),
+                ]
+            )
+            nautilus_store = _InMemoryNautilusStore()
+            # 2026-11 previously healthy 'transformed', 2026-12 'failed' on spanning file
+            nautilus_store.upsert(
+                NautilusBarIndexRecord(
+                    symbol="AAPL",
+                    timeframe="1Min",
+                    venue="XNAS",
+                    bar_type=str(bar_type),
+                    year=2026,
+                    month=11,
+                    status="transformed",
+                    source_file_path=str(nov_path),
+                    source_audited_at=datetime.datetime(2026, 12, 1),
+                )
+            )
+            err_rec = _make_nautilus_error_record(
+                symbol="AAPL",
+                timeframe="1Min",
+                venue="XNAS",
+                year=2026,
+                month=12,
+                status="failed",
+                error_message=(
+                    f"Existing catalog file(s) span outside month window: {spanning_name}"
+                ),
+            )
+            nautilus_store.upsert(err_rec)
+
+            auditor = BarDataAuditor(
+                client=client,  # type: ignore[arg-type]
+                root_directory=root,
+                asset_repository=_FakeAssetRepo(),  # type: ignore[arg-type]
+                bar_index_repository=bar_repo,  # type: ignore[arg-type]
+                audit_config=DataAuditConfig(max_workers=1),
+                now_fn=lambda: datetime.datetime(
+                    2026, 12, 29, 22, 0, tzinfo=datetime.timezone.utc
+                ),
+            )
+            runner = CatalogTransformRunner(
+                catalog_path=catalog_dir,
+                venue="XNAS",
+                bar_index_repo=bar_repo,
+                nautilus_index_repo=nautilus_store,
+            )
+
+            summary = run_error_repair(
+                nautilus_index_repo=_FakeErrorRepo([err_rec]),
+                auditor=auditor,
+                transformer_factory=lambda venue: runner,
+                max_workers=1,
+            )
+
+            self.assertEqual(summary.targeted_count, 2)
+            self.assertEqual(summary.expanded_months, 1)
+            self.assertEqual(summary.audit_files_replaced, 1)
+            self.assertEqual(summary.transform_months_transformed, 2)
+            self.assertEqual(summary.transform_months_failed, 0)
+            self.assertEqual(summary.remaining_failed, [])
+            self.assertFalse(spanning_file.exists())
+            self.assertEqual(
+                nautilus_store.records[("AAPL", str(bar_type), 2026, 11)].status,
+                "transformed",
+            )
+            self.assertEqual(
+                nautilus_store.records[("AAPL", str(bar_type), 2026, 12)].status,
+                "transformed",
+            )
+            # Raw 2026-11 had its leaked 2026-12-01 boundary bar stripped
+            self.assertEqual(len(pd.read_parquet(nov_path)), 2)
+
+    def test_spanning_file_kept_when_uncovered_or_missing_raw(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_dir = root / "catalog"
+            sym_dir = root / "AAPL" / "1Min"
+            sym_dir.mkdir(parents=True)
+            dec_path = sym_dir / canonical_filename(2026, 12)
+            dec_df = _make_month_bars_df("AAPL", 2026, 12).reset_index()
+            # Include a 2026-12-01 00:00:00Z bar (shifts to 00:01:00Z) so it overlaps
+            # the spanning file's end timestamp 2026-12-01T00-01-00Z.
+            dec_df.loc[0, "timestamp"] = pd.Timestamp(
+                year=2026, month=12, day=1, hour=0, minute=0, tz="UTC"
+            )
+            dec_df.to_parquet(dec_path, index=False)
+
+            bar_type, _ = build_bar_type("AAPL", "XNAS", "1Min")
+            bar_dir = CatalogDataTransformer(catalog_dir).bar_dir(bar_type)
+            bar_dir.mkdir(parents=True, exist_ok=True)
+            spanning_name = (
+                "2026-11-02T09-01-00-000000000Z_2026-12-01T00-01-00-000000000Z.parquet"
+            )
+            spanning_file = bar_dir / spanning_name
+            spanning_file.write_bytes(b"must-not-delete")
+
+            bar_repo = _FakeBarIndexRepo(
+                [
+                    BarIndexRecord(
+                        symbol="AAPL",
+                        timeframe="1Min",
+                        year=2026,
+                        month=12,
+                        started_at=datetime.datetime(2026, 12, 1),
+                        ended_at=datetime.datetime(2027, 1, 1),
+                        file_path=str(dec_path),
+                        is_checked=True,
+                        is_audited=True,
+                        audited_at=datetime.datetime(2026, 12, 20),
+                    ),
+                ]
+            )
+            nautilus_store = _InMemoryNautilusStore()
+            runner = CatalogTransformRunner(
+                catalog_path=catalog_dir,
+                venue="XNAS",
+                bar_index_repo=bar_repo,
+                nautilus_index_repo=nautilus_store,
+            )
+
+            # Case 1: only 2026-12 targeted (2026-11 uncovered) -> must NOT delete
+            res1 = runner.transform_target_months(
+                {"AAPL": [(2026, 12)]}, timeframe="1Min", max_workers=1
+            )
+            self.assertEqual(res1.months_failed, 1)
+            self.assertTrue(spanning_file.exists())
+
+            # Case 2: both targeted, but 2026-11 has no audited raw file -> must NOT delete
+            res2 = runner.transform_target_months(
+                {"AAPL": [(2026, 11), (2026, 12)]}, timeframe="1Min", max_workers=1
+            )
+            self.assertEqual(res2.months_missing_raw, 1)
+            self.assertEqual(res2.months_failed, 1)
+            self.assertTrue(spanning_file.exists())
+            _ = build_equity_instrument
 
 
 class TestDataStatusRepairTrigger(unittest.TestCase):
