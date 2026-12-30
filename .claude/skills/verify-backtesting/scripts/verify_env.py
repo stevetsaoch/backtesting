@@ -591,7 +591,8 @@ def cmd_launch(
     base_url = f"http://127.0.0.1:{chosen_port}"
     log_path = run_dir / "server.log"
 
-    python_bin = REPO_ROOT / ".venv" / "bin" / "python"
+    venv_python = REPO_ROOT / ".venv" / "bin" / "python"
+    python_bin = venv_python if venv_python.is_file() else Path(sys.executable)
     cmd = [
         str(python_bin),
         str(REPO_ROOT / "launch_gui.py"),

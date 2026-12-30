@@ -169,7 +169,7 @@ Before `MissionConfigBuilder` loads 1-minute Nautilus catalog bars, `main.py` ca
 ### Configuration Sources
 
 1. **Preset TOML (`[universe.prefilter]`)**:
-   - Inline declarative rules (`timeframe`, `sessions`, `min_close`, `min_avg_dollar_volume`, `extra_rules`, etc.), or `spec_json_path` pointing to an exported `/summary` Screener JSON file with optional inline overrides.
+   - Inline declarative rules (`timezone` — e.g. `"America/New_York"`, `"tokyo"`, `"utc"`; `timeframe` — any of the 12 canonical summary timeframes `5Sec`..`1Month` or case-insensitive aliases like `"5m"`, `"1wk"`; `sessions`, `min_close`, `min_avg_dollar_volume`, `extra_rules`, etc.), or `spec_json_path` pointing to an exported `/summary` Screener JSON file with optional inline overrides.
    - Named custom screener plugin: `screener = "<plugin_name>"` and `[universe.prefilter.screener_params]`.
    - Trailing lookback: `[universe.prefilter.lookback]` (`value`, `unit = "trading_days" | "months"`), and `on_missing_summary = "raise" | "empty" | "bypass"` (default `"raise"`).
 2. **CLI Flags (`main.py`)**:
