@@ -24,6 +24,7 @@ from market_data.provider.lookback import (
 )
 from market_data.provider.prefilter import (
     CoarsePreFilterUniverseProvider,
+    DiagnosticUniverseProvider,
     MissingSummaryDataError,
     MissingSummaryPolicy,
     PreFilterDiagnostics,
@@ -41,6 +42,7 @@ __all__ = [
     "CatalogLoadResult",
     "CoarsePreFilterUniverseProvider",
     "CorporateActionIndex",
+    "DiagnosticUniverseProvider",
     "LookbackUnit",
     "LookbackWindow",
     "MarketSessionWindow",

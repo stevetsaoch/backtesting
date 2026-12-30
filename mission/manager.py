@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import datetime
+import os
 from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
+from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
@@ -13,7 +15,11 @@ from market_data.provider.lookback import (
     WarmupDeltaSpec,
     resolve_warmup_start_datetime,
 )
-from market_data.provider.prefilter import CoarsePreFilterUniverseProvider
+from market_data.provider.prefilter import (
+    CoarsePreFilterUniverseProvider,
+    DiagnosticUniverseProvider,
+    PreFilterDiagnostics,
+)
 from market_data.provider.universe import (
     PostgresUniverseProvider,
     UniverseProvider,
@@ -23,13 +29,15 @@ from mission.schemas import (
     MissionKind,
     MissionOutbound,
     MissionRecord,
+    PreFilterAuditReport,
     RunParams,
     RunRecord,
+    WindowPreFilterAudit,
 )
 from mission.store import MissionStore
 from oos.schemas import OOSCycleReport, OOSStatus, PresetEvaluation
 from preset.expander import expand_preset
-from preset.schemas import Preset
+from preset.schemas import Preset, UniversePreFilterConfig
 
 Window = tuple[datetime.datetime, datetime.datetime]
 
@@ -40,6 +48,8 @@ def _local_now_naive() -> datetime.datetime:
 
 class MissionManager:
     """Coordinates run lifecycle, preset expansion, and mission persistence via ``MissionStore``."""
+
+    PREFILTER_AUDIT_FILENAME = "prefilter_audit.json"
 
     def __init__(
         self,
@@ -56,6 +66,7 @@ class MissionManager:
         universe_provider: UniverseProvider,
         calendar_service: TradingCalendarService | None = None,
         embargo_days: int = 0,
+        audit_output_dir: Path | None = None,
     ) -> None:
         if embargo_days < 0:
             raise ValueError(f"embargo_days must be >= 0, got {embargo_days}")
@@ -73,6 +84,60 @@ class MissionManager:
         )
         self._universe_provider = universe_provider
         self._calendar_service = calendar_service
+        self._audit_output_dir = audit_output_dir
+        self._prefilter_audits: dict[UUID, list[WindowPreFilterAudit]] = {}
+
+    def set_audit_output_dir(self, output_dir: Path) -> None:
+        """Set or update the directory where ``prefilter_audit.json`` is persisted."""
+        self._audit_output_dir = output_dir
+
+    def set_universe_provider(self, universe_provider: UniverseProvider) -> None:
+        """Replace the active universe provider (e.g. when restoring persisted pre-filter on resume/OOS)."""
+        self._universe_provider = universe_provider
+
+    def get_prefilter_audit_entries(self, run_id: UUID) -> list[WindowPreFilterAudit]:
+        """Return captured ``WindowPreFilterAudit`` entries for ``run_id``."""
+        return list(self._prefilter_audits.get(run_id, []))
+
+    def write_prefilter_audit(self, run_id: UUID, output_dir: Path) -> Path:
+        """Atomically persist/merge ``prefilter_audit.json`` under ``output_dir``."""
+        output_dir.mkdir(parents=True, exist_ok=True)
+        target = output_dir / self.PREFILTER_AUDIT_FILENAME
+        existing_entries: list[WindowPreFilterAudit] = []
+        if target.is_file():
+            try:
+                loaded = PreFilterAuditReport.model_validate_json(
+                    target.read_text(encoding="utf-8")
+                )
+                if loaded.run_id == run_id:
+                    existing_entries = list(loaded.entries)
+            except (OSError, ValueError) as exc:
+                logger.warning(
+                    "Could not merge existing prefilter audit {}: {}", target, exc
+                )
+
+        merged_by_key: dict[
+            tuple[str, MissionKind, datetime.date, datetime.date],
+            WindowPreFilterAudit,
+        ] = {}
+        for entry in (*existing_entries, *self._prefilter_audits.get(run_id, [])):
+            key = (
+                entry.cycle,
+                entry.kind,
+                entry.diagnostics.window_start_date,
+                entry.diagnostics.window_end_date,
+            )
+            merged_by_key[key] = entry
+
+        report = PreFilterAuditReport(
+            run_id=run_id,
+            preset_name=self._preset_name,
+            entries=list(merged_by_key.values()),
+        )
+        tmp_path = target.with_suffix(".json.tmp")
+        tmp_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
+        return target
 
     def prepare_run(
         self,
@@ -156,9 +221,15 @@ class MissionManager:
             if self._params.embargo_days > 0
             else preset.oos_selection.embargo_days
         )
+        effective_prefilter = self._extract_effective_prefilter_config(preset)
+        param_updates: dict[str, object] = {}
+        if effective_embargo != self._params.embargo_days:
+            param_updates["embargo_days"] = effective_embargo
+        if effective_prefilter != self._params.prefilter:
+            param_updates["prefilter"] = effective_prefilter
         effective_params = (
-            self._params.model_copy(update={"embargo_days": effective_embargo})
-            if effective_embargo != self._params.embargo_days
+            self._params.model_copy(update=param_updates)
+            if param_updates
             else self._params
         )
         run_record = RunRecord(
@@ -185,12 +256,29 @@ class MissionManager:
 
         warmup_deltas = [p.catalog_preset.warmup_data_delta_preset for _, p in indexed_presets]
         symbols_by_window: dict[Window, list[str]] = {}
-        for windows_by_kind in walk_forward_windows.values():
+        diagnostics_by_window: dict[Window, PreFilterDiagnostics] = {}
+        for cycle_key, windows_by_kind in walk_forward_windows.items():
             for pair in windows_by_kind["is"]:
                 if pair not in symbols_by_window:
                     coverage_start = self._earliest_warmup_start(pair[0], warmup_deltas)
-                    symbols_by_window[pair] = self._resolve_window_symbols(
+                    syms, diag = self._resolve_window_symbols_with_diagnostics(
                         pair[0], pair[1], coverage_start_dt=coverage_start
+                    )
+                    symbols_by_window[pair] = syms
+                    if diag is not None:
+                        diagnostics_by_window[pair] = diag
+                        self._record_prefilter_audit(
+                            run_id=run_id,
+                            cycle=cycle_key,
+                            kind="is",
+                            diagnostics=diag,
+                        )
+                elif pair in diagnostics_by_window:
+                    self._record_prefilter_audit(
+                        run_id=run_id,
+                        cycle=cycle_key,
+                        kind="is",
+                        diagnostics=diagnostics_by_window[pair],
                     )
 
         mission_index = 1
@@ -239,6 +327,8 @@ class MissionManager:
         self._store.create_run_with_missions(
             run_record, indexed_presets, missions + oos_missions
         )
+        if self._audit_output_dir is not None and self._prefilter_audits.get(run_id):
+            self.write_prefilter_audit(run_id, self._audit_output_dir)
         logger.info(
             "Created run {} for preset '{}' with {} presets, {} IS missions, {} OOS missions",
             run_id,
@@ -349,16 +439,22 @@ class MissionManager:
             for idx in selected_preset_indices
             if idx in presets
         ]
-        symbols_by_window: dict[Window, list[str]] = {
-            pair: self._resolve_window_symbols(
-                pair[0],
-                pair[1],
-                coverage_start_dt=self._earliest_warmup_start(
-                    pair[0], selected_warmup_deltas
-                ),
+        symbols_by_window: dict[Window, list[str]] = {}
+        for pair in oos_windows:
+            coverage_start = self._earliest_warmup_start(
+                pair[0], selected_warmup_deltas
             )
-            for pair in oos_windows
-        }
+            syms, diag = self._resolve_window_symbols_with_diagnostics(
+                pair[0], pair[1], coverage_start_dt=coverage_start
+            )
+            symbols_by_window[pair] = syms
+            if diag is not None:
+                self._record_prefilter_audit(
+                    run_id=run_id,
+                    cycle=cycle,
+                    kind="oos",
+                    diagnostics=diag,
+                )
 
         numeric_ids = [int(m.mission_id) for m in all_missions if m.mission_id.isdigit()]
         next_mission_id = (max(numeric_ids) if numeric_ids else 0) + 1
@@ -428,6 +524,8 @@ class MissionManager:
                 cycle,
                 selected_preset_indices,
             )
+        if self._audit_output_dir is not None and self._prefilter_audits.get(run_id):
+            self.write_prefilter_audit(run_id, self._audit_output_dir)
         return materialized
 
     def mark_pending(self, run_id: UUID, mission_id: str) -> None:
@@ -494,6 +592,83 @@ class MissionManager:
             if candidate < earliest:
                 earliest = candidate
         return earliest
+
+    def _extract_effective_prefilter_config(
+        self, preset: Preset
+    ) -> UniversePreFilterConfig | None:
+        if isinstance(self._universe_provider, CoarsePreFilterUniverseProvider):
+            return UniversePreFilterConfig(
+                enabled=True,
+                spec=self._universe_provider.spec,
+                screener=self._universe_provider.spec.screener_name,
+                screener_params=dict(self._universe_provider.spec.screener_params),
+                lookback=self._universe_provider.lookback,
+                summary_dir=self._universe_provider.summary_dir,
+                on_missing_summary=self._universe_provider.on_missing_summary,
+            )
+        if preset.universe is not None and preset.universe.prefilter is not None:
+            if preset.universe.prefilter.enabled:
+                return preset.universe.prefilter
+        return None
+
+    def _record_prefilter_audit(
+        self,
+        *,
+        run_id: UUID,
+        cycle: str,
+        kind: MissionKind,
+        diagnostics: PreFilterDiagnostics,
+    ) -> None:
+        entry = WindowPreFilterAudit(
+            run_id=run_id,
+            cycle=cycle,
+            kind=kind,
+            diagnostics=diagnostics,
+            recorded_at=_local_now_naive(),
+        )
+        self._prefilter_audits.setdefault(run_id, []).append(entry)
+        pass_rate = (
+            (diagnostics.passed_count / diagnostics.base_count) * 100.0
+            if diagnostics.base_count > 0
+            else 0.0
+        )
+        screener_label = diagnostics.screener_name or "built-in"
+        logger.info(
+            "Pre-filter [kind={} cycle={}] window={}..{} lookback={}..{} "
+            "screener={} symbols={}->{} ({:.1f}%) missing_months={} bypassed={}",
+            kind,
+            cycle,
+            diagnostics.window_start_date.isoformat(),
+            diagnostics.window_end_date.isoformat(),
+            diagnostics.lookback.start_date.isoformat(),
+            diagnostics.lookback.end_date.isoformat(),
+            screener_label,
+            diagnostics.base_count,
+            diagnostics.passed_count,
+            pass_rate,
+            diagnostics.missing_summary_months,
+            diagnostics.bypassed,
+        )
+
+    def _resolve_window_symbols_with_diagnostics(
+        self,
+        start_dt: datetime.datetime,
+        end_dt: datetime.datetime,
+        *,
+        coverage_start_dt: datetime.datetime | None = None,
+    ) -> tuple[list[str], PreFilterDiagnostics | None]:
+        if isinstance(self._universe_provider, CoarsePreFilterUniverseProvider):
+            return self._universe_provider.resolve_with_diagnostics(
+                start_dt, end_dt, coverage_start_dt=coverage_start_dt
+            )
+        if isinstance(self._universe_provider, DiagnosticUniverseProvider):
+            return self._universe_provider.resolve_with_diagnostics(start_dt, end_dt)
+        return (
+            self._resolve_window_symbols(
+                start_dt, end_dt, coverage_start_dt=coverage_start_dt
+            ),
+            None,
+        )
 
     def _resolve_window_symbols(
         self,

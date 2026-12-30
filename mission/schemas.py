@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from candidate.schemas import RankingConfig, RankingPreset
 from indicator.schemas import (
@@ -14,8 +14,9 @@ from indicator.schemas import (
     IndicatorMeta,
     IndicatorMetaPreset,
 )
+from market_data.provider.prefilter import PreFilterDiagnostics
 from oos.schemas import OOSStatus
-from preset.schemas import Preset
+from preset.schemas import Preset, UniversePreFilterConfig
 from schemas import (
     BacktestingConfig,
     BacktestingPreset,
@@ -49,6 +50,32 @@ class RunParams(BaseModel):
     cycle: int
     start_date: datetime.date
     embargo_days: int = 0
+    prefilter: UniversePreFilterConfig | None = None
+
+
+class WindowPreFilterAudit(BaseModel):
+    """Persisted pre-filter diagnostics for a single IS or OOS window."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: UUID
+    cycle: str
+    kind: MissionKind
+    diagnostics: PreFilterDiagnostics
+    recorded_at: datetime.datetime = Field(default_factory=datetime.datetime.now)
+
+
+PreFilterAuditEntry = WindowPreFilterAudit
+
+
+class PreFilterAuditReport(BaseModel):
+    """Serialized audit report written to ``prefilter_audit.json``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: UUID
+    preset_name: str
+    entries: list[WindowPreFilterAudit] = Field(default_factory=list)
 
 
 class RunRecord(BaseModel):

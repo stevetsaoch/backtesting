@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable
 
 from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field
@@ -72,6 +72,23 @@ class PreFilterDiagnostics(BaseModel):
     funnel: list[ScreenerFunnelStage] = Field(default_factory=list)
     missing_summary_months: list[str] = Field(default_factory=list)
     bypassed: bool = False
+
+
+@runtime_checkable
+class DiagnosticUniverseProvider(Protocol):
+    """Structural protocol for universe providers emitting ``PreFilterDiagnostics``."""
+
+    def get_symbols(
+        self,
+        start_dt: datetime.datetime | datetime.date,
+        end_dt: datetime.datetime | datetime.date,
+    ) -> list[str]: ...
+
+    def resolve_with_diagnostics(
+        self,
+        start_dt: datetime.datetime | datetime.date,
+        end_dt: datetime.datetime | datetime.date,
+    ) -> tuple[list[str], PreFilterDiagnostics]: ...
 
 
 class CoarsePreFilterUniverseProvider:

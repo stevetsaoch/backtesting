@@ -161,3 +161,26 @@ SELECT run_id, cycle, selector, status, trials_count,
 FROM backtesting.oos_selections
 ORDER BY created_at DESC, cycle ASC;
 ```
+
+## Coarse Universal Pre-Filter (Pre-IS & Pre-OOS)
+
+Before `MissionConfigBuilder` loads 1-minute Nautilus catalog bars, `main.py` can wrap `PostgresUniverseProvider` in `CoarsePreFilterUniverseProvider` to screen each IS and OOS window independently over a point-in-time trailing lookback `[lookback_start, lookback_end]` ending strictly before `window_start` (`lookback_end < window_start_date`, zero look-ahead).
+
+### Configuration Sources
+
+1. **Preset TOML (`[universe.prefilter]`)**:
+   - Inline declarative rules (`timeframe`, `sessions`, `min_close`, `min_avg_dollar_volume`, `extra_rules`, etc.), or `spec_json_path` pointing to an exported `/summary` Screener JSON file with optional inline overrides.
+   - Named custom screener plugin: `screener = "<plugin_name>"` and `[universe.prefilter.screener_params]`.
+   - Trailing lookback: `[universe.prefilter.lookback]` (`value`, `unit = "trading_days" | "months"`), and `on_missing_summary = "raise" | "empty" | "bypass"` (default `"raise"`).
+2. **CLI Flags (`main.py`)**:
+   - `--prefilter <PATH_TO_JSON>`: Load/override pre-filter from an exported `/summary` `ScreenerFilterSpec` JSON file.
+   - `--screener <NAME>`: Select/override a registered `CustomScreenerPlugin` from `market_data/summary/screeners/`.
+   - `--no-prefilter`: Disable any preset-configured pre-filter for ablation/debugging.
+   - `--prefilter-lookback-days <INT>` / `--prefilter-lookback-months <INT>`: Mutually exclusive trailing lookback overrides.
+   - `--summary-dir <PATH>`: Override the ET summary Parquet directory (defaults to `[market-data].summary_directory`).
+   - `--prefilter-on-missing <raise|empty|bypass>`: Override missing-month policy.
+
+### Auditability & Resumption
+
+- Per-window IS and OOS diagnostics (lookback bounds, screener name/params, funnel counts, `missing_summary_months`, `bypassed`) are atomically written to `<record_dir>/<preset>/<run_id>/prefilter_audit.json`.
+- Effective `UniversePreFilterConfig` is persisted on `backtesting.runs.params_json` so `--oos-only --run-id <UUID>` and resumed runs reuse the exact same pre-filter unless overridden via CLI.

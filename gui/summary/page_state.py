@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,6 +24,7 @@ from gui.models import (
 from gui.settings import GuiSettings
 from gui.summary.registry import SymbolSummaryLoadResult
 from gui.summary_indicators import IndicatorRequest, parse_periods
+from market_data.summary.screeners.registry import list_custom_metrics
 
 COVERAGE_TABLE_COLUMNS: list[dict[str, Any]] = [
     {"name": "month_key", "label": "Month", "field": "month_key", "align": "left", "sortable": True},
@@ -91,6 +94,48 @@ def parse_optional_int(raw: str | float | int | None) -> int | None:
     return int(val) if val is not None else None
 
 
+def parse_screener_params_json(raw: str) -> dict[str, Any]:
+    """Parse a JSON object string into custom screener params."""
+    text = raw.strip()
+    if not text:
+        return {}
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Screener params must be a JSON object (e.g. {\"top_n\": 50}).")
+    return dict(parsed)
+
+
+def build_screener_table_columns(
+    extra_metrics: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Return base screener columns plus dynamic columns for sidecar/custom metrics."""
+    columns = list(SCREENER_TABLE_COLUMNS)
+    plugin_labels = {m.key: m.label for m in list_custom_metrics()}
+    existing_names = {str(col["name"]) for col in columns}
+    for key in extra_metrics:
+        if key in existing_names:
+            continue
+        label = plugin_labels.get(key, key.replace("_", " ").title())
+        columns.append(
+            {
+                "name": key,
+                "label": label,
+                "field": key,
+                "align": "right",
+                "sortable": True,
+            }
+        )
+    return columns
+
+
+def _format_optional_num(value: float | int | None) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, int):
+        return str(value)
+    return f"{value:g}"
+
+
 def fmt_size(size_bytes: int) -> str:
     """Format byte size as human-readable B/KB/MB string."""
     if size_bytes >= 1024 * 1024:
@@ -152,6 +197,8 @@ class SummaryPageState:
         self.min_avg_range_pct: str = ""
         self.max_avg_range_pct: str = ""
         self.extra_rules: list[FilterRule] = []
+        self.screener_name: str | None = None
+        self.screener_params_text: str = ""
 
         # Symbol Inspector state
         self.inspector_symbols: list[str] = []
@@ -174,6 +221,9 @@ class SummaryPageState:
         return [s for s in SUMMARY_SESSIONS if s in session_set]
 
     def build_screener_spec(self) -> ScreenerFilterSpec:
+        params: dict[str, Any] = {}
+        if self.screener_params_text.strip():
+            params = parse_screener_params_json(self.screener_params_text)
         return ScreenerFilterSpec(
             schema_version=1,
             timeframe=self.timeframe,
@@ -194,7 +244,52 @@ class SummaryPageState:
             min_avg_range_pct=parse_optional_float(self.min_avg_range_pct),
             max_avg_range_pct=parse_optional_float(self.max_avg_range_pct),
             extra_rules=list(self.extra_rules),
+            screener_name=self.screener_name,
+            screener_params=params,
         )
+
+    def apply_screener_spec(self, spec: ScreenerFilterSpec) -> bool:
+        """Populate screener inputs from a validated ``ScreenerFilterSpec``.
+
+        Returns ``True`` when timeframe, month bounds, or sessions changed
+        (indicating that a fresh Parquet scan is needed to match the spec).
+        """
+        new_sessions: set[SummarySession] = set(spec.sessions) or {"rth"}
+        needs_rescan = (
+            spec.timeframe != self.timeframe
+            or new_sessions != self.screener_sessions
+            or (spec.start_month is not None and spec.start_month != self.start_month)
+            or (spec.end_month is not None and spec.end_month != self.end_month)
+        )
+
+        self.timeframe = spec.timeframe
+        if spec.start_month is not None:
+            self.start_month = spec.start_month
+        if spec.end_month is not None:
+            self.end_month = spec.end_month
+        self.screener_sessions = new_sessions
+
+        self.min_close = _format_optional_num(spec.min_close)
+        self.max_close = _format_optional_num(spec.max_close)
+        self.min_avg_dollar_volume = _format_optional_num(spec.min_avg_dollar_volume)
+        self.max_avg_dollar_volume = _format_optional_num(spec.max_avg_dollar_volume)
+        self.min_avg_volume = _format_optional_num(spec.min_avg_volume)
+        self.min_active_days = _format_optional_num(spec.min_active_days)
+        self.min_active_bars = _format_optional_num(spec.min_active_bars)
+        self.min_avg_trade_count = _format_optional_num(spec.min_avg_trade_count)
+        self.min_avg_bar_count = _format_optional_num(spec.min_avg_bar_count)
+        self.min_return_pct = _format_optional_num(spec.min_return_pct)
+        self.max_return_pct = _format_optional_num(spec.max_return_pct)
+        self.min_avg_range_pct = _format_optional_num(spec.min_avg_range_pct)
+        self.max_avg_range_pct = _format_optional_num(spec.max_avg_range_pct)
+        self.extra_rules = list(spec.extra_rules)
+        self.screener_name = spec.screener_name
+        self.screener_params_text = (
+            json.dumps(spec.screener_params, indent=2)
+            if spec.screener_params
+            else ""
+        )
+        return needs_rescan
 
     def build_indicator_requests(self) -> list[IndicatorRequest]:
         reqs: list[IndicatorRequest] = []

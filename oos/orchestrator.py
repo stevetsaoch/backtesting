@@ -70,6 +70,7 @@ class OOSOrchestrator:
         if run_record is None:
             raise ValueError(f"Run '{self._run_id}' not found in MissionStore.")
 
+        self._mission_manager.set_audit_output_dir(self._output_dir)
         self._mission_manager.update_oos_status(self._run_id, "running")
         try:
             presets = self._mission_manager.load_presets(self._run_id)

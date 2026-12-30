@@ -14,6 +14,14 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
+from market_data.provider.lookback import TrailingLookbackConfig
+from market_data.provider.prefilter import MissingSummaryPolicy
+from preset.loader import (
+    load_prefilter_spec_json,
+    validate_prefilter_screener_name,
+)
+from preset.schemas import UniversePreFilterConfig
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_PRESETS_DIR = PROJECT_ROOT / "preset" / "presets"
 
@@ -131,6 +139,48 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         help="Optional corporate action types to exclude inside a mission window (e.g. forward_splits reverse_splits).",
     )
+
+    # Coarse universal pre-filter CLI controls
+    parser.add_argument(
+        "--prefilter",
+        default=None,
+        help="Path to an exported /summary ScreenerFilterSpec JSON file.",
+    )
+    parser.add_argument(
+        "--screener",
+        default=None,
+        help="Registered CustomScreenerPlugin name from market_data/summary/screeners/.",
+    )
+    parser.add_argument(
+        "--no-prefilter",
+        action="store_true",
+        help="Disable any preset-configured coarse universe pre-filter.",
+    )
+    lookback_group = parser.add_mutually_exclusive_group()
+    lookback_group.add_argument(
+        "--prefilter-lookback-days",
+        type=int,
+        default=None,
+        help="Override pre-filter trailing lookback span in trading days.",
+    )
+    lookback_group.add_argument(
+        "--prefilter-lookback-months",
+        type=int,
+        default=None,
+        help="Override pre-filter trailing lookback span in calendar months.",
+    )
+    parser.add_argument(
+        "--summary-dir",
+        default=None,
+        help="Override summary Parquet directory for coarse pre-filter (defaults to [market-data].summary_directory).",
+    )
+    parser.add_argument(
+        "--prefilter-on-missing",
+        choices=("raise", "empty", "bypass"),
+        default=None,
+        help="Override missing-summary policy for coarse pre-filter (raise|empty|bypass).",
+    )
+
     parser.add_argument("--symbol-size", type=int, default=3)
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument(
@@ -167,8 +217,98 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_effective_prefilter_config(
+    args: argparse.Namespace,
+    *,
+    preset_prefilter: UniversePreFilterConfig | None,
+    default_summary_dir: Path | None,
+) -> UniversePreFilterConfig | None:
+    """Resolve effective ``UniversePreFilterConfig`` from preset/run config and CLI overrides."""
+    prefilter_json = getattr(args, "prefilter", None)
+    cli_screener = getattr(args, "screener", None)
+    no_prefilter = bool(getattr(args, "no_prefilter", False))
+    cli_symbols = getattr(args, "symbols", None)
+    lb_days = getattr(args, "prefilter_lookback_days", None)
+    lb_months = getattr(args, "prefilter_lookback_months", None)
+    cli_summary_dir = getattr(args, "summary_dir", None)
+    cli_on_missing: MissingSummaryPolicy | None = getattr(
+        args, "prefilter_on_missing", None
+    )
+
+    if no_prefilter and (prefilter_json is not None or cli_screener is not None):
+        raise ValueError(
+            "Cannot combine --no-prefilter with --prefilter or --screener."
+        )
+    if cli_symbols and (prefilter_json is not None or cli_screener is not None):
+        raise ValueError(
+            "Cannot combine --symbols with --prefilter or --screener."
+        )
+    if lb_days is not None and lb_months is not None:
+        raise ValueError(
+            "Cannot specify both --prefilter-lookback-days and --prefilter-lookback-months."
+        )
+    if lb_days is not None and lb_days < 1:
+        raise ValueError(
+            f"--prefilter-lookback-days must be >= 1, got {lb_days}."
+        )
+    if lb_months is not None and lb_months < 1:
+        raise ValueError(
+            f"--prefilter-lookback-months must be >= 1, got {lb_months}."
+        )
+
+    if no_prefilter or cli_symbols:
+        return None
+
+    base_cfg: UniversePreFilterConfig | None = (
+        preset_prefilter
+        if (preset_prefilter is not None and preset_prefilter.enabled)
+        else None
+    )
+    if base_cfg is None and prefilter_json is None and cli_screener is None:
+        return None
+
+    cfg = base_cfg if base_cfg is not None else UniversePreFilterConfig()
+    updates: dict[str, object] = {"enabled": True}
+
+    if prefilter_json is not None:
+        resolved_path, loaded_spec = load_prefilter_spec_json(prefilter_json)
+        updates["spec_json_path"] = resolved_path
+        updates["spec"] = loaded_spec
+        updates["screener"] = loaded_spec.screener_name
+        updates["screener_params"] = dict(loaded_spec.screener_params)
+
+    if cli_screener is not None:
+        validate_prefilter_screener_name(cli_screener)
+        updates["screener"] = cli_screener
+        base_spec = updates.get("spec", cfg.spec)
+        if hasattr(base_spec, "model_copy"):
+            updates["spec"] = base_spec.model_copy(  # type: ignore[union-attr]
+                update={"screener_name": cli_screener}
+            )
+
+    if lb_days is not None:
+        updates["lookback"] = TrailingLookbackConfig(value=lb_days, unit="trading_days")
+    elif lb_months is not None:
+        updates["lookback"] = TrailingLookbackConfig(value=lb_months, unit="months")
+
+    if cli_summary_dir is not None:
+        updates["summary_dir"] = Path(cli_summary_dir)
+    elif cfg.summary_dir is None and default_summary_dir is not None:
+        updates["summary_dir"] = default_summary_dir
+
+    if cli_on_missing is not None:
+        updates["on_missing_summary"] = cli_on_missing
+
+    effective = cfg.model_copy(update=updates)
+    # Re-run model validation to keep screener/spec fields synchronized
+    effective = UniversePreFilterConfig.model_validate(effective.model_dump())
+    validate_prefilter_screener_name(effective.screener)
+    return effective
+
+
 def run_backtest(args: argparse.Namespace) -> None:
     from config import (
+        MARKET_DATA_CONFIG,
         NAUTILUS_CONFIG,
         POSTGRES_CONFIG,
         VENUE_ENV_CONFIG,
@@ -181,6 +321,7 @@ def run_backtest(args: argparse.Namespace) -> None:
     from market_data.db.pool import DatabasePool
     from market_data.provider import (
         CatalogBarLoader,
+        CoarsePreFilterUniverseProvider,
         CorporateActionIndex,
         PostgresUniverseProvider,
         StaticUniverseProvider,
@@ -194,10 +335,19 @@ def run_backtest(args: argparse.Namespace) -> None:
     from oos.orchestrator import OOSOrchestrator
     from oos.schemas import OOSSelectionConfig
     from preset.loader import load_preset
+    from preset.schemas import Preset
     from runner import BacktestingRunner
 
     if args.oos_only and not args.run_id:
         raise ValueError("--oos-only requires --run-id <UUID>.")
+
+    # Fail fast on invalid CLI flag combinations before opening DB connections
+    default_summary_dir = MARKET_DATA_CONFIG.resolved_summary_directory
+    resolve_effective_prefilter_config(
+        args,
+        preset_prefilter=None,
+        default_summary_dir=default_summary_dir,
+    )
 
     record_dir = Path(args.record_dir or NAUTILUS_CONFIG.record_path)
     catalog_path = Path(args.catalog_path or NAUTILUS_CONFIG.catalog_path)
@@ -212,10 +362,50 @@ def run_backtest(args: argparse.Namespace) -> None:
         mission_store.init_schema()
 
         preset_name = Path(args.preset).stem
-        if parsed_run_id is not None:
-            existing_run = mission_store.get_run(parsed_run_id)
-            if existing_run is not None:
-                preset_name = existing_run.preset_name
+        existing_run = (
+            mission_store.get_run(parsed_run_id)
+            if parsed_run_id is not None
+            else (
+                None
+                if args.new_run
+                else mission_store.get_latest_active_run(preset_name)
+            )
+        )
+        if existing_run is not None:
+            preset_name = existing_run.preset_name
+
+        loaded_preset: Preset | None = None
+        preset_prefilter: UniversePreFilterConfig | None = None
+        if existing_run is not None:
+            preset_prefilter = existing_run.params.prefilter
+            if preset_prefilter is None:
+                stored_presets = mission_store.load_presets(existing_run.run_id)
+                if stored_presets:
+                    first_preset = next(iter(stored_presets.values()))
+                    if (
+                        first_preset.universe is not None
+                        and first_preset.universe.prefilter is not None
+                    ):
+                        preset_prefilter = first_preset.universe.prefilter
+        elif not args.oos_only:
+            loaded_preset = load_preset(
+                args.preset,
+                presets_dir=DEFAULT_PRESETS_DIR,
+                venue_defaults=VENUE_ENV_CONFIG,
+                nautilus_defaults=NAUTILUS_CONFIG,
+                summary_dir_default=default_summary_dir,
+            )
+            if (
+                loaded_preset.universe is not None
+                and loaded_preset.universe.prefilter is not None
+            ):
+                preset_prefilter = loaded_preset.universe.prefilter
+
+        effective_prefilter = resolve_effective_prefilter_config(
+            args,
+            preset_prefilter=preset_prefilter,
+            default_summary_dir=default_summary_dir,
+        )
 
         calendar_service = TradingCalendarService(MarketCalendarRepository(pool))
         nautilus_index_repo = NautilusBarIndexRepository(pool)
@@ -229,7 +419,7 @@ def run_backtest(args: argparse.Namespace) -> None:
                 if args.exclude_corporate_actions
                 else None
             )
-            universe_provider = PostgresUniverseProvider(
+            base_provider: UniverseProvider = PostgresUniverseProvider(
                 asset_repo=AssetRepository(pool),
                 nautilus_index_repo=nautilus_index_repo,
                 venue=VENUE_ENV_CONFIG.name,
@@ -238,6 +428,17 @@ def run_backtest(args: argparse.Namespace) -> None:
                 corporate_action_index=ca_index,
                 exclude_action_types=args.exclude_corporate_actions,
             )
+            if effective_prefilter is not None:
+                universe_provider = CoarsePreFilterUniverseProvider(
+                    base_provider=base_provider,
+                    summary_dir=effective_prefilter.summary_dir or default_summary_dir,
+                    spec=effective_prefilter.spec,
+                    lookback=effective_prefilter.lookback,
+                    calendar_service=calendar_service,
+                    on_missing_summary=effective_prefilter.on_missing_summary,
+                )
+            else:
+                universe_provider = base_provider
 
         catalog_loader = CatalogBarLoader(
             catalog_path=catalog_path,
@@ -267,11 +468,16 @@ def run_backtest(args: argparse.Namespace) -> None:
             None
             if args.oos_only
             else (
-                lambda: load_preset(
-                    args.preset,
-                    presets_dir=DEFAULT_PRESETS_DIR,
-                    venue_defaults=VENUE_ENV_CONFIG,
-                    nautilus_defaults=NAUTILUS_CONFIG,
+                loaded_preset
+                if loaded_preset is not None
+                else (
+                    lambda: load_preset(
+                        args.preset,
+                        presets_dir=DEFAULT_PRESETS_DIR,
+                        venue_defaults=VENUE_ENV_CONFIG,
+                        nautilus_defaults=NAUTILUS_CONFIG,
+                        summary_dir_default=default_summary_dir,
+                    )
                 )
             ),
             run_id=parsed_run_id,
@@ -279,6 +485,10 @@ def run_backtest(args: argparse.Namespace) -> None:
             allow_completed=args.oos_only,
         )
         run_output_dir = record_dir / preset_name / str(run_id)
+        mission_manager.set_audit_output_dir(run_output_dir)
+        if mission_manager.get_prefilter_audit_entries(run_id):
+            mission_manager.write_prefilter_audit(run_id, run_output_dir)
+
         event_store = ParquetEventStore(record_dir / preset_name)
 
         runner = BacktestingRunner(
