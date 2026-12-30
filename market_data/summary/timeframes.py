@@ -385,8 +385,8 @@ def validate_summary_assignment(
     )
 
 
-def resolve_summary_assignments(
-    assignments: Mapping[str, Sequence[str]],
+def resolve_summary_assignments[K: str](
+    assignments: Mapping[K, Sequence[str]],
 ) -> tuple[SummaryAssignment, ...]:
     """Validate and normalize a mapping of raw-source -> target summary timeframes.
 

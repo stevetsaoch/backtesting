@@ -7,7 +7,20 @@ from pathlib import Path
 from dataclasses import dataclass
 from ib_async import Contract, Stock
 from typing import Literal, ClassVar, Any, Union
+from collections.abc import Mapping, Sequence
 from pydantic import BaseModel, ConfigDict, Field as PydanticField, field_validator, model_validator
+
+from market_data.summary.timeframes import (
+    RawTimeframe,
+    SummaryAssignment,
+    SummaryTimeframe,
+    resolve_summary_assignments,
+)
+from market_data.summary.timezones import (
+    DEFAULT_MARKET_TIMEZONE,
+    normalize_market_timezone,
+    timezone_to_slug,
+)
 
 from nautilus_trader.model.instruments import Equity, Instrument
 from nautilus_trader.model.identifiers import InstrumentId, Symbol
@@ -52,6 +65,65 @@ class MarketDataConfig(BaseModel):
         if self.summary_directory is not None:
             return self.summary_directory
         return self.root_directory.parent / "summary"
+
+
+def _default_summary_assignments() -> dict[RawTimeframe, list[SummaryTimeframe]]:
+    return {"1Min": ["1Hour", "1Day"]}
+
+
+class SummaryConfig(BaseModel):
+    """Configuration for ``[market-data.summary]`` in ``env/config.toml``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    market_timezone: str = DEFAULT_MARKET_TIMEZONE
+    assignments: dict[RawTimeframe, list[SummaryTimeframe]] = PydanticField(
+        default_factory=_default_summary_assignments
+    )
+
+    @field_validator("market_timezone", mode="before")
+    @classmethod
+    def _validate_market_timezone(cls, v: Any) -> str:
+        return normalize_market_timezone(v)
+
+    @field_validator("assignments", mode="before")
+    @classmethod
+    def _validate_assignments(
+        cls, v: Any
+    ) -> dict[RawTimeframe, list[SummaryTimeframe]]:
+        if not isinstance(v, Mapping):
+            raise ValueError(
+                "assignments must be a mapping of raw timeframe to list of summary timeframes."
+            )
+        normalized_input: dict[str, Sequence[str]] = {}
+        for raw_key, raw_targets in v.items():
+            if not isinstance(raw_key, str):
+                raise ValueError(
+                    f"Assignment source key must be a string, got {type(raw_key).__name__}."
+                )
+            if isinstance(raw_targets, str) or not isinstance(raw_targets, Sequence):
+                raise ValueError(
+                    f"Assignment targets for {raw_key!r} must be a sequence of summary timeframes."
+                )
+            normalized_input[raw_key] = raw_targets
+        resolved = resolve_summary_assignments(normalized_input)
+        return {
+            assignment.source_timeframe: list(assignment.target_timeframes)
+            for assignment in resolved
+        }
+
+    @property
+    def timezone_slug(self) -> str:
+        return timezone_to_slug(self.market_timezone)
+
+    def iter_assignments(self) -> tuple[SummaryAssignment, ...]:
+        return resolve_summary_assignments(self.assignments)
+
+    def all_target_timeframes(self) -> tuple[SummaryTimeframe, ...]:
+        ordered: list[SummaryTimeframe] = []
+        for assignment in self.iter_assignments():
+            ordered.extend(assignment.target_timeframes)
+        return tuple(ordered)
 
 
 class DataAuditConfig(BaseModel):

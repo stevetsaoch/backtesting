@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,9 @@ from market_data.schemas import (
     SummaryRunReport,
     SystemStartupResult,
 )
-from market_data.summary.runner import run_market_data_summary
+from market_data.summary.runner import resolve_cli_summary_plan, run_market_data_summary
+from market_data.summary.timeframes import SummaryAssignment
+from market_data.summary.timezones import normalize_market_timezone
 from schemas import PostgresConfig, ProjectConfig
 
 
@@ -290,6 +292,8 @@ def system_startup(
     audit_data_bg: bool = False,
     full_audit_bg: bool = False,
     run_summary: bool = False,
+    summary_timezone: str | None = None,
+    summary_assignments: Sequence[SummaryAssignment] | None = None,
     asset_class: AssetClass = AssetClass.US_EQUITY,
     is_mount_fn: Callable[[Path], bool] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
@@ -373,7 +377,14 @@ def system_startup(
         summary_result: SummaryRunReport | None = None
         if run_summary:
             logger.info("Running market data summary aggregation pipeline")
-            summary_result = summary_fn(db=pool)
+            summary_kwargs: dict[str, Any] = {"db": pool}
+            if summary_timezone is not None:
+                summary_kwargs["market_timezone"] = normalize_market_timezone(
+                    summary_timezone
+                )
+            if summary_assignments is not None:
+                summary_kwargs["assignments"] = summary_assignments
+            summary_result = summary_fn(**summary_kwargs)
     finally:
         pool.close()
 
@@ -435,7 +446,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--run-summary",
         action="store_true",
-        help="Run incremental market_data summary aggregation (1Hour & 1Day ET bars) synchronously.",
+        help="Run incremental market_data summary aggregation configured in [market-data.summary] synchronously.",
+    )
+    parser.add_argument(
+        "--summary-timezone",
+        type=str,
+        default=None,
+        help="Override market timezone for --run-summary (IANA name, slug, or alias).",
+    )
+    parser.add_argument(
+        "--summary-assign",
+        action="append",
+        default=None,
+        metavar="SOURCE=TARGET1,TARGET2",
+        help="Repeatable raw-to-summary assignment override for --run-summary.",
     )
     args = parser.parse_args(argv)
 
@@ -443,6 +467,23 @@ def main(argv: list[str] | None = None) -> int:
         written = write_docker_compose(POSTGRES_CONFIG)
         print(f"Generated {written}")
         return 0
+
+    resolved_summary_tz: str | None = None
+    resolved_summary_assignments: tuple[SummaryAssignment, ...] | None = None
+    if args.summary_timezone is not None or args.summary_assign is not None:
+        from config import SUMMARY_CONFIG
+
+        try:
+            plan = resolve_cli_summary_plan(
+                timezone=args.summary_timezone,
+                assign=args.summary_assign,
+                summary_config=SUMMARY_CONFIG,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+        resolved_summary_tz = plan.market_timezone
+        if args.summary_assign is not None:
+            resolved_summary_assignments = plan.assignments
 
     result = system_startup(
         sync_assets=not args.skip_asset_sync,
@@ -452,6 +493,8 @@ def main(argv: list[str] | None = None) -> int:
         audit_data_bg=args.audit_data_bg,
         full_audit_bg=args.full_audit_bg,
         run_summary=args.run_summary,
+        summary_timezone=resolved_summary_tz,
+        summary_assignments=resolved_summary_assignments,
     )
     print(result.model_dump_json(indent=2))
     return 0

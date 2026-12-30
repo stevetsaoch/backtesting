@@ -14,6 +14,7 @@ from schemas import (
     NautilusConfig,
     PostgresConfig,
     ProjectConfig,
+    SummaryConfig,
     SymbolInfo,
     VenueEnvConfig,
 )
@@ -32,6 +33,7 @@ if TYPE_CHECKING:
     ALPACA_CONFIG: AlpacaConfig
     MARKET_DATA_CONFIG: MarketDataConfig
     DATA_AUDIT_CONFIG: DataAuditConfig
+    SUMMARY_CONFIG: SummaryConfig
 
 
 def _load_raw_config(path: Path | None = None) -> dict[str, Any]:
@@ -74,6 +76,9 @@ def _load_all_configs(path: Path) -> dict[str, Any]:
         "DATA_AUDIT_CONFIG": DataAuditConfig.model_validate(
             raw.get("market-data", {}).get("audit", {})
         ),
+        "SUMMARY_CONFIG": SummaryConfig.model_validate(
+            raw.get("market-data", {}).get("summary", {})
+        ),
     }
 
 
@@ -94,6 +99,7 @@ _LAZY_EXPORTS: frozenset[str] = frozenset(
         "ALPACA_CONFIG",
         "MARKET_DATA_CONFIG",
         "DATA_AUDIT_CONFIG",
+        "SUMMARY_CONFIG",
     }
 )
 

@@ -5,6 +5,7 @@ import calendar as py_calendar
 import datetime
 from collections import defaultdict
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -32,9 +33,99 @@ from market_data.summary.protocol import (
     SummaryJobOutput,
     write_parquet_atomic,
 )
+from market_data.summary.timeframes import (
+    RawTimeframe,
+    SummaryAssignment,
+    normalize_raw_timeframe,
+    resolve_summary_assignments,
+    validate_summary_assignment,
+)
+from market_data.summary.timezones import (
+    normalize_market_timezone,
+    timezone_to_slug,
+)
+from schemas import SummaryConfig
 
 DEFAULT_SUMMARY_JOBS: tuple[str, ...] = (JOB_BAR_1HOUR_ET, JOB_BAR_1DAY_ET)
 _CALENDAR_BUFFER_DAYS = 14
+
+
+@dataclass(frozen=True)
+class ResolvedSummaryPlan:
+    """Validated timezone and raw-to-summary assignment plan for a summary run."""
+
+    market_timezone: str
+    timezone_slug: str
+    assignments: tuple[SummaryAssignment, ...]
+
+
+def parse_assign_spec(spec: str) -> SummaryAssignment:
+    """Parse a CLI ``--assign SOURCE=TARGET1,TARGET2`` specification."""
+    if "=" not in spec:
+        raise ValueError(
+            f"Invalid --assign value {spec!r}; expected 'SOURCE=TARGET1,TARGET2' "
+            "(e.g. '1Min=5Min,1Hour,1Day')."
+        )
+    raw_source, raw_targets_str = spec.split("=", 1)
+    raw_source = raw_source.strip()
+    if not raw_source:
+        raise ValueError(
+            f"Invalid --assign value {spec!r}; source timeframe before '=' must not be empty."
+        )
+    raw_targets = [part.strip() for part in raw_targets_str.split(",") if part.strip()]
+    if not raw_targets:
+        raise ValueError(
+            f"Invalid --assign value {spec!r}; at least one comma-separated target timeframe "
+            "is required after '='."
+        )
+    return validate_summary_assignment(raw_source, raw_targets)
+
+
+def resolve_cli_summary_plan(
+    *,
+    timezone: str | None = None,
+    assign: Sequence[str] | None = None,
+    timeframe: str | None = None,
+    jobs: Sequence[str] | None = None,
+    summary_config: SummaryConfig | None = None,
+) -> ResolvedSummaryPlan:
+    """Resolve CLI flags and ``SummaryConfig`` into a validated ``ResolvedSummaryPlan``."""
+    cfg = summary_config if summary_config is not None else SummaryConfig()
+    effective_tz = normalize_market_timezone(
+        timezone if timezone is not None else cfg.market_timezone
+    )
+    tz_slug = timezone_to_slug(effective_tz)
+
+    has_assign = bool(assign)
+    has_legacy = timeframe is not None or jobs is not None
+    if has_assign and has_legacy:
+        raise ValueError(
+            "Cannot combine --assign with legacy --timeframe or --jobs flags; "
+            "use either --assign or --timeframe/--jobs."
+        )
+
+    if has_assign and assign is not None:
+        raw_mapping: dict[RawTimeframe, list[str]] = {}
+        for spec in assign:
+            parsed = parse_assign_spec(spec)
+            if parsed.source_timeframe in raw_mapping:
+                raise ValueError(
+                    f"Duplicate --assign entry for raw source {parsed.source_timeframe!r}."
+                )
+            raw_mapping[parsed.source_timeframe] = list(parsed.target_timeframes)
+        resolved = resolve_summary_assignments(raw_mapping)
+    elif has_legacy:
+        src = normalize_raw_timeframe(timeframe if timeframe is not None else "1Min")
+        targets = list(jobs) if jobs is not None else list(DEFAULT_SUMMARY_JOBS)
+        resolved = resolve_summary_assignments({src: targets})
+    else:
+        resolved = cfg.iter_assignments()
+
+    return ResolvedSummaryPlan(
+        market_timezone=effective_tz,
+        timezone_slug=tz_slug,
+        assignments=resolved,
+    )
 
 
 def _extract_symbol_row_counts(output: SummaryJobOutput) -> tuple[tuple[str, int], ...]:
@@ -633,7 +724,9 @@ def run_market_data_summary(
     db: object | None = None,
     summary_dir: Path | None = None,
     job_names: Sequence[str] | None = None,
-    source_timeframe: str = "1Min",
+    source_timeframe: str | None = None,
+    market_timezone: str | None = None,
+    assignments: Sequence[SummaryAssignment] | None = None,
     start_ym: tuple[int, int] | None = None,
     end_ym: tuple[int, int] | None = None,
     symbols: Sequence[str] | None = None,
@@ -644,11 +737,37 @@ def run_market_data_summary(
     dry_run: bool = False,
 ) -> SummaryRunReport:
     """Run registered market_data summary jobs against Postgres and disk storage."""
-    from config import MARKET_DATA_CONFIG, POSTGRES_CONFIG
+    from config import MARKET_DATA_CONFIG, POSTGRES_CONFIG, SUMMARY_CONFIG
     from market_data.calendar.repository import MarketCalendarRepository
     from market_data.data.repository import BarIndexRepository
     from market_data.db import DatabasePool, init_schema
     from market_data.summary.repository import SummaryIndexRepository
+
+    if assignments is not None and (job_names is not None or source_timeframe is not None):
+        raise ValueError(
+            "Cannot pass 'assignments' together with 'job_names' or 'source_timeframe'."
+        )
+
+    effective_timezone = normalize_market_timezone(
+        market_timezone if market_timezone is not None else SUMMARY_CONFIG.market_timezone
+    )
+    if assignments is not None:
+        effective_assignments: tuple[SummaryAssignment, ...] = tuple(assignments)
+    elif job_names is not None or source_timeframe is not None:
+        src = normalize_raw_timeframe(
+            source_timeframe if source_timeframe is not None else "1Min"
+        )
+        targets = list(job_names) if job_names is not None else list(DEFAULT_SUMMARY_JOBS)
+        effective_assignments = resolve_summary_assignments({src: targets})
+    else:
+        effective_assignments = SUMMARY_CONFIG.iter_assignments()
+
+    logger.info(
+        "Resolved summary plan: timezone={} ({}) assignments={}",
+        effective_timezone,
+        timezone_to_slug(effective_timezone),
+        {a.source_timeframe: list(a.target_timeframes) for a in effective_assignments},
+    )
 
     default_dir = MARKET_DATA_CONFIG.resolved_summary_directory
     target_dir = Path(summary_dir) if summary_dir is not None else default_dir
@@ -678,24 +797,51 @@ def run_market_data_summary(
             )
             index_store = _NoOpSummaryIndexStore()
 
-        runner = MarketDataSummaryRunner(
-            summary_dir=target_dir,
-            bar_index_repo=BarIndexRepository(pool),
-            calendar_repo=MarketCalendarRepository(pool),
-            summary_index_repo=index_store,
-            source_timeframe=source_timeframe,
-            index_tracking_enabled=index_tracking_enabled,
-        )
-        return runner.run(
-            job_names=job_names,
-            start_ym=start_ym,
-            end_ym=end_ym,
-            symbols=symbols,
-            exchanges=exchanges,
-            statuses=statuses,
-            max_workers=max_workers,
-            force=force,
+        reports: list[SummaryRunReport] = []
+        for assignment in effective_assignments:
+            runner = MarketDataSummaryRunner(
+                summary_dir=target_dir,
+                bar_index_repo=BarIndexRepository(pool),
+                calendar_repo=MarketCalendarRepository(pool),
+                summary_index_repo=index_store,
+                source_timeframe=assignment.source_timeframe,
+                index_tracking_enabled=index_tracking_enabled,
+            )
+            reports.append(
+                runner.run(
+                    job_names=assignment.target_timeframes,
+                    start_ym=start_ym,
+                    end_ym=end_ym,
+                    symbols=symbols,
+                    exchanges=exchanges,
+                    statuses=statuses,
+                    max_workers=max_workers,
+                    force=force,
+                    dry_run=dry_run,
+                )
+            )
+
+        if len(reports) == 1:
+            return reports[0]
+
+        merged_jobs: list[str] = []
+        merged_failed: list[str] = []
+        for rep in reports:
+            merged_jobs.extend(rep.jobs)
+            merged_failed.extend(rep.failed_items)
+        return SummaryRunReport(
+            summary_dir=str(target_dir),
+            source_timeframe=",".join(a.source_timeframe for a in effective_assignments),
+            jobs=merged_jobs,
             dry_run=dry_run,
+            index_tracking_enabled=index_tracking_enabled,
+            months_total=sum(r.months_total for r in reports),
+            months_built=sum(r.months_built for r in reports),
+            months_skipped_up_to_date=sum(r.months_skipped_up_to_date for r in reports),
+            months_skipped_protected=sum(r.months_skipped_protected for r in reports),
+            months_skipped_empty=sum(r.months_skipped_empty for r in reports),
+            months_failed=sum(r.months_failed for r in reports),
+            failed_items=merged_failed,
         )
     finally:
         if owns_pool:
@@ -706,19 +852,41 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Build incremental monthly market_data Parquet summaries "
-            "(default: 1Hour and 1Day ET bars from audited 1Min data)."
+            "(defaults to [market-data.summary] in env/config.toml)."
         )
+    )
+    parser.add_argument(
+        "--timezone",
+        type=str,
+        default=None,
+        help=(
+            "Market timezone (IANA name, slug, or alias such as 'America/New_York', "
+            "'tokyo', 'utc'; defaults to SUMMARY_CONFIG.market_timezone)."
+        ),
+    )
+    parser.add_argument(
+        "--assign",
+        action="append",
+        default=None,
+        metavar="SOURCE=TARGET1,TARGET2",
+        help=(
+            "Repeatable raw-to-summary assignment (e.g. --assign 1Sec=5Sec,15Sec "
+            "--assign 1Min=5Min,1Hour,1Day,1Week). Mutually exclusive with --timeframe/--jobs."
+        ),
     )
     parser.add_argument(
         "--jobs",
         nargs="+",
-        default=list(DEFAULT_SUMMARY_JOBS),
-        help=f"Summary timeframe/job names to run (default: {' '.join(DEFAULT_SUMMARY_JOBS)}).",
+        default=None,
+        help=(
+            "Legacy summary timeframe/job names to run against --timeframe "
+            f"(default when --timeframe is set: {' '.join(DEFAULT_SUMMARY_JOBS)})."
+        ),
     )
     parser.add_argument(
         "--timeframe",
-        default="1Min",
-        help="Source bar timeframe in market_data.bar_index (default: 1Min).",
+        default=None,
+        help="Legacy source bar timeframe in market_data.bar_index (default: 1Min when --jobs is set).",
     )
     parser.add_argument(
         "--summary-dir",
@@ -778,7 +946,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    summary_config: SummaryConfig | None = None,
+) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -787,10 +959,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     if start_ym is not None and end_ym is not None and start_ym > end_ym:
         parser.error(f"--start-ym ({args.start_ym}) must be <= --end-ym ({args.end_ym})")
 
+    if summary_config is None:
+        from config import SUMMARY_CONFIG
+
+        effective_config = SUMMARY_CONFIG
+    else:
+        effective_config = summary_config
+
+    try:
+        plan = resolve_cli_summary_plan(
+            timezone=args.timezone,
+            assign=args.assign,
+            timeframe=args.timeframe,
+            jobs=args.jobs,
+            summary_config=effective_config,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
     report = run_market_data_summary(
         summary_dir=args.summary_dir,
-        job_names=args.jobs,
-        source_timeframe=args.timeframe,
+        market_timezone=plan.market_timezone,
+        assignments=plan.assignments,
         start_ym=start_ym,
         end_ym=end_ym,
         symbols=args.symbols,
