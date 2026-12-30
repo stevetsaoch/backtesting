@@ -85,5 +85,6 @@ python transform_data.py --bg --log-file logs/transform_data.log
 
 ## Invariants & Operational Notes
 - **Idempotent incremental skips**: months whose prior `nautilus_bar_index.status` is in `{"transformed", "audited_match", "replaced"}` and whose `source_audited_at >= bar_rec.audited_at` are skipped unless `--force` is passed.
+- **Post-replacement catalog stats**: after a non-dry-run replacement (`status = 'replaced'`), `catalog_bar_count`, `catalog_first_bar_at`, and `catalog_last_bar_at` are re-inspected from the newly written catalog file (matching what is on disk), while `mismatch_reason` is retained as audit history of what triggered replacement. `--dry-run` continues to report the pre-replacement catalog stats.
 - **Disjoint symbol concurrency**: worker threads process distinct `(symbol, timeframe)` groups, avoiding write collisions on the same symbol's catalog directory.
 - **Timestamp convention**: bar timestamps (`raw_*_bar_at`, `catalog_*_bar_at`) are stored as naive UTC; metadata timestamps follow the table convention documented in [architecture.md](architecture.md).

@@ -172,8 +172,11 @@ class DataStatusState:
             if status_set and row.status not in status_set:
                 continue
             if self.catalog_mismatch_only:
+                active_mismatch = bool(
+                    row.mismatch_reason and row.status != "replaced"
+                )
                 has_issue = bool(
-                    row.mismatch_reason
+                    active_mismatch
                     or row.error_message
                     or row.status in ("failed", "missing_raw")
                     or (row.bar_count_delta is not None and row.bar_count_delta != 0)
@@ -280,7 +283,14 @@ def catalog_files_to_table_dicts(
             ts_label = "mismatch"
         else:
             ts_label = "—"
-        raw_issue = r.error_message or r.mismatch_reason or ""
+        if r.status == "replaced" and not r.error_message:
+            raw_issue = ""
+            historical_mismatch = r.mismatch_reason or ""
+        else:
+            raw_issue = r.error_message or r.mismatch_reason or ""
+            historical_mismatch = (
+                r.mismatch_reason or "" if r.status == "replaced" else ""
+            )
         issue_summary = (raw_issue[:64] + "…") if len(raw_issue) > 64 else (raw_issue or "—")
         d_status = (
             dm.get(r.catalog_file_path, r.disk_status)
@@ -303,6 +313,7 @@ def catalog_files_to_table_dicts(
                 "disk_status": d_status,
                 "issue_summary": issue_summary,
                 "full_issue": raw_issue,
+                "historical_mismatch": historical_mismatch,
                 "source_file_path": r.source_file_path,
                 "catalog_file_path": r.catalog_file_path or "",
             }

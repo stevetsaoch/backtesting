@@ -316,11 +316,54 @@ class CatalogTransformPipelineTest(unittest.TestCase):
             rec = naut_repo.records[("AAA", str(bar_type), 2026, 9)]
             self.assertEqual(rec.status, "replaced")
             self.assertEqual(rec.raw_bar_count, 3)
-            self.assertEqual(rec.catalog_bar_count, 2)
+            self.assertEqual(rec.catalog_bar_count, 3)
+            self.assertEqual(rec.catalog_first_bar_at, rec.raw_first_bar_at)
+            self.assertEqual(rec.catalog_last_bar_at, rec.raw_last_bar_at)
             self.assertIsNotNone(rec.mismatch_reason)
             assert rec.mismatch_reason is not None
             self.assertIn("bar_count mismatch", rec.mismatch_reason)
             self.assertIn("last_bar_at mismatch", rec.mismatch_reason)
+
+    def test_existing_mismatched_dry_run_reports_pre_replacement_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog_path = root / "catalog"
+            bar_type, bar_step = build_bar_type("AAA", "SIM", "1Min")
+            instrument = build_equity_instrument("AAA", "SIM")
+
+            partial_df = _make_raw_bars(
+                "AAA", [(2026, 9, 1, 13, 30), (2026, 9, 1, 13, 31)]
+            )
+            CatalogDataTransformer(catalog_path).transfer(partial_df, bar_type, instrument)
+
+            full_df = _make_raw_bars(
+                "AAA",
+                [
+                    (2026, 9, 1, 13, 30),
+                    (2026, 9, 1, 13, 31),
+                    (2026, 9, 30, 20, 1),
+                ],
+            )
+            outcome = CatalogDataTransformer(catalog_path).transform_and_audit_month(
+                full_df,
+                year=2026,
+                month=9,
+                bar_type=bar_type,
+                instrument=instrument,
+                bar_step=bar_step,
+                dry_run=True,
+            )
+            self.assertEqual(outcome.status, "replaced")
+            self.assertEqual(outcome.raw_bar_count, 3)
+            self.assertEqual(outcome.catalog_bar_count, 2)
+            self.assertEqual(
+                outcome.catalog_last_bar_at, datetime.datetime(2026, 9, 1, 13, 32, 0)
+            )
+            self.assertEqual(
+                outcome.raw_last_bar_at, datetime.datetime(2026, 9, 30, 20, 2, 0)
+            )
+            self.assertIn("bar_count mismatch", outcome.mismatch_reason or "")
+            self.assertIn("last_bar_at mismatch", outcome.mismatch_reason or "")
 
     def test_existing_mismatched_timestamp_same_count_replaces_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -351,6 +394,9 @@ class CatalogTransformPipelineTest(unittest.TestCase):
 
             self.assertEqual(summary.months_replaced, 1)
             rec = naut_repo.records[("AAA", str(bar_type), 2026, 9)]
+            self.assertEqual(rec.catalog_bar_count, 2)
+            self.assertEqual(rec.catalog_first_bar_at, rec.raw_first_bar_at)
+            self.assertEqual(rec.catalog_last_bar_at, rec.raw_last_bar_at)
             self.assertIn("last_bar_at mismatch", rec.mismatch_reason or "")
             assert rec.catalog_file_path is not None
             self.assertIn("13-35-00", Path(rec.catalog_file_path).name)

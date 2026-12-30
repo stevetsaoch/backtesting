@@ -518,7 +518,11 @@ def build_symbol_month_matrix(
                 raw_disk_status=r.disk_status if r is not None else "unchecked",
                 catalog_disk_status=c.disk_status if c is not None else "unchecked",
                 error_message=c.error_message if c is not None else None,
-                mismatch_reason=c.mismatch_reason if c is not None else None,
+                mismatch_reason=(
+                    c.mismatch_reason
+                    if c is not None and c.status != "replaced"
+                    else None
+                ),
             )
         )
     return cells
@@ -983,7 +987,7 @@ def _fetch_catalog_files_page_conn(
     if mismatch_only:
         clauses.append(
             psql.SQL(
-                "(n.mismatch_reason IS NOT NULL "
+                "((n.mismatch_reason IS NOT NULL AND n.status <> 'replaced') "
                 "OR n.error_message IS NOT NULL "
                 "OR n.status IN ('failed', 'missing_raw') "
                 "OR (n.raw_bar_count IS NOT NULL AND n.catalog_bar_count IS NOT NULL "

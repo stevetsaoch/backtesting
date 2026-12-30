@@ -66,6 +66,7 @@ def build_catalog_files_tab(
                     f"Δ: {row_dict.get('bar_count_delta')}"
                 )
             full_issue = str(row_dict.get("full_issue") or "")
+            historical_mismatch = str(row_dict.get("historical_mismatch") or "")
             if full_issue:
                 ui.label("Mismatch / Error Detail").classes(
                     "text-caption font-semibold uppercase tracking-wide mt-1"
@@ -74,7 +75,15 @@ def build_catalog_files_tab(
                     ui.label(full_issue).classes("font-mono text-caption break-all").style(
                         "color: var(--text-primary);"
                     )
-            else:
+            if historical_mismatch:
+                ui.label("Resolved on replace (previous mismatch)").classes(
+                    "text-caption font-semibold uppercase tracking-wide mt-1"
+                ).style("color: var(--text-secondary);")
+                with ui.column().classes("inset-well w-full p-3"):
+                    ui.label(historical_mismatch).classes(
+                        "font-mono text-caption break-all"
+                    ).style("color: var(--text-secondary);")
+            if not full_issue and not historical_mismatch:
                 ui.label("No mismatch or error recorded for this file.").classes(
                     "text-caption"
                 ).style("color: var(--text-secondary);")

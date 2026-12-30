@@ -51,6 +51,7 @@ class _FakeResult:
 class _FakeConnection:
     def __init__(self, responses: list[list[dict[str, object]]]) -> None:
         self._responses = list(responses)
+        self.queries: list[str] = []
 
     def __enter__(self) -> _FakeConnection:
         return self
@@ -58,8 +59,12 @@ class _FakeConnection:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         return None
 
-    def execute(self, query: str, params: object = None) -> _FakeResult:
-        _ = (query, params)
+    def execute(self, query: Any, params: object = None) -> _FakeResult:
+        _ = params
+        if hasattr(query, "as_string"):
+            self.queries.append(query.as_string(None))
+        else:
+            self.queries.append(str(query))
         return _FakeResult(self._responses.pop(0) if self._responses else [])
 
 
@@ -363,6 +368,144 @@ class TestStatusDerivationAndSnapshot(unittest.TestCase):
         # Matrix helper
         matrix = build_symbol_month_matrix("AAPL", "1Min", snap.raw_files, snap.catalog_files)
         self.assertEqual([m.ym_label for m in matrix], ["2026-03", "2026-02", "2026-01"])
+
+    def test_replaced_rows_exclude_historical_mismatch_from_issue_and_filter(self) -> None:
+        t_old = datetime.datetime(2026, 2, 1, 10, 0)
+        t_new = datetime.datetime(2026, 2, 5, 10, 0)
+        snap = build_snapshot_from_records(
+            timeframe="1Min",
+            asset_rows=[
+                {
+                    "id": "uuid-1",
+                    "symbol": "AAPL",
+                    "name": "Apple Inc.",
+                    "exchange": "NASDAQ",
+                    "asset_class": "us_equity",
+                    "status": "active",
+                }
+            ],
+            audit_state_rows=[],
+            bar_index_rows=[
+                {
+                    "symbol": "AAPL",
+                    "timeframe": "1Min",
+                    "year": 2026,
+                    "month": 1,
+                    "file_path": "/raw/AAPL/1Min/2026-01.parquet",
+                    "is_checked": True,
+                    "checked_at": t_new,
+                    "is_audited": True,
+                    "audited_at": t_new,
+                },
+                {
+                    "symbol": "AAPL",
+                    "timeframe": "1Min",
+                    "year": 2026,
+                    "month": 2,
+                    "file_path": "/raw/AAPL/1Min/2026-02.parquet",
+                    "is_checked": True,
+                    "checked_at": t_new,
+                    "is_audited": True,
+                    "audited_at": t_new,
+                },
+            ],
+            nautilus_rows=[
+                {
+                    "symbol": "AAPL",
+                    "timeframe": "1Min",
+                    "venue": "SIM",
+                    "bar_type": "AAPL.SIM-1-MINUTE-LAST-EXTERNAL",
+                    "year": 2026,
+                    "month": 1,
+                    "status": "replaced",
+                    "source_file_path": "/raw/AAPL/1Min/2026-01.parquet",
+                    "source_audited_at": t_new,
+                    "catalog_file_path": "/cat/2026-01.parquet",
+                    "raw_bar_count": 500,
+                    "raw_first_bar_at": t_old,
+                    "raw_last_bar_at": t_new,
+                    "catalog_bar_count": 500,
+                    "catalog_first_bar_at": t_old,
+                    "catalog_last_bar_at": t_new,
+                    "mismatch_reason": "bar_count mismatch: raw=500 vs catalog=455",
+                    "error_message": None,
+                    "audited_at": t_new,
+                    "transformed_at": t_new,
+                    "updated_at": t_new,
+                },
+                {
+                    "symbol": "AAPL",
+                    "timeframe": "1Min",
+                    "venue": "SIM",
+                    "bar_type": "AAPL.SIM-1-MINUTE-LAST-EXTERNAL",
+                    "year": 2026,
+                    "month": 2,
+                    "status": "replaced",
+                    "source_file_path": "/raw/AAPL/1Min/2026-02.parquet",
+                    "source_audited_at": t_new,
+                    "catalog_file_path": "/cat/2026-02.parquet",
+                    "raw_bar_count": 500,
+                    "raw_first_bar_at": t_old,
+                    "raw_last_bar_at": t_new,
+                    "catalog_bar_count": 500,
+                    "catalog_first_bar_at": t_old,
+                    "catalog_last_bar_at": t_new,
+                    "mismatch_reason": "bar_count mismatch: raw=500 vs catalog=455",
+                    "error_message": "post-replace check failed",
+                    "audited_at": t_new,
+                    "transformed_at": t_new,
+                    "updated_at": t_new,
+                },
+            ],
+        )
+
+        # In-memory mismatch filter excludes resolved replaced row, keeps row with error_message
+        state = DataStatusState(GuiSettings())
+        state.snapshot = snap
+        state.catalog_mismatch_only = True
+        self.assertEqual([c.ym_label for c in state.filtered_catalog_files()], ["2026-02"])
+
+        # Table dict serializer clears active issue for resolved replaced row, keeps historical_mismatch
+        dicts = {d["ym_label"]: d for d in catalog_files_to_table_dicts(snap.catalog_files)}
+        self.assertEqual(dicts["2026-01"]["issue_summary"], "—")
+        self.assertEqual(dicts["2026-01"]["full_issue"], "")
+        self.assertIn("bar_count mismatch", dicts["2026-01"]["historical_mismatch"])
+        self.assertEqual(dicts["2026-02"]["issue_summary"], "post-replace check failed")
+        self.assertEqual(dicts["2026-02"]["full_issue"], "post-replace check failed")
+        self.assertIn("bar_count mismatch", dicts["2026-02"]["historical_mismatch"])
+
+        # Matrix helper clears historical mismatch_reason on replaced rows while preserving error_message
+        matrix = {
+            m.ym_label: m
+            for m in build_symbol_month_matrix("AAPL", "1Min", snap.raw_files, snap.catalog_files)
+        }
+        self.assertIsNone(matrix["2026-01"].mismatch_reason)
+        self.assertIsNone(matrix["2026-01"].error_message)
+        self.assertIsNone(matrix["2026-02"].mismatch_reason)
+        self.assertEqual(matrix["2026-02"].error_message, "post-replace check failed")
+
+        # SQL mismatch_only filter guards mismatch_reason with status <> 'replaced'
+        settings = GuiSettings(
+            postgres=GuiPostgresSettings(
+                host="127.0.0.1",
+                port=5432,
+                username="u",
+                password="p",
+                database="db",
+            )
+        )
+        fake_cat = _FakeConnection(responses=[[{"cnt": 0}], []])
+        query_catalog_files_page(
+            settings,
+            timeframe="1Min",
+            mismatch_only=True,
+            limit=50,
+            offset=0,
+            connect_fn=lambda _pg: fake_cat,
+        )
+        self.assertEqual(len(fake_cat.queries), 2)
+        for q in fake_cat.queries:
+            self.assertIn("n.mismatch_reason IS NOT NULL AND n.status <> 'replaced'", q)
 
 
 class TestOfflineFallbackAndDiskVerification(unittest.TestCase):

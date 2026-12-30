@@ -527,15 +527,19 @@ class CatalogDataTransformer:
                 bar_step_ns=bar_step_ns,
             )
             written_path_str = str(written_files[0]) if written_files else None
+            if written_files:
+                post_count, post_first, post_last = inspect_catalog_files(written_files)
+            else:
+                post_count, post_first, post_last = raw_count, raw_first, raw_last
             return MonthTransformOutcome(
                 status="replaced",
                 catalog_file_path=written_path_str,
                 raw_bar_count=raw_count,
                 raw_first_bar_at=raw_first,
                 raw_last_bar_at=raw_last,
-                catalog_bar_count=cat_count,
-                catalog_first_bar_at=cat_first,
-                catalog_last_bar_at=cat_last,
+                catalog_bar_count=post_count,
+                catalog_first_bar_at=post_first,
+                catalog_last_bar_at=post_last,
                 mismatch_reason=reason,
             )
 
