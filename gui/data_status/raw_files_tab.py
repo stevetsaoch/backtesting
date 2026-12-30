@@ -12,6 +12,7 @@ from gui.data_status.state import (
     DataStatusState,
     RAW_FILE_COLUMNS,
     ROWS_PER_PAGE_OPTIONS,
+    extract_table_row_payload,
     format_page_range,
     raw_files_to_table_dicts,
 )
@@ -214,13 +215,13 @@ def build_raw_files_tab(
         )
         table.add_slot(
             "body-cell-inspect",
-            """
+            f"""
             <q-td :props="props" @click.stop>
               <q-btn
                 v-if="props.row.file_path"
                 flat dense round size="sm" icon="table_view" color="teal-3"
                 aria-label="Inspect raw parquet file"
-                @click.stop="$parent.$emit('inspect-raw', props.row)"
+                @click.stop="$event.view.getElement({table.id}).$emit('inspect_raw', props.row)"
               />
               <span v-else class="text-grey-6">—</span>
             </q-td>
@@ -230,8 +231,8 @@ def build_raw_files_tab(
         def _on_inspect_raw(e: Any) -> None:
             if on_inspect_file is None:
                 return
-            row_dict = e.args if hasattr(e, "args") else None
-            if not isinstance(row_dict, dict):
+            row_dict = extract_table_row_payload(e.args if hasattr(e, "args") else None)
+            if row_dict is None:
                 return
             file_path = str(row_dict.get("file_path") or "").strip()
             if not file_path:
@@ -239,7 +240,7 @@ def build_raw_files_tab(
             title = f"{row_dict.get('symbol') or ''} · {row_dict.get('ym_label') or ''} (Raw)"
             on_inspect_file(file_path, title)
 
-        table.on("inspect-raw", _on_inspect_raw)
+        table.on("inspect_raw", _on_inspect_raw)
 
         def _on_row_click(e: Any) -> None:
             args = e.args if hasattr(e, "args") else None

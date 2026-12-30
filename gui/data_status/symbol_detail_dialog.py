@@ -15,7 +15,7 @@ from gui.data_status.loader import (
     load_symbol_status_files,
     verify_symbol_disk_status,
 )
-from gui.data_status.state import DataStatusState
+from gui.data_status.state import DataStatusState, extract_table_row_payload
 from gui.models import CatalogFileStatusRow, RawFileStatusRow
 
 _MATRIX_COLUMNS: list[dict[str, Any]] = [
@@ -178,14 +178,14 @@ class SymbolDetailDialog:
             )
             matrix_table.add_slot(
                 "body-cell-inspect",
-                """
-                <q-td :props="props">
+                f"""
+                <q-td :props="props" @click.stop>
                   <div class="row no-wrap justify-center q-gutter-xs">
                     <q-btn
                       v-if="props.row.raw_file_path"
                       flat dense round size="xs" icon="description" color="light-blue-3"
                       aria-label="Inspect raw parquet"
-                      @click.stop="$parent.$emit('inspect-month-raw', props.row)"
+                      @click.stop="$event.view.getElement({matrix_table.id}).$emit('inspect_month_raw', props.row)"
                     >
                       <q-tooltip>Inspect Raw</q-tooltip>
                     </q-btn>
@@ -193,7 +193,7 @@ class SymbolDetailDialog:
                       v-if="props.row.catalog_file_path"
                       flat dense round size="xs" icon="storage" color="teal-3"
                       aria-label="Inspect catalog parquet"
-                      @click.stop="$parent.$emit('inspect-month-catalog', props.row)"
+                      @click.stop="$event.view.getElement({matrix_table.id}).$emit('inspect_month_catalog', props.row)"
                     >
                       <q-tooltip>Inspect Catalog</q-tooltip>
                     </q-btn>
@@ -203,8 +203,9 @@ class SymbolDetailDialog:
                 """,
             )
 
-            def _emit_inspect(row_dict: object, initial_side: str) -> None:
-                if self._on_inspect_pair is None or not isinstance(row_dict, dict):
+            def _emit_inspect(raw_args: object, initial_side: str) -> None:
+                row_dict = extract_table_row_payload(raw_args)
+                if self._on_inspect_pair is None or row_dict is None:
                     return
                 rp = str(row_dict.get("raw_file_path") or "").strip() or None
                 cp = str(row_dict.get("catalog_file_path") or "").strip() or None
@@ -214,11 +215,11 @@ class SymbolDetailDialog:
                 self._on_inspect_pair(title, rp, cp, initial_side)
 
             matrix_table.on(
-                "inspect-month-raw",
+                "inspect_month_raw",
                 lambda e: _emit_inspect(e.args if hasattr(e, "args") else None, "raw"),
             )
             matrix_table.on(
-                "inspect-month-catalog",
+                "inspect_month_catalog",
                 lambda e: _emit_inspect(e.args if hasattr(e, "args") else None, "catalog"),
             )
 

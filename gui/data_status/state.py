@@ -201,6 +201,15 @@ class DataStatusState:
         return self.catalog_disk_status.get(file_path, "unchecked")
 
 
+def extract_table_row_payload(args: object) -> dict[str, Any] | None:
+    """Unwrap a NiceGUI ui.table custom event payload (dict or single-item list)."""
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, (list, tuple)) and args and isinstance(args[0], dict):
+        return args[0]
+    return None
+
+
 def format_page_range(offset: int, count: int, total: int, noun: str) -> str:
     """Format a compact pagination summary string."""
     if total <= 0:

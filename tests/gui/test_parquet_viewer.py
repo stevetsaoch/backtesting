@@ -11,6 +11,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from gui.data_status.state import extract_table_row_payload
 from gui.parquet_viewer.loader import (
     browse_directory,
     build_allowed_roots,
@@ -370,6 +371,28 @@ class TestParquetViewerMetadataDecodingAndPaging(unittest.TestCase):
         state.pair = pair
         self.assertEqual(state.paths_for_side("raw"), ["/raw/a.parquet"])
         self.assertEqual(state.paths_for_side("catalog"), ["/cat/a.parquet"])
+
+    def test_extract_table_row_payload_and_no_parent_emit_in_inspect_slots(self) -> None:
+        self.assertEqual(
+            extract_table_row_payload({"file_path": "/a.parquet"}),
+            {"file_path": "/a.parquet"},
+        )
+        self.assertEqual(
+            extract_table_row_payload([{"file_path": "/b.parquet"}]),
+            {"file_path": "/b.parquet"},
+        )
+        self.assertIsNone(extract_table_row_payload([]))
+        self.assertIsNone(extract_table_row_payload("bad"))
+
+        # Guard against NiceGUI 4.2.0 slotComponents regression ($parent.$emit misses ui.table)
+        repo_root = Path(__file__).resolve().parents[2]
+        for rel in (
+            "gui/data_status/raw_files_tab.py",
+            "gui/data_status/symbol_detail_dialog.py",
+        ):
+            src = (repo_root / rel).read_text()
+            self.assertNotIn("$parent.$emit", src, f"{rel} still uses fragile $parent.$emit")
+            self.assertIn("$event.view.getElement(", src, f"{rel} should emit via getElement(table.id)")
 
 
 if __name__ == "__main__":

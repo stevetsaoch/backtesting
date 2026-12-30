@@ -580,6 +580,7 @@ class ParquetViewerPanel:
         except (PermissionError, FileNotFoundError, ValueError, OSError) as exc:
             if gen != self.state.load_generation:
                 return
+            logger.warning("Cannot open parquet file {}: {}", raw_path, exc)
             self.state.metadata = None
             self.state.page_result = None
             self.state.error_message = str(exc)
@@ -588,6 +589,7 @@ class ParquetViewerPanel:
             self._render_table_state()
             self._render_range_label()
             self._status_label.set_text(str(exc))
+            ui.notify(str(exc), type="negative")
         except Exception as exc:
             if gen != self.state.load_generation:
                 return
@@ -739,7 +741,8 @@ class ParquetViewerDialog:
         paths = split_parquet_paths(raw_path)
         pair = ParquetPair(title=title, raw_paths=paths, initial_side="raw")
         self._dialog.open()
-        ui.timer(0.01, lambda p=pair: self._panel.load_pair(p), once=True)
+        with self._dialog:
+            ui.timer(0.01, lambda p=pair: self._panel.load_pair(p), once=True)
 
     def open_pair(
         self,
@@ -757,4 +760,5 @@ class ParquetViewerDialog:
             initial_side=initial_side,
         )
         self._dialog.open()
-        ui.timer(0.01, lambda p=pair: self._panel.load_pair(p), once=True)
+        with self._dialog:
+            ui.timer(0.01, lambda p=pair: self._panel.load_pair(p), once=True)
