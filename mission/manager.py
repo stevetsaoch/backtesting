@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
@@ -9,7 +9,15 @@ from uuid import UUID, uuid4
 from loguru import logger
 
 from market_data.provider.calendar import TradingCalendarService
-from market_data.provider.universe import UniverseProvider
+from market_data.provider.lookback import (
+    WarmupDeltaSpec,
+    resolve_warmup_start_datetime,
+)
+from market_data.provider.prefilter import CoarsePreFilterUniverseProvider
+from market_data.provider.universe import (
+    PostgresUniverseProvider,
+    UniverseProvider,
+)
 from mission.builder import MissionConfigBuilder
 from mission.schemas import (
     MissionKind,
@@ -175,12 +183,14 @@ class MissionManager:
             embargo_days=effective_params.embargo_days,
         )
 
+        warmup_deltas = [p.catalog_preset.warmup_data_delta_preset for _, p in indexed_presets]
         symbols_by_window: dict[Window, list[str]] = {}
         for windows_by_kind in walk_forward_windows.values():
             for pair in windows_by_kind["is"]:
                 if pair not in symbols_by_window:
-                    symbols_by_window[pair] = self._universe_provider.get_symbols(
-                        pair[0], pair[1]
+                    coverage_start = self._earliest_warmup_start(pair[0], warmup_deltas)
+                    symbols_by_window[pair] = self._resolve_window_symbols(
+                        pair[0], pair[1], coverage_start_dt=coverage_start
                     )
 
         mission_index = 1
@@ -334,8 +344,19 @@ class MissionManager:
             windows_seen[(m.data_start_datetime, m.data_end_datetime)] = None
         oos_windows = list(windows_seen.keys())
 
+        selected_warmup_deltas = [
+            presets[idx].catalog_preset.warmup_data_delta_preset
+            for idx in selected_preset_indices
+            if idx in presets
+        ]
         symbols_by_window: dict[Window, list[str]] = {
-            pair: self._universe_provider.get_symbols(pair[0], pair[1])
+            pair: self._resolve_window_symbols(
+                pair[0],
+                pair[1],
+                coverage_start_dt=self._earliest_warmup_start(
+                    pair[0], selected_warmup_deltas
+                ),
+            )
             for pair in oos_windows
         }
 
@@ -460,6 +481,36 @@ class MissionManager:
         logger.info("Run {} marked completed.", run_id)
         return True
 
+    def _earliest_warmup_start(
+        self,
+        data_start_datetime: datetime.datetime,
+        warmup_deltas: Sequence[WarmupDeltaSpec],
+    ) -> datetime.datetime:
+        earliest = data_start_datetime
+        for delta in warmup_deltas:
+            candidate = resolve_warmup_start_datetime(
+                data_start_datetime, delta, self._calendar_service
+            )
+            if candidate < earliest:
+                earliest = candidate
+        return earliest
+
+    def _resolve_window_symbols(
+        self,
+        start_dt: datetime.datetime,
+        end_dt: datetime.datetime,
+        *,
+        coverage_start_dt: datetime.datetime | None = None,
+    ) -> list[str]:
+        if coverage_start_dt is not None and isinstance(
+            self._universe_provider,
+            (PostgresUniverseProvider, CoarsePreFilterUniverseProvider),
+        ):
+            return self._universe_provider.get_symbols(
+                start_dt, end_dt, coverage_start_dt=coverage_start_dt
+            )
+        return self._universe_provider.get_symbols(start_dt, end_dt)
+
     def _attach_window_symbols(
         self,
         window_pair: Window,
@@ -468,11 +519,15 @@ class MissionManager:
         symbols: list[str] | None = None,
     ) -> Preset:
         start, end = window_pair
-        resolved_symbols = (
-            list(symbols)
-            if symbols is not None
-            else self._universe_provider.get_symbols(start, end)
-        )
+        if symbols is not None:
+            resolved_symbols = list(symbols)
+        else:
+            coverage_start = self._earliest_warmup_start(
+                start, [preset.catalog_preset.warmup_data_delta_preset]
+            )
+            resolved_symbols = self._resolve_window_symbols(
+                start, end, coverage_start_dt=coverage_start
+            )
         mission_preset = preset.model_copy(deep=True)
         mission_preset.catalog_preset.symbols = resolved_symbols
         return mission_preset

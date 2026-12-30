@@ -21,6 +21,7 @@ from indicator.schemas import (
 )
 from market_data.provider.calendar import TradingCalendarService
 from market_data.provider.catalog_loader import CatalogBarLoader
+from market_data.provider.lookback import resolve_warmup_start_datetime
 from mission.schemas import MissionInbound, MissionOutbound
 from schemas import (
     BacktestingConfig,
@@ -359,21 +360,11 @@ class MissionConfigBuilder:
         data_start_datetime: datetime.datetime,
         preset: CatalogPreset,
     ) -> datetime.datetime:
-        delta_preset = preset.warmup_data_delta_preset
-        if delta_preset.unit == "day":
-            if self._calendar_service is not None:
-                shifted_date = self._calendar_service.shift_trading_days(
-                    data_start_datetime.date(), delta_preset.value
-                )
-                return datetime.datetime.combine(
-                    shifted_date, data_start_datetime.time()
-                )
-            return data_start_datetime + datetime.timedelta(days=delta_preset.value)
-        if delta_preset.unit == "minute":
-            return data_start_datetime + datetime.timedelta(minutes=delta_preset.value)
-        if delta_preset.unit == "second":
-            return data_start_datetime + datetime.timedelta(seconds=delta_preset.value)
-        raise ValueError(f"Unsupported warmup delta unit: {delta_preset.unit!r}")
+        return resolve_warmup_start_datetime(
+            data_start_datetime,
+            preset.warmup_data_delta_preset,
+            self._calendar_service,
+        )
 
     def _build_catalog_config(
         self,

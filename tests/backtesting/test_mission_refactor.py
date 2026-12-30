@@ -21,11 +21,12 @@ from candidate.schemas import (
 from indicator.schemas import IndicatorFieldPreset, IndicatorMetaPreset
 from market_data.provider import (
     CatalogBarLoader,
+    PostgresUniverseProvider,
     StaticUniverseProvider,
     TradingCalendarService,
     et_datetime_to_naive_utc,
 )
-from market_data.schemas import MarketCalendarFields
+from market_data.schemas import MarketCalendarFields, NautilusBarIndexRecord
 from market_data.transformer.transformer import (
     CatalogDataTransformer,
     build_bar_type,
@@ -441,6 +442,101 @@ class TestMissionRefactor(unittest.TestCase):
                 self.assertIsNone(ts.tzinfo, f"{label} must be naive")
                 self.assertGreaterEqual(ts, before, f"{label} should match local wall-clock time")
                 self.assertLessEqual(ts, after, f"{label} should match local wall-clock time")
+
+    def test_mission_manager_aligns_is_and_oos_coverage_with_warmup_month(self) -> None:
+        class _AssetRepo:
+            def get_symbols(self, exchanges=None, status=None, statuses=None, asset_class=None):
+                _ = (exchanges, status, statuses, asset_class)
+                return ["FULL", "MISSING_PRIOR"]
+
+        class _IndexRepo:
+            def __init__(self, recs: dict[tuple[str, str, int, int], NautilusBarIndexRecord]) -> None:
+                self._recs = recs
+
+            def get_by_symbols(self, symbols, bar_type_suffix=None):
+                _ = bar_type_suffix
+                return {k: v for k, v in self._recs.items() if k[0] in set(symbols)}
+
+        # Weekdays across Jan, Feb, Mar 2025
+        cal_dates: list[datetime.date] = []
+        cur = datetime.date(2025, 1, 2)
+        while cur <= datetime.date(2025, 3, 31):
+            if cur.weekday() < 5:
+                cal_dates.append(cur)
+            cur += datetime.timedelta(days=1)
+        cal = TradingCalendarService(_FakeCalendarRepo(cal_dates))
+
+        bt_full = "FULL.SIM-1-MINUTE-LAST-EXTERNAL"
+        bt_miss = "MISSING_PRIOR.SIM-1-MINUTE-LAST-EXTERNAL"
+        recs: dict[tuple[str, str, int, int], NautilusBarIndexRecord] = {}
+        # FULL has Jan, Feb, Mar; MISSING_PRIOR has Feb and Mar only (missing Jan warmup for Feb IS window)
+        for m in (1, 2, 3):
+            recs[("FULL", bt_full, 2025, m)] = NautilusBarIndexRecord(
+                symbol="FULL",
+                timeframe="1Min",
+                venue="SIM",
+                bar_type=bt_full,
+                year=2025,
+                month=m,
+                status="transformed",
+                source_file_path=f"/tmp/FULL-{m}.parquet",
+            )
+        for m in (2, 3):
+            recs[("MISSING_PRIOR", bt_miss, 2025, m)] = NautilusBarIndexRecord(
+                symbol="MISSING_PRIOR",
+                timeframe="1Min",
+                venue="SIM",
+                bar_type=bt_miss,
+                year=2025,
+                month=m,
+                status="transformed",
+                source_file_path=f"/tmp/MISS-{m}.parquet",
+            )
+
+        provider = PostgresUniverseProvider(
+            asset_repo=_AssetRepo(),
+            nautilus_index_repo=_IndexRepo(recs),
+            venue="SIM",
+            require_complete_months=True,
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cat_path = Path(tmpdir) / "catalog"
+            cat_path.mkdir(parents=True, exist_ok=True)
+            preset = make_test_preset(cat_path)
+            preset.catalog_preset.warmup_data_delta_preset = WarmupDataDatetimeDeltaPreset(
+                unit="day", value=-5
+            )
+            store = InMemoryMissionStore()
+            mm = MissionManager(
+                store=store,
+                builder=MissionConfigBuilder(calendar_service=cal),
+                preset_name="warmup_align_test",
+                window_size=1,
+                window_unit="month",
+                is_window_size=1,
+                oos_window_size=1,
+                cycle=1,
+                start_date=datetime.date(2025, 2, 4),  # 2nd trading day of Feb; -5d warmup enters Jan
+                universe_provider=provider,
+                calendar_service=cal,
+            )
+
+            run_id = mm.prepare_run(preset)
+            is_missions = store.list_missions(run_id, kind="is")
+            self.assertEqual(len(is_missions), 1)
+            assert is_missions[0].config is not None
+            # IS window in Feb requires Jan warmup -> MISSING_PRIOR excluded!
+            self.assertEqual(is_missions[0].config.catalog_preset.symbols, ["FULL"])
+
+            # OOS window in Mar requires Feb warmup -> BOTH FULL and MISSING_PRIOR have Feb + Mar!
+            oos_missions = mm.materialize_oos_missions(run_id, "1", [1])
+            self.assertEqual(len(oos_missions), 1)
+            assert oos_missions[0].config is not None
+            self.assertEqual(
+                oos_missions[0].config.catalog_preset.symbols,
+                ["FULL", "MISSING_PRIOR"],
+            )
 
 
 if __name__ == "__main__":

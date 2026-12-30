@@ -13,23 +13,51 @@ from market_data.provider.catalog_loader import (
 from market_data.provider.corporate_actions import (
     CorporateActionIndex,
 )
+from market_data.provider.lookback import (
+    LookbackUnit,
+    LookbackWindow,
+    TrailingLookbackConfig,
+    WarmupDeltaSpec,
+    resolve_trailing_lookback,
+    resolve_warmup_start_datetime,
+    to_ny_trading_date,
+)
+from market_data.provider.prefilter import (
+    CoarsePreFilterUniverseProvider,
+    MissingSummaryDataError,
+    MissingSummaryPolicy,
+    PreFilterDiagnostics,
+)
 from market_data.provider.universe import (
     PostgresUniverseProvider,
     StaticUniverseProvider,
     UniverseProvider,
+    iter_year_months,
 )
 
 __all__ = [
     "CatalogBarLoader",
     "CatalogCoverageError",
     "CatalogLoadResult",
+    "CoarsePreFilterUniverseProvider",
     "CorporateActionIndex",
+    "LookbackUnit",
+    "LookbackWindow",
     "MarketSessionWindow",
+    "MissingSummaryDataError",
+    "MissingSummaryPolicy",
     "PostgresUniverseProvider",
+    "PreFilterDiagnostics",
     "StaticUniverseProvider",
     "TradingCalendarService",
+    "TrailingLookbackConfig",
     "UniverseProvider",
+    "WarmupDeltaSpec",
     "et_datetime_to_naive_utc",
+    "iter_year_months",
     "next_et_time_utc",
+    "resolve_trailing_lookback",
+    "resolve_warmup_start_datetime",
+    "to_ny_trading_date",
     "utc_to_ny_time",
 ]

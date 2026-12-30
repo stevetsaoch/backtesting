@@ -1,10 +1,15 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
+from market_data.provider.calendar import TradingCalendarService
 from market_data.provider.corporate_actions import CorporateActionIndex
+from market_data.provider.lookback import (
+    WarmupDeltaSpec,
+    resolve_warmup_start_datetime,
+)
 from market_data.schemas import NautilusBarIndexRecord
 
 VALID_CATALOG_STATUSES = frozenset({"transformed", "audited_match", "replaced"})
@@ -91,6 +96,12 @@ class PostgresUniverseProvider:
         require_complete_months: bool = True,
         corporate_action_index: CorporateActionIndex | None = None,
         exclude_action_types: Sequence[str] | None = None,
+        coverage_start_resolver: Callable[
+            [datetime.datetime | datetime.date], datetime.datetime | datetime.date
+        ]
+        | None = None,
+        warmup_delta_preset: WarmupDeltaSpec | None = None,
+        calendar_service: TradingCalendarService | None = None,
     ) -> None:
         self._asset_repo = asset_repo
         self._nautilus_index_repo = nautilus_index_repo
@@ -104,11 +115,39 @@ class PostgresUniverseProvider:
         self._exclude_action_types = (
             list(exclude_action_types) if exclude_action_types is not None else None
         )
+        self._coverage_start_resolver = coverage_start_resolver
+        self._warmup_delta_preset = warmup_delta_preset
+        self._calendar_service = calendar_service
+
+    def _resolve_coverage_start(
+        self,
+        start_dt: datetime.datetime | datetime.date,
+        coverage_start_dt: datetime.datetime | datetime.date | None,
+    ) -> datetime.date:
+        start_d = start_dt.date() if isinstance(start_dt, datetime.datetime) else start_dt
+        candidate: datetime.datetime | datetime.date | None = coverage_start_dt
+        if candidate is None and self._coverage_start_resolver is not None:
+            candidate = self._coverage_start_resolver(start_dt)
+        elif candidate is None and self._warmup_delta_preset is not None:
+            start_as_dt = (
+                start_dt
+                if isinstance(start_dt, datetime.datetime)
+                else datetime.datetime.combine(start_dt, datetime.time.min)
+            )
+            candidate = resolve_warmup_start_datetime(
+                start_as_dt, self._warmup_delta_preset, self._calendar_service
+            )
+        if candidate is None:
+            return start_d
+        cand_d = candidate.date() if isinstance(candidate, datetime.datetime) else candidate
+        return min(cand_d, start_d)
 
     def get_symbols(
         self,
         start_dt: datetime.datetime | datetime.date,
         end_dt: datetime.datetime | datetime.date,
+        *,
+        coverage_start_dt: datetime.datetime | datetime.date | None = None,
     ) -> list[str]:
         candidates = self._asset_repo.get_symbols(
             exchanges=self._exchanges,
@@ -118,7 +157,8 @@ class PostgresUniverseProvider:
         if not candidates:
             return []
 
-        months = iter_year_months(start_dt, end_dt)
+        coverage_start = self._resolve_coverage_start(start_dt, coverage_start_dt)
+        months = iter_year_months(coverage_start, end_dt)
         if not months:
             return []
 
