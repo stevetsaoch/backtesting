@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--preset",
-        default="consolidation_and_breakout_v1",
+        default="consolidation_and_breakout_example",
         help="Preset name under preset/presets/*.toml or direct path to a .toml preset file.",
     )
     run_mode = parser.add_mutually_exclusive_group()
@@ -240,21 +240,15 @@ def resolve_effective_prefilter_config(
             "Cannot combine --no-prefilter with --prefilter or --screener."
         )
     if cli_symbols and (prefilter_json is not None or cli_screener is not None):
-        raise ValueError(
-            "Cannot combine --symbols with --prefilter or --screener."
-        )
+        raise ValueError("Cannot combine --symbols with --prefilter or --screener.")
     if lb_days is not None and lb_months is not None:
         raise ValueError(
             "Cannot specify both --prefilter-lookback-days and --prefilter-lookback-months."
         )
     if lb_days is not None and lb_days < 1:
-        raise ValueError(
-            f"--prefilter-lookback-days must be >= 1, got {lb_days}."
-        )
+        raise ValueError(f"--prefilter-lookback-days must be >= 1, got {lb_days}.")
     if lb_months is not None and lb_months < 1:
-        raise ValueError(
-            f"--prefilter-lookback-months must be >= 1, got {lb_months}."
-        )
+        raise ValueError(f"--prefilter-lookback-months must be >= 1, got {lb_months}.")
 
     if no_prefilter or cli_symbols:
         return None
@@ -465,18 +459,20 @@ def run_backtest(args: argparse.Namespace) -> None:
             embargo_days=args.embargo_days if args.embargo_days is not None else 0,
         )
         run_id = mission_manager.prepare_run(
-            None
-            if args.oos_only
-            else (
-                loaded_preset
-                if loaded_preset is not None
+            (
+                None
+                if args.oos_only
                 else (
-                    lambda: load_preset(
-                        args.preset,
-                        presets_dir=DEFAULT_PRESETS_DIR,
-                        venue_defaults=VENUE_ENV_CONFIG,
-                        nautilus_defaults=NAUTILUS_CONFIG,
-                        summary_dir_default=default_summary_dir,
+                    loaded_preset
+                    if loaded_preset is not None
+                    else (
+                        lambda: load_preset(
+                            args.preset,
+                            presets_dir=DEFAULT_PRESETS_DIR,
+                            venue_defaults=VENUE_ENV_CONFIG,
+                            nautilus_defaults=NAUTILUS_CONFIG,
+                            summary_dir_default=default_summary_dir,
+                        )
                     )
                 )
             ),
