@@ -357,21 +357,23 @@ def is_nav_item_active(active_route: RoutePath, item_route: RoutePath) -> bool:
     return item_route == "/studio/presets" and active_route.startswith("/studio/")
 
 
+NAV_ITEMS: tuple[tuple[str, RoutePath, str], ...] = (
+    ("Data", "/data", "Assets and Data File Status page"),
+    ("Summary", "/summary", "Market Data Summary page"),
+    ("Viewer", "/", "Candle Viewer page"),
+    ("Parquet", "/parquet", "Parquet File Viewer page"),
+    ("Studio", "/studio/presets", "Preset Studio page"),
+    ("Runs", "/runs", "Run Launcher and Queue page"),
+    ("Events", "/events", "Run Events Dashboard page"),
+    ("Results", "/results", "Unified Results and Leaderboard page"),
+)
+
+
 def render_top_nav(active_route: RoutePath, title: str) -> None:
     """Render the shared slim top navigation bar across all viewer routes."""
     with ui.row().classes("nav-bar w-full items-center justify-between px-4 py-2"):
         with ui.row().classes("items-center gap-2"):
-            nav_items: tuple[tuple[str, RoutePath, str], ...] = (
-                ("Viewer", "/", "Candle Viewer page"),
-                ("Summary", "/summary", "Market Data Summary page"),
-                ("Studio", "/studio/presets", "Preset Studio page"),
-                ("Runs", "/runs", "Run Launcher and Queue page"),
-                ("Results", "/results", "Unified Results and Leaderboard page"),
-                ("Events", "/events", "Run Events Dashboard page"),
-                ("Data", "/data", "Assets and Data File Status page"),
-                ("Parquet", "/parquet", "Parquet File Viewer page"),
-            )
-            for label, route, aria in nav_items:
+            for label, route, aria in NAV_ITEMS:
                 cls = (
                     "nav-link nav-link-active"
                     if is_nav_item_active(active_route, route)

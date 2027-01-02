@@ -18,7 +18,7 @@ from gui.bar_loader import (
     load_bars_df,
 )
 from gui.app import TradeDeepLinkContext
-from gui.components.nav import is_nav_item_active
+from gui.components.nav import NAV_ITEMS, is_nav_item_active
 from gui.components.plotly_chart import (
     BG_COLOR,
     build_plotly_figure,
@@ -268,6 +268,12 @@ class TestPlotlyChart(unittest.TestCase):
 
 
 class TestStudioNavAndRoutePlumbing(unittest.TestCase):
+    def test_top_nav_tab_order(self) -> None:
+        self.assertEqual(
+            [label for label, _, _ in NAV_ITEMS],
+            ["Data", "Summary", "Viewer", "Parquet", "Studio", "Runs", "Events", "Results"],
+        )
+
     def test_is_nav_item_active_prefix_matches_studio_routes(self) -> None:
         for studio_route in ("/studio/presets", "/studio/indicators", "/studio/signals"):
             self.assertTrue(is_nav_item_active(studio_route, "/studio/presets"))
