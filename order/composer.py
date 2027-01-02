@@ -433,3 +433,169 @@ class ForcedCloseOrderComposer:
         order_ticket.trade_id = parent_order_ticket.trade_id
         order_ticket.order_parent_order_id = parent_order_ticket.order_client_order_id
         return order_ticket
+
+
+class PipelineOrderComposer:
+    """Data-driven order composer using ``StopTargetSpec`` and ``SizingAndRiskSpec``.
+
+    Zero references to ``ORBWatchlistManager`` or hardcoded indicator keys.
+    """
+
+    def __init__(
+        self,
+        *,
+        sizing_and_risk: object,
+        order_factory_method_provider: OrderFactoryMethodProvider,
+        event_manager: EventManager,
+    ) -> None:
+        from preset.schemas import SizingAndRiskSpec
+
+        if not isinstance(sizing_and_risk, SizingAndRiskSpec):
+            raise TypeError(
+                f"Expected SizingAndRiskSpec, got {type(sizing_and_risk).__name__}."
+            )
+        self._risk: SizingAndRiskSpec = sizing_and_risk
+        self._factory = order_factory_method_provider
+        self._event_manager = event_manager
+        self._order_ticket_groups: list[OrderTicketGroup] = []
+
+    @property
+    def order_ticket_groups(self) -> list[OrderTicketGroup]:
+        return self._order_ticket_groups
+
+    def reset(self) -> None:
+        self._order_ticket_groups = []
+
+    def calculate_quantity(
+        self,
+        *,
+        entry_price: Decimal,
+        stop_price: Decimal | None,
+        account_balance: Decimal,
+        remaining_capital: Decimal,
+    ) -> Decimal:
+        if entry_price <= Decimal("0") or remaining_capital <= Decimal("0"):
+            return Decimal("0")
+        tradable = remaining_capital * self._risk.tradable_balance_ratio
+        cap_qty = tradable // entry_price
+        if stop_price is not None and stop_price < entry_price:
+            risk_per_share = entry_price - stop_price
+            risk_budget = account_balance * self._risk.intraday_risk_ratio
+            risk_qty = risk_budget // risk_per_share
+            qty = min(cap_qty, risk_qty)
+        else:
+            qty = cap_qty
+        return max(Decimal("0"), qty)
+
+    def compose_entry_bracket(
+        self,
+        *,
+        instrument_id: InstrumentId,
+        quantity: Decimal,
+        stop_price: Decimal | None,
+        take_profit_price: Decimal | None = None,
+        trailing_offset: Decimal | None = None,
+        size_precision: int = 0,
+    ) -> OrderTicketGroup:
+        del trailing_offset
+        from nautilus_trader.model.objects import Price
+
+        qty_obj = Quantity(quantity, precision=size_precision)
+        parent_order = self._factory.market(
+            instrument_id=instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=qty_obj,
+            time_in_force=TimeInForce.DAY,
+        )
+        parent_ticket = OrderTicket(
+            instrument_id=instrument_id,
+            order=parent_order,
+            order_client_order_id=parent_order.client_order_id,
+            order_side=OrderSide.BUY,
+            entry_order_type=OrderType.MARKET,
+            time_in_force=TimeInForce.DAY,
+            order_role=OrderRole.PARENT,
+            order_state=OrderState.CREATED,
+            quantity=qty_obj,
+        )
+
+        if stop_price is not None:
+            buffered = max(Decimal("0.01"), stop_price - self._risk.stop_price_buffer)
+            trigger = Price.from_str(f"{buffered:.2f}")
+            child_order = self._factory.stop_market(
+                instrument_id=instrument_id,
+                order_side=OrderSide.SELL,
+                quantity=qty_obj,
+                trigger_price=trigger,
+                time_in_force=TimeInForce.DAY,
+                reduce_only=True,
+            )
+            child_type = OrderType.STOP_MARKET
+        elif take_profit_price is not None:
+            limit_px = Price.from_str(f"{take_profit_price:.2f}")
+            child_order = self._factory.limit(
+                instrument_id=instrument_id,
+                order_side=OrderSide.SELL,
+                quantity=qty_obj,
+                price=limit_px,
+                time_in_force=TimeInForce.DAY,
+                reduce_only=True,
+            )
+            child_type = OrderType.LIMIT
+        else:
+            child_order = self._factory.market(
+                instrument_id=instrument_id,
+                order_side=OrderSide.SELL,
+                quantity=qty_obj,
+                time_in_force=TimeInForce.DAY,
+                reduce_only=True,
+            )
+            child_type = OrderType.MARKET
+
+        child_ticket = OrderTicket(
+            instrument_id=instrument_id,
+            order=child_order,
+            order_client_order_id=child_order.client_order_id,
+            order_parent_order_id=parent_order.client_order_id,
+            order_side=OrderSide.SELL,
+            entry_order_type=child_type,
+            time_in_force=TimeInForce.DAY,
+            order_role=OrderRole.CHILD,
+            order_state=OrderState.CREATED,
+            quantity=qty_obj,
+            reduce_only=True,
+        )
+        group = OrderTicketGroup(parent=parent_ticket, child=child_ticket)
+        self._order_ticket_groups.append(group)
+        return group
+
+    def compose_close_ticket(
+        self,
+        *,
+        instrument_id: InstrumentId,
+        quantity: Decimal,
+        order_side: OrderSide = OrderSide.SELL,
+        role: OrderRole = OrderRole.FORCED_CLOSE,
+        size_precision: int = 0,
+    ) -> OrderTicket:
+        qty_obj = Quantity(quantity, precision=size_precision)
+        order = self._factory.market(
+            instrument_id=instrument_id,
+            order_side=order_side,
+            quantity=qty_obj,
+            time_in_force=TimeInForce.DAY,
+            reduce_only=True,
+        )
+        return OrderTicket(
+            instrument_id=instrument_id,
+            order=order,
+            order_client_order_id=order.client_order_id,
+            order_side=order_side,
+            entry_order_type=OrderType.MARKET,
+            time_in_force=TimeInForce.DAY,
+            order_role=role,
+            order_state=OrderState.CREATED,
+            quantity=qty_obj,
+            reduce_only=True,
+            is_forced_close_order=(role == OrderRole.FORCED_CLOSE),
+        )
