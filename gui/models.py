@@ -66,6 +66,25 @@ class IndicatorSeries(BaseModel):
     unit: str = ""
 
 
+class ChartTradeOverlay(BaseModel):
+    """Trade, stop/target, watchlist, and indicator overlay payload for ``/``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    symbol: str
+    run_dir: str = ""
+    mission_id: str = ""
+    trade_id: str = ""
+    entry_time: datetime | None = None
+    exit_time: datetime | None = None
+    entry_price: float | None = None
+    exit_price: float | None = None
+    stop_price: float | None = None
+    take_profit_price: float | None = None
+    watchlist_level: float | None = None
+    indicator_series: list[IndicatorSeries] = Field(default_factory=list)
+
+
 class FilterSummary(BaseModel):
     total_bars: int = 0
     matched_bars: int = 0
