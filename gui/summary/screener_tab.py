@@ -14,7 +14,7 @@ from nicegui import run, ui
 from pydantic import ValidationError
 
 from gui.components.plotly_chart import PlotlyChart
-from gui.studio.preset_state import SHARED_SCREENER_DRAFT
+from gui.studio.preset_state import SCREENER_DRAFT_STORE
 from gui.components.summary_charts import (
     build_screener_funnel_figure,
     build_screener_scatter_figure,
@@ -337,9 +337,9 @@ def build_screener_tab(
         except (ValueError, ValidationError) as exc:
             ui.notify(f"Cannot attach invalid spec: {exc}", type="negative")
             return
-        SHARED_SCREENER_DRAFT.set(spec)
+        token = SCREENER_DRAFT_STORE.put(spec)
         ui.notify("Attached screener spec to Preset Studio", type="positive")
-        ui.navigate.to("/studio/presets")
+        ui.navigate.to(f"/studio/presets?draft_id={token}")
 
     def open_load_json_dialog() -> None:
         with ui.dialog() as dlg, ui.card().classes("viewer-card w-[560px] max-w-full p-4"):
