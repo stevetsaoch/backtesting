@@ -44,12 +44,13 @@ class TestPyprojectCleanup(unittest.TestCase):
             "path",
             "polars",
             "sortedcontainers",
+            "streamlit",
             "watchdog",
         }
         for pkg in removed:
             self.assertNotIn(pkg, dep_names, f"Expected unused dep {pkg!r} to be removed")
 
-        kept = {"duckdb", "ib-async", "streamlit"}
+        kept = {"duckdb", "ib-async"}
         for pkg in kept:
             self.assertIn(pkg, dep_names, f"Expected active dep {pkg!r} to remain")
 

@@ -213,6 +213,96 @@ class MissionManager:
         resolved_preset = preset() if callable(preset) else preset
         return self._create_and_populate_run(resolved_preset)
 
+    def create_new_run(
+        self,
+        preset_spec: object,
+        mode: str = "full",
+        *,
+        max_symbols: int | None = None,
+        max_days: int | None = None,
+    ) -> tuple[UUID, dict[str, object]]:
+        """Explicitly create a fresh run for a v2 ``PresetSpec`` (never auto-resumes)."""
+        from preset.io import validate_preset_integrity
+        from preset.schemas import PresetSpec
+
+        if not isinstance(preset_spec, PresetSpec):
+            raise TypeError(
+                f"Expected PresetSpec, got {type(preset_spec).__name__}."
+            )
+        if mode not in {"quick", "full", "optimize"}:
+            raise ValueError(
+                f"Unsupported mode {mode!r}; expected 'quick', 'full', or 'optimize'."
+            )
+        validate_preset_integrity(preset_spec)
+
+        run_id = uuid4()
+        now = _local_now_naive()
+        eff_max_symbols = (
+            max_symbols
+            if max_symbols is not None
+            else (
+                preset_spec.walk_forward.quick_test.max_symbols
+                if mode == "quick"
+                else None
+            )
+        )
+        eff_max_days = (
+            max_days
+            if max_days is not None
+            else (
+                preset_spec.walk_forward.quick_test.max_days
+                if mode == "quick"
+                else None
+            )
+        )
+        run_record = RunRecord(
+            run_id=run_id,
+            preset_name=preset_spec.name,
+            params=self._params,
+            status="active",
+            oos_status="pending",
+            created_at=now,
+            updated_at=now,
+        )
+        self._store.create_run(run_record)
+        logger.info(
+            "Created explicit new run {} for preset '{}' (mode='{}', max_symbols={}, max_days={})",
+            run_id,
+            preset_spec.name,
+            mode,
+            eff_max_symbols,
+            eff_max_days,
+        )
+        return run_id, {
+            "mode": mode,
+            "preset_name": preset_spec.name,
+            "max_symbols": eff_max_symbols,
+            "max_days": eff_max_days,
+        }
+
+    def resume_run(self, run_id: UUID) -> RunRecord:
+        """Explicitly resume an active run by ID, failing fast if missing or finished."""
+        existing = self._store.get_run(run_id)
+        if existing is None:
+            raise ValueError(f"Run '{run_id}' not found in MissionStore.")
+        if existing.status != "active":
+            raise ValueError(
+                f"Run '{run_id}' is already finished with status='{existing.status}'."
+            )
+        recovered = self._store.reset_running_missions(existing.run_id)
+        if recovered:
+            logger.warning(
+                "Recovered {} stranded 'running' mission(s) to 'pending' for run {}",
+                recovered,
+                existing.run_id,
+            )
+        logger.info(
+            "Resuming explicit active run {} for preset '{}'",
+            existing.run_id,
+            existing.preset_name,
+        )
+        return existing
+
     def _create_and_populate_run(self, preset: Preset) -> UUID:
         now = _local_now_naive()
         run_id = uuid4()
