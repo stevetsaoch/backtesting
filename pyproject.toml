@@ -1,3 +1,7 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
 [project]
 name = "backtesting"
 version = "0.1.0"
@@ -18,11 +22,39 @@ dependencies = [
     "pyarrow>=24.0.0",
     "pydantic>=2.13.4",
     "requests>=2.34.2",
-    "streamlit>=1.60.0",
     "toml>=0.10.2",
     "tomli-w>=1.2.0",
     "nicegui>=4.2.0",
     "optuna>=4.0.0",
+]
+
+[project.scripts]
+backtest = "cli.main:main"
+
+[tool.hatch.build.targets.wheel]
+packages = [
+    "cli",
+    "engine",
+    "indicator",
+    "watchlist",
+    "trading_signal",
+    "candidate",
+    "preset",
+    "mission",
+    "optimization",
+    "oos",
+    "order",
+    "event",
+    "market_data",
+    "gui",
+    "protocols",
+    "actor",
+    "strategy",
+    "trading_rule",
+    "fee",
+    "position",
+    "mixin",
+    "analysis",
 ]
 
 [dependency-groups]
