@@ -26,6 +26,11 @@ from gui.studio.sandbox import (
     run_indicator_preview,
     run_signal_preview,
 )
+from gui.studio.signal_drawer import (
+    SignalWorkbench,
+    SignalWorkbenchCallbacks,
+    SignalWorkbenchContext,
+)
 from gui.studio.signals_page import (
     SIGNAL_TEMPLATE_SOURCE,
     register_signal_studio_page,
@@ -45,6 +50,9 @@ __all__ = [
     "SIGNAL_TEMPLATE_SOURCE",
     "SharedScreenerDraft",
     "SignalPreviewResult",
+    "SignalWorkbench",
+    "SignalWorkbenchCallbacks",
+    "SignalWorkbenchContext",
     "load_bars_from_parquet",
     "load_catalog_preview_bars",
     "register_indicator_studio_page",

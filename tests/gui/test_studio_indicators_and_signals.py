@@ -34,15 +34,25 @@ from gui.studio.indicator_drawer import (
     group_indicator_summaries,
     list_indicator_plugin_sources,
 )
-from gui.studio.signals_page import list_signal_plugin_sources
+from gui.studio.signal_drawer import (
+    SignalWorkbench,
+    SignalWorkbenchCallbacks,
+    SignalWorkbenchContext,
+    build_signal_binding_from_workbench,
+    filter_signal_summaries,
+    list_signal_plugin_sources,
+)
 from indicator.contract import unregister_indicator_plugin
 from indicator.plugins.registry import list_indicator_plugin_metadata
 from indicator.runtime import IndicatorBinding
 from indicator.validator import save_and_reload_indicator_module
 from trading_signal.contract import (
+    SignalBindingSpec,
+    list_signal_plugin_metadata,
     save_and_reload_signal_module,
     unregister_signal_plugin,
 )
+from trading_signal.plugins.registry import discover_signal_plugins
 
 
 def _seed_bars_parquet(directory: Path) -> Path:
@@ -412,6 +422,75 @@ class TestStudioSandboxAndPages(unittest.TestCase):
             context=IndicatorWorkbenchContext(active_bindings=active),
         )
         self.assertIsNotNone(wb)
+        self.assertEqual(captured, [])
+
+    def test_signal_workbench_multi_plugin_filtering_and_context_preview(self) -> None:
+        discover_signal_plugins()
+        summaries = list_signal_plugin_metadata()
+        exits = filter_signal_summaries(summaries, query="exit")
+        self.assertTrue(any(s.name == "stalled_high_exit" for s in exits))
+        entries = filter_signal_summaries(summaries, query="orb_breakout")
+        self.assertEqual([s.name for s in entries], ["orb_breakout_entry"])
+
+        sig_src = Path("trading_signal/plugins/intraday.py").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bars_df = load_bars_from_parquet(_seed_bars_parquet(Path(tmpdir)))
+
+            ctx = SignalWorkbenchContext(
+                indicator_bindings=(
+                    IndicatorBinding(id="session_high", plugin_name="session_high"),
+                    IndicatorBinding(id="session_low", plugin_name="session_low"),
+                ),
+            )
+            entry_res = run_signal_preview(
+                sig_src,
+                bars_df,
+                symbol="AAPL.SIM",
+                plugin_name="orb_breakout_entry",
+                indicator_bindings=ctx.indicator_bindings,
+                watchlist_spec=ctx.watchlist_spec,
+            )
+            self.assertTrue(entry_res.ok, entry_res.diagnostics)
+            self.assertEqual(entry_res.selected_plugin, "orb_breakout_entry")
+            self.assertIn("factor.clv", entry_res.trace_names)
+
+            exit_res = run_signal_preview(
+                sig_src,
+                bars_df,
+                symbol="AAPL.SIM",
+                plugin_name="stalled_high_exit",
+                indicator_bindings=ctx.indicator_bindings,
+                watchlist_spec=ctx.watchlist_spec,
+            )
+            self.assertTrue(exit_res.ok, exit_res.diagnostics)
+            self.assertEqual(exit_res.selected_plugin, "stalled_high_exit")
+            self.assertNotIn("factor.clv", exit_res.trace_names)
+
+            missing = run_signal_preview(
+                sig_src, bars_df, plugin_name="does_not_exist"
+            )
+            self.assertFalse(missing.ok)
+
+        sig_binding = build_signal_binding_from_workbench(
+            "orb_breakout_entry",
+            '{"min_clv": 0.25}',
+            alias="orb_main",
+            indicator_bindings={"session_high": "sh.value", "empty": ""},
+        )
+        self.assertEqual(sig_binding.id, "orb_main")
+        self.assertEqual(sig_binding.plugin_name, "orb_breakout_entry")
+        self.assertEqual(sig_binding.params, {"min_clv": 0.25})
+        self.assertEqual(sig_binding.indicator_bindings, {"session_high": "sh.value"})
+
+        with self.assertRaises(ValueError):
+            build_signal_binding_from_workbench("orb_breakout_entry", "[]")
+
+        captured: list[SignalBindingSpec] = []
+        swb = SignalWorkbench(
+            callbacks=SignalWorkbenchCallbacks(on_add_to_preset=captured.append),
+            context=ctx,
+        )
+        self.assertIsNotNone(swb)
         self.assertEqual(captured, [])
 
 
