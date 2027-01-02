@@ -32,6 +32,7 @@ from market_data.data.auditor.helpers import (
     parse_feed,
     parse_timeframe,
     scan_existing_month_files,
+    start_of_day_et_utc,
 )
 from market_data.data.repository import BarIndexRepository, SymbolAuditStateRepository
 from market_data.rate_limiter import AlpacaRateLimiter
@@ -262,7 +263,7 @@ class BarDataAuditor:
         now_utc = self._now_fn()
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
-        end_cap_utc = now_utc - datetime.timedelta(minutes=self._cfg.sip_delay_minutes)
+        end_cap_utc = start_of_day_et_utc(now_utc)
         current_ym = (now_utc.year, now_utc.month)
 
         result = SymbolAuditResult(symbol=symbol, timeframe=tf_str)
@@ -553,7 +554,7 @@ class BarDataAuditor:
         now_utc = self._now_fn()
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
-        end_cap_utc = now_utc - datetime.timedelta(minutes=self._cfg.sip_delay_minutes)
+        end_cap_utc = start_of_day_et_utc(now_utc)
 
         precomputed_months: dict[str, list[tuple[int, int]]] = {}
         try:
@@ -688,7 +689,7 @@ class BarDataAuditor:
         now_utc = self._now_fn()
         if now_utc.tzinfo is None:
             now_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
-        end_cap_utc = now_utc - datetime.timedelta(minutes=self._cfg.sip_delay_minutes)
+        end_cap_utc = start_of_day_et_utc(now_utc)
 
         total_months = sum(len(v) for v in normalized.values())
         logger.info(

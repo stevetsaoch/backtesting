@@ -7,6 +7,7 @@ import re
 import tempfile
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from alpaca.data.enums import Adjustment, DataFeed
@@ -72,6 +73,21 @@ def parse_asof(value: str | None) -> str | None:
         raise ValueError(
             f"Invalid asof value {value!r}; expected '-', 'YYYY-MM-DD', or 'none'."
         ) from exc
+
+
+MARKET_TZ = ZoneInfo("America/New_York")
+
+
+def start_of_day_et_utc(now_utc: datetime.datetime) -> datetime.datetime:
+    """Return ``00:00:00`` America/New_York for ``now_utc``'s ET date as UTC."""
+    if now_utc.tzinfo is None or now_utc.tzinfo.utcoffset(now_utc) is None:
+        aware_utc = now_utc.replace(tzinfo=datetime.timezone.utc)
+    else:
+        aware_utc = now_utc.astimezone(datetime.timezone.utc)
+    et_date = aware_utc.astimezone(MARKET_TZ).date()
+    return datetime.datetime(
+        et_date.year, et_date.month, et_date.day, tzinfo=MARKET_TZ
+    ).astimezone(datetime.timezone.utc)
 
 
 def month_bounds_utc(year: int, month: int) -> tuple[datetime.datetime, datetime.datetime]:

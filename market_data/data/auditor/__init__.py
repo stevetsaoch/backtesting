@@ -22,6 +22,7 @@ from market_data.data.auditor.helpers import (
     parse_feed,
     parse_timeframe,
     scan_existing_month_files,
+    start_of_day_et_utc,
 )
 from market_data.rate_limiter import AlpacaRateLimiter
 
@@ -46,4 +47,5 @@ __all__ = [
     "parse_timeframe",
     "run_data_audit",
     "scan_existing_month_files",
+    "start_of_day_et_utc",
 ]

@@ -18,6 +18,7 @@ from market_data.data.auditor import (
     month_bounds_utc,
     parse_asof,
     parse_timeframe,
+    start_of_day_et_utc,
 )
 from market_data.schemas import BarIndexRecord, SymbolAuditState
 from schemas import DataAuditConfig
@@ -779,7 +780,7 @@ class BarDataAuditorTest(unittest.TestCase):
             )
             bar_repo = _InMemoryBarIndexRepo()
             now = datetime.datetime(2026, 2, 10, 20, 0, tzinfo=datetime.timezone.utc)
-            end_cap = now - datetime.timedelta(minutes=20)
+            end_cap = start_of_day_et_utc(now)
             auditor = self._make_auditor(root, client, bar_repo, ["AAA"], now)
 
             res = auditor.audit_symbol("AAA", full_audit=True)
@@ -812,6 +813,55 @@ class BarDataAuditorTest(unittest.TestCase):
             self.assertTrue(
                 (pd.to_datetime(redownloaded_dec["timestamp"]) < pd.Timestamp("2026-01-01 00:00:00")).all()
             )
+
+    def test_start_of_day_et_utc_est_edt_and_midnight_boundaries(self) -> None:
+        # EST (UTC-5)
+        self.assertEqual(
+            start_of_day_et_utc(
+                datetime.datetime(2027, 1, 2, 16, 59, tzinfo=datetime.timezone.utc)
+            ),
+            datetime.datetime(2027, 1, 2, 5, 0, tzinfo=datetime.timezone.utc),
+        )
+        # Just before midnight ET (still 2027-01-01 in EST)
+        self.assertEqual(
+            start_of_day_et_utc(
+                datetime.datetime(2027, 1, 2, 4, 59, 59, tzinfo=datetime.timezone.utc)
+            ),
+            datetime.datetime(2027, 1, 1, 5, 0, tzinfo=datetime.timezone.utc),
+        )
+        # Exact midnight ET in EST
+        self.assertEqual(
+            start_of_day_et_utc(
+                datetime.datetime(2027, 1, 2, 5, 0, 0, tzinfo=datetime.timezone.utc)
+            ),
+            datetime.datetime(2027, 1, 2, 5, 0, tzinfo=datetime.timezone.utc),
+        )
+        # EDT (UTC-4)
+        self.assertEqual(
+            start_of_day_et_utc(
+                datetime.datetime(2027, 7, 2, 16, 59, tzinfo=datetime.timezone.utc)
+            ),
+            datetime.datetime(2027, 7, 2, 4, 0, tzinfo=datetime.timezone.utc),
+        )
+        # Just before midnight ET (still 2027-07-01 in EDT)
+        self.assertEqual(
+            start_of_day_et_utc(
+                datetime.datetime(2027, 7, 2, 3, 59, 59, tzinfo=datetime.timezone.utc)
+            ),
+            datetime.datetime(2027, 7, 1, 4, 0, tzinfo=datetime.timezone.utc),
+        )
+        # Exact midnight ET in EDT
+        self.assertEqual(
+            start_of_day_et_utc(
+                datetime.datetime(2027, 7, 2, 4, 0, 0, tzinfo=datetime.timezone.utc)
+            ),
+            datetime.datetime(2027, 7, 2, 4, 0, tzinfo=datetime.timezone.utc),
+        )
+        # Naive datetime is treated as UTC
+        self.assertEqual(
+            start_of_day_et_utc(datetime.datetime(2027, 1, 2, 16, 59)),
+            datetime.datetime(2027, 1, 2, 5, 0, tzinfo=datetime.timezone.utc),
+        )
 
 
 class AlpacaRateLimiterTest(unittest.TestCase):
