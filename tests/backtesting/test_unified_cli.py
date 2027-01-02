@@ -114,14 +114,11 @@ class TestUnifiedCLI(unittest.TestCase):
             self.assertIn("usage:", out.getvalue().lower())
 
     def test_default_command_routes_to_gui(self) -> None:
-        fake_gui = MagicMock()
-        fake_gui.main.return_value = 0
         import unittest.mock as mock
 
-        with mock.patch("cli.main.importlib.import_module", return_value=fake_gui) as m:
+        with mock.patch("cli.main._dispatch_gui", return_value=0) as mock_gui:
             self.assertEqual(main([]), 0)
-            m.assert_called_once_with("launch_gui")
-            fake_gui.main.assert_called_once()
+            mock_gui.assert_called_once()
 
 
 if __name__ == "__main__":

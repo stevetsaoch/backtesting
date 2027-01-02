@@ -29,8 +29,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     gui_parser = sub.add_parser("gui", help="Launch the NiceGUI web workbench.")
-    gui_parser.add_argument("--host", default=None, help="Bind host override.")
-    gui_parser.add_argument("--port", type=int, default=None, help="Bind port override.")
+    gui_parser.add_argument("--catalog", default=None, help="Nautilus catalog path.")
+    gui_parser.add_argument("--events-dir", default=None, help="Run events root dir.")
+    gui_parser.add_argument("--summary-dir", default=None, help="Summary Parquet dir.")
+    gui_parser.add_argument("--raw-data-dir", default=None, help="Raw data Parquet dir.")
+    gui_parser.add_argument("--host", default="127.0.0.1", help="Bind host.")
+    gui_parser.add_argument("--port", type=int, default=8080, help="Bind port.")
 
     run_parser = sub.add_parser(
         "run", help="Validate or execute a v2 TOML PresetSpec."
@@ -143,23 +147,28 @@ def _dispatch_run(args: argparse.Namespace) -> int:
 
 
 def _dispatch_gui(args: argparse.Namespace) -> int:
-    mod = importlib.import_module("launch_gui")
-    entry = getattr(mod, "main", None)
-    if not callable(entry):
-        print("Error: launch_gui.main() is not callable.", file=sys.stderr)
-        return 1
-    forwarded: list[str] = []
-    if args.host is not None:
-        forwarded.extend(["--host", str(args.host)])
-    if args.port is not None:
-        forwarded.extend(["--port", str(args.port)])
-    prev_argv = sys.argv
-    sys.argv = ["backtest gui", *forwarded]
-    try:
-        result = entry()
-        return int(result) if isinstance(result, int) else 0
-    finally:
-        sys.argv = prev_argv
+    from nicegui import ui
+
+    from gui.app import build_ui
+    from gui.settings import load_settings
+
+    settings = load_settings(
+        catalog_override=cast(str | None, args.catalog),
+        events_dir_override=cast(str | None, args.events_dir),
+        summary_dir_override=cast(str | None, args.summary_dir),
+        raw_data_dir_override=cast(str | None, args.raw_data_dir),
+    )
+    settings.host = cast(str, args.host)
+    settings.port = cast(int, args.port)
+    build_ui(settings)
+    ui.run(
+        host=settings.host,
+        port=settings.port,
+        title="Nautilus Plotly Viewer",
+        reload=False,
+        show=False,
+    )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
