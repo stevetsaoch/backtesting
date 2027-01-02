@@ -8,11 +8,16 @@ import unittest
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from gui.components.plotly_chart import BG_COLOR
 from gui.studio import (
+    CatalogPreviewRequest,
     INDICATOR_TEMPLATE_SOURCE,
     SIGNAL_TEMPLATE_SOURCE,
     load_bars_from_parquet,
+    load_catalog_preview_bars,
     register_indicator_studio_page,
     register_signal_studio_page,
     run_indicator_preview,
@@ -21,6 +26,7 @@ from gui.studio import (
 from gui.studio.indicators_page import list_indicator_plugin_sources
 from gui.studio.signals_page import list_signal_plugin_sources
 from indicator.contract import unregister_indicator_plugin
+from indicator.runtime import IndicatorBinding
 from indicator.validator import save_and_reload_indicator_module
 from trading_signal.contract import (
     save_and_reload_signal_module,
@@ -177,6 +183,161 @@ class TestStudioSandboxAndPages(unittest.TestCase):
             # Page registration helpers succeed without Postgres
             register_indicator_studio_page(plugins_dir=d)
             register_signal_studio_page(plugins_dir=d)
+
+    def test_multi_plugin_selection_and_composite_dag_preview(self) -> None:
+        intraday_src = Path("indicator/plugins/intraday.py").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bars_df = load_bars_from_parquet(_seed_bars_parquet(Path(tmpdir)))
+
+            # 1) Selecting "session_high" from multi-plugin file previews session_high
+            sh_res = run_indicator_preview(
+                intraday_src,
+                bars_df,
+                symbol="AAPL.SIM",
+                plugin_name="session_high",
+            )
+            self.assertTrue(sh_res.ok, sh_res.diagnostics)
+            self.assertEqual(sh_res.selected_plugin, "session_high")
+            self.assertIn("session_high.value", sh_res.trace_names)
+            self.assertNotIn("intraday_atr.value", sh_res.trace_names)
+            self.assertEqual(sh_res.non_null_counts.get("value"), 10)
+            self.assertIsNotNone(sh_res.latest_values.get("value"))
+            self.assertEqual(
+                sh_res.figure_dict["layout"]["paper_bgcolor"], BG_COLOR
+            )
+
+            # 2) Composite indicator session_amplitude with upstream IndicatorBindings
+            amp_res = run_indicator_preview(
+                intraday_src,
+                bars_df,
+                symbol="AAPL.SIM",
+                plugin_name="session_amplitude",
+                upstream_bindings=(
+                    IndicatorBinding(id="so", plugin_name="session_open"),
+                    IndicatorBinding(id="sh", plugin_name="session_high"),
+                    IndicatorBinding(id="sl", plugin_name="session_low"),
+                ),
+                input_bindings={
+                    "session_open": "so.value",
+                    "session_high": "sh.value",
+                    "session_low": "sl.value",
+                },
+            )
+            self.assertTrue(amp_res.ok, amp_res.diagnostics)
+            self.assertEqual(amp_res.selected_plugin, "session_amplitude")
+            self.assertIn("session_amplitude.value", amp_res.trace_names)
+            self.assertEqual(amp_res.non_null_counts.get("value"), 10)
+            self.assertGreater(amp_res.latest_values["value"] or 0.0, 0.0)
+
+            # Unknown plugin_name returns structured error
+            missing = run_indicator_preview(
+                intraday_src, bars_df, plugin_name="no_such_plugin"
+            )
+            self.assertFalse(missing.ok)
+            self.assertTrue(len(missing.diagnostics) >= 1)
+
+    def test_signal_preview_orb_breakout_with_indicator_bindings(self) -> None:
+        sig_src = Path("trading_signal/plugins/intraday.py").read_text(encoding="utf-8")
+        # Rising bars where close exceeds a fast SMA reference level
+        start = datetime.datetime(2026, 1, 5, 14, 30, tzinfo=datetime.timezone.utc)
+        rows = [
+            {
+                "timestamp": start + datetime.timedelta(minutes=i),
+                "open": 100.0 + i * 0.8,
+                "high": 100.5 + i * 0.8,
+                "low": 99.9 + i * 0.8,
+                "close": 100.4 + i * 0.8,
+                "volume": 1000.0,
+            }
+            for i in range(10)
+        ]
+        bars_df = pd.DataFrame(rows)
+
+        res = run_signal_preview(
+            sig_src,
+            bars_df,
+            symbol="AAPL.SIM",
+            plugin_name="orb_breakout_entry",
+            params_override={
+                "session_high_key": "ref_high.value",
+                "session_low_key": "session_low.value",
+                "min_clv": 0.0,
+            },
+            indicator_bindings=(
+                IndicatorBinding(
+                    id="ref_high", plugin_name="sma", params={"period": 3}
+                ),
+                IndicatorBinding(id="session_low", plugin_name="session_low"),
+            ),
+        )
+        self.assertTrue(res.ok, res.diagnostics)
+        self.assertEqual(res.selected_plugin, "orb_breakout_entry")
+        self.assertGreater(res.entry_count, 0)
+        self.assertIn("Entry", res.trace_names)
+        self.assertEqual(res.figure_dict["layout"]["paper_bgcolor"], BG_COLOR)
+
+    def test_load_catalog_preview_bars_rth_and_eth(self) -> None:
+        def _enc(vals: list[float], *, signed: bool) -> pa.Array:
+            return pa.array(
+                [int(round(v * 1e16)).to_bytes(16, "little", signed=signed) for v in vals],
+                type=pa.binary(16),
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            catalog = Path(tmpdir)
+            bar_type = "AAPL.SIM-1-MINUTE-LAST-EXTERNAL"
+            bar_dir = catalog / "data" / "bar" / bar_type
+            bar_dir.mkdir(parents=True)
+            # 08:30 ET (pre-market, 13:30 UTC) and 09:35 ET (RTH, 14:35 UTC)
+            dts = [
+                datetime.datetime(2026, 1, 5, 13, 30, tzinfo=datetime.timezone.utc),
+                datetime.datetime(2026, 1, 5, 14, 35, tzinfo=datetime.timezone.utc),
+            ]
+            ts_ns = [int(dt.timestamp() * 1_000_000_000) for dt in dts]
+            table = pa.table(
+                {
+                    "open": _enc([100.0, 101.0], signed=True),
+                    "high": _enc([100.5, 101.5], signed=True),
+                    "low": _enc([99.5, 100.5], signed=True),
+                    "close": _enc([100.2, 101.2], signed=True),
+                    "volume": _enc([500.0, 800.0], signed=False),
+                    "ts_event": pa.array(ts_ns, type=pa.uint64()),
+                    "ts_init": pa.array(ts_ns, type=pa.uint64()),
+                }
+            )
+            pq.write_table(
+                table,
+                bar_dir / "2026-01-05T13-30-00_2026-01-05T14-35-00.parquet",
+            )
+
+            eth_df = load_catalog_preview_bars(
+                CatalogPreviewRequest(
+                    catalog_path=catalog,
+                    bar_type_str=bar_type,
+                    start_date="2026-01-05",
+                    end_date="2026-01-05",
+                    session="eth",
+                )
+            )
+            rth_df = load_catalog_preview_bars(
+                CatalogPreviewRequest(
+                    catalog_path=catalog,
+                    bar_type_str=bar_type,
+                    start_date="2026-01-05",
+                    end_date="2026-01-05",
+                    session="rth",
+                )
+            )
+            self.assertEqual(len(eth_df), 2)
+            self.assertEqual(len(rth_df), 1)
+
+            with self.assertRaises(ValueError):
+                load_catalog_preview_bars(
+                    CatalogPreviewRequest(
+                        catalog_path=catalog,
+                        bar_type_str="MISSING.SIM-1-MINUTE-LAST-EXTERNAL",
+                    )
+                )
 
 
 if __name__ == "__main__":

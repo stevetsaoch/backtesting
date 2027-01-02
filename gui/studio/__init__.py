@@ -11,9 +11,11 @@ from gui.studio.preset_state import (
 )
 from gui.studio.presets_page import register_preset_studio_page
 from gui.studio.sandbox import (
+    CatalogPreviewRequest,
     IndicatorPreviewResult,
     SignalPreviewResult,
     load_bars_from_parquet,
+    load_catalog_preview_bars,
     run_indicator_preview,
     run_signal_preview,
 )
@@ -23,6 +25,7 @@ from gui.studio.signals_page import (
 )
 
 __all__ = [
+    "CatalogPreviewRequest",
     "INDICATOR_TEMPLATE_SOURCE",
     "IndicatorPreviewResult",
     "PresetStudioState",
@@ -31,6 +34,7 @@ __all__ = [
     "SharedScreenerDraft",
     "SignalPreviewResult",
     "load_bars_from_parquet",
+    "load_catalog_preview_bars",
     "register_indicator_studio_page",
     "register_preset_studio_page",
     "register_signal_studio_page",

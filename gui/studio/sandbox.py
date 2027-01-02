@@ -8,7 +8,7 @@ import types
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -18,11 +18,16 @@ from nautilus_trader.model.objects import Price, Quantity
 from plotly.subplots import make_subplots
 from pydantic import BaseModel, ConfigDict, Field
 
+from gui.bar_loader import filter_session_df, load_bars_df
+from gui.components.plotly_chart import BG_COLOR
+from gui.discovery import list_bar_types
 from indicator.contract import (
     IndicatorPlugin,
     IndicatorValue,
     _INDICATOR_PLUGINS,  # pyright: ignore[reportPrivateUsage]
+    _INDICATOR_REGISTRY_LOCK,  # pyright: ignore[reportPrivateUsage]
 )
+from indicator.plugins.registry import get_indicator_plugin
 from indicator.runtime import IndicatorBinding, IndicatorRuntimeHub, IndicatorView
 from indicator.validator import PluginDiagnostic, validate_indicator_source
 from trading_signal.contract import (
@@ -31,10 +36,23 @@ from trading_signal.contract import (
     SignalContext,
     SignalPlugin,
     _SIGNAL_PLUGINS,  # pyright: ignore[reportPrivateUsage]
+    _SIGNAL_REGISTRY_LOCK,  # pyright: ignore[reportPrivateUsage]
     validate_signal_source,
 )
 from watchlist.engine import WatchlistEngine, WatchlistSnapshotView
 from watchlist.schemas import WatchlistSpec
+
+
+class CatalogPreviewRequest(BaseModel):
+    """Validated request for loading single-symbol catalog bars for Studio preview."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    catalog_path: Path
+    bar_type_str: str = Field(min_length=1)
+    start_date: str | None = None
+    end_date: str | None = None
+    session: Literal["rth", "eth"] = "rth"
 
 
 class IndicatorPreviewResult(BaseModel):
@@ -44,8 +62,11 @@ class IndicatorPreviewResult(BaseModel):
 
     ok: bool
     plugin_names: tuple[str, ...] = ()
+    selected_plugin: str = ""
     trace_names: tuple[str, ...] = ()
     bar_count: int = Field(default=0, ge=0)
+    non_null_counts: dict[str, int] = Field(default_factory=dict)
+    latest_values: dict[str, float | None] = Field(default_factory=dict)
     figure_dict: dict[str, Any] = Field(default_factory=dict)
     diagnostics: tuple[PluginDiagnostic, ...] = ()
 
@@ -57,12 +78,32 @@ class SignalPreviewResult(BaseModel):
 
     ok: bool
     plugin_names: tuple[str, ...] = ()
+    selected_plugin: str = ""
     entry_count: int = Field(default=0, ge=0)
     exit_count: int = Field(default=0, ge=0)
     trace_names: tuple[str, ...] = ()
     bar_count: int = Field(default=0, ge=0)
     figure_dict: dict[str, Any] = Field(default_factory=dict)
     diagnostics: tuple[PluginDiagnostic, ...] = ()
+
+
+def load_catalog_preview_bars(request: CatalogPreviewRequest) -> pd.DataFrame:
+    """Load bars from a local Nautilus Parquet catalog without PostgreSQL."""
+    available = {ref.bar_type_str for ref in list_bar_types(request.catalog_path)}
+    if request.bar_type_str not in available:
+        raise ValueError(
+            f"Bar type {request.bar_type_str!r} not found in catalog {request.catalog_path}."
+        )
+    df = load_bars_df(
+        request.catalog_path,
+        request.bar_type_str,
+        start=request.start_date,
+        end=request.end_date,
+        session=None,
+    )
+    if df.empty:
+        return df
+    return filter_session_df(df, request.session)
 
 
 def load_bars_from_parquet(
@@ -168,6 +209,8 @@ def _base_candlestick_fig(
     )
     fig.update_layout(
         template="plotly_dark",
+        paper_bgcolor=BG_COLOR,
+        plot_bgcolor=BG_COLOR,
         xaxis_rangeslider_visible=False,
         margin=dict(l=40, r=20, t=30, b=30),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
@@ -187,9 +230,12 @@ def run_indicator_preview(
     bars_df: pd.DataFrame,
     *,
     symbol: str = "AAPL.SIM",
+    plugin_name: str | None = None,
     params_override: Mapping[str, object] | None = None,
     market_tz: str = "America/New_York",
     upstream_values: Mapping[str, float] | None = None,
+    upstream_bindings: Sequence[IndicatorBinding] = (),
+    input_bindings: Mapping[str, str] | None = None,
 ) -> IndicatorPreviewResult:
     """Validate and preview an indicator plugin source on local OHLCV bars."""
     report = validate_indicator_source(source, filename="<studio_indicator>")
@@ -198,39 +244,101 @@ def run_indicator_preview(
             ok=False,
             diagnostics=report.diagnostics,
         )
+
+    selected_name = plugin_name if plugin_name is not None else report.plugin_names[0]
+    if selected_name not in report.plugin_names:
+        return IndicatorPreviewResult(
+            ok=False,
+            plugin_names=report.plugin_names,
+            diagnostics=(
+                PluginDiagnostic(
+                    level="error",
+                    message=(
+                        f"Plugin {selected_name!r} not found in source. "
+                        f"Available: {list(report.plugin_names)}"
+                    ),
+                ),
+            ),
+        )
+
     if bars_df.empty:
         return IndicatorPreviewResult(
             ok=True,
             plugin_names=report.plugin_names,
+            selected_plugin=selected_name,
             bar_count=0,
             figure_dict=go.Figure().to_dict(),
         )
 
     tz = ZoneInfo(market_tz)
-    snapshot = dict(_INDICATOR_PLUGINS)
     loaded: dict[str, IndicatorPlugin[Any]] = {}
-    try:
-        _INDICATOR_PLUGINS.clear()
-        mod = types.ModuleType("_studio_indicator_preview")
-        exec(compile(source, "<studio_indicator>", "exec"), mod.__dict__)  # noqa: S102
-        loaded = dict(_INDICATOR_PLUGINS)
-    finally:
-        _INDICATOR_PLUGINS.clear()
-        _INDICATOR_PLUGINS.update(snapshot)
+    with _INDICATOR_REGISTRY_LOCK:
+        snapshot = dict(_INDICATOR_PLUGINS)
+        try:
+            _INDICATOR_PLUGINS.clear()
+            mod = types.ModuleType("_studio_indicator_preview")
+            exec(compile(source, "<studio_indicator>", "exec"), mod.__dict__)  # noqa: S102
+            loaded = dict(_INDICATOR_PLUGINS)
+        finally:
+            _INDICATOR_PLUGINS.clear()
+            _INDICATOR_PLUGINS.update(snapshot)
 
-    plugin = loaded[report.plugin_names[0]]
+    plugin = loaded[selected_name]
     params = plugin.params_model.model_validate(dict(params_override or {}))
     outputs = plugin.outputs_for(params)
     has_sub = any(out.pane == "sub" for out in outputs)
     timestamps, bars = _df_to_bars(bars_df, symbol)
-    state = plugin.create_state(params, tz)
 
     series_by_out: dict[str, list[float | None]] = {out.name: [] for out in outputs}
-    upstream = dict(upstream_values or {})
-    for bar in bars:
-        res = state.on_event(bar, upstream)
-        for out in outputs:
-            series_by_out[out.name].append(_float_or_none(res.get(out.name)))
+    use_hub = bool(upstream_bindings or input_bindings) or not plugin.upstream_slots
+    if use_hub:
+        def _lookup(name: str) -> IndicatorPlugin[Any]:
+            if name in loaded:
+                return loaded[name]
+            return get_indicator_plugin(name)
+
+        try:
+            target_binding = IndicatorBinding(
+                id=selected_name,
+                plugin_name=selected_name,
+                params=dict(params_override or {}),
+                input_bindings=dict(input_bindings or {}),
+            )
+            hub = IndicatorRuntimeHub(
+                (*upstream_bindings, target_binding),
+                market_tz=tz,
+                plugin_lookup=_lookup,
+            )
+        except (KeyError, ValueError) as exc:
+            return IndicatorPreviewResult(
+                ok=False,
+                plugin_names=report.plugin_names,
+                selected_plugin=selected_name,
+                diagnostics=(
+                    PluginDiagnostic(level="error", message=str(exc)),
+                ),
+            )
+        for bar in bars:
+            view = hub.on_event(symbol, bar)
+            for out in outputs:
+                series_by_out[out.name].append(
+                    _float_or_none(view.get(f"{selected_name}.{out.name}"))
+                )
+    else:
+        state = plugin.create_state(params, tz)
+        upstream = dict(upstream_values or {})
+        for bar in bars:
+            res = state.on_event(bar, upstream)
+            for out in outputs:
+                series_by_out[out.name].append(_float_or_none(res.get(out.name)))
+
+    non_null_counts: dict[str, int] = {}
+    latest_values: dict[str, float | None] = {}
+    for out in outputs:
+        vals = series_by_out[out.name]
+        finite_vals = [v for v in vals if v is not None]
+        non_null_counts[out.name] = len(finite_vals)
+        latest_values[out.name] = finite_vals[-1] if finite_vals else None
 
     fig = _base_candlestick_fig(bars_df, timestamps, symbol, has_sub_pane=has_sub)
     trace_names: list[str] = [symbol]
@@ -253,8 +361,11 @@ def run_indicator_preview(
     return IndicatorPreviewResult(
         ok=True,
         plugin_names=report.plugin_names,
+        selected_plugin=selected_name,
         trace_names=tuple(trace_names),
         bar_count=len(bars),
+        non_null_counts=non_null_counts,
+        latest_values=latest_values,
         figure_dict=fig.to_dict(),
         diagnostics=report.diagnostics,
     )
@@ -265,6 +376,7 @@ def run_signal_preview(
     bars_df: pd.DataFrame,
     *,
     symbol: str = "AAPL.SIM",
+    plugin_name: str | None = None,
     params_override: Mapping[str, object] | None = None,
     market_tz: str = "America/New_York",
     indicator_bindings: Sequence[IndicatorBinding] = (),
@@ -274,27 +386,46 @@ def run_signal_preview(
     report = validate_signal_source(source, filename="<studio_signal>")
     if not report.ok:
         return SignalPreviewResult(ok=False, diagnostics=report.diagnostics)
+
+    selected_name = plugin_name if plugin_name is not None else report.plugin_names[0]
+    if selected_name not in report.plugin_names:
+        return SignalPreviewResult(
+            ok=False,
+            plugin_names=report.plugin_names,
+            diagnostics=(
+                PluginDiagnostic(
+                    level="error",
+                    message=(
+                        f"Signal {selected_name!r} not found in source. "
+                        f"Available: {list(report.plugin_names)}"
+                    ),
+                ),
+            ),
+        )
+
     if bars_df.empty:
         return SignalPreviewResult(
             ok=True,
             plugin_names=report.plugin_names,
+            selected_plugin=selected_name,
             bar_count=0,
             figure_dict=go.Figure().to_dict(),
         )
 
     tz = ZoneInfo(market_tz)
-    snapshot = dict(_SIGNAL_PLUGINS)
     loaded: dict[str, SignalPlugin[Any]] = {}
-    try:
-        _SIGNAL_PLUGINS.clear()
-        mod = types.ModuleType("_studio_signal_preview")
-        exec(compile(source, "<studio_signal>", "exec"), mod.__dict__)  # noqa: S102
-        loaded = dict(_SIGNAL_PLUGINS)
-    finally:
-        _SIGNAL_PLUGINS.clear()
-        _SIGNAL_PLUGINS.update(snapshot)
+    with _SIGNAL_REGISTRY_LOCK:
+        snapshot = dict(_SIGNAL_PLUGINS)
+        try:
+            _SIGNAL_PLUGINS.clear()
+            mod = types.ModuleType("_studio_signal_preview")
+            exec(compile(source, "<studio_signal>", "exec"), mod.__dict__)  # noqa: S102
+            loaded = dict(_SIGNAL_PLUGINS)
+        finally:
+            _SIGNAL_PLUGINS.clear()
+            _SIGNAL_PLUGINS.update(snapshot)
 
-    plugin = loaded[report.plugin_names[0]]
+    plugin = loaded[selected_name]
     params = plugin.params_model.model_validate(dict(params_override or {}))
     state = plugin.create_state(params)
     hub = (
@@ -446,6 +577,7 @@ def run_signal_preview(
     return SignalPreviewResult(
         ok=True,
         plugin_names=report.plugin_names,
+        selected_plugin=selected_name,
         entry_count=len(entry_x),
         exit_count=len(exit_x),
         trace_names=tuple(trace_names),
@@ -456,9 +588,11 @@ def run_signal_preview(
 
 
 __all__ = [
+    "CatalogPreviewRequest",
     "IndicatorPreviewResult",
     "SignalPreviewResult",
     "load_bars_from_parquet",
+    "load_catalog_preview_bars",
     "run_indicator_preview",
     "run_signal_preview",
 ]
