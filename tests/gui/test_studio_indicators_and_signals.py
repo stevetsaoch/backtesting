@@ -23,9 +23,20 @@ from gui.studio import (
     run_indicator_preview,
     run_signal_preview,
 )
-from gui.studio.indicators_page import list_indicator_plugin_sources
+from gui.studio.indicator_drawer import (
+    COMPOSITE_INDICATOR_TEMPLATE_SOURCE,
+    INDICATOR_FIELD_TEMPLATE_SOURCE,
+    IndicatorWorkbench,
+    IndicatorWorkbenchCallbacks,
+    IndicatorWorkbenchContext,
+    available_upstream_output_refs,
+    build_binding_from_workbench,
+    group_indicator_summaries,
+    list_indicator_plugin_sources,
+)
 from gui.studio.signals_page import list_signal_plugin_sources
 from indicator.contract import unregister_indicator_plugin
+from indicator.plugins.registry import list_indicator_plugin_metadata
 from indicator.runtime import IndicatorBinding
 from indicator.validator import save_and_reload_indicator_module
 from trading_signal.contract import (
@@ -338,6 +349,70 @@ class TestStudioSandboxAndPages(unittest.TestCase):
                         bar_type_str="MISSING.SIM-1-MINUTE-LAST-EXTERNAL",
                     )
                 )
+
+    def test_indicator_workbench_templates_grouping_and_binding(self) -> None:
+        summaries = list_indicator_plugin_metadata()
+        grouped = group_indicator_summaries(summaries)
+        self.assertTrue(len(grouped["builtins"]) >= 7)
+        self.assertTrue(any(s.name == "bollinger_bands" for s in grouped["builtins"]))
+        self.assertTrue(any(s.name == "session_open" for s in grouped["fields"]))
+        self.assertTrue(any(s.name == "session_amplitude" for s in grouped["composites"]))
+
+        filtered = group_indicator_summaries(summaries, query="amplitude")
+        self.assertEqual([s.name for s in filtered["composites"]], ["session_amplitude"])
+        self.assertEqual(filtered["builtins"], ())
+
+        # Leaf and composite starter templates both validate and preview cleanly
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bars_df = load_bars_from_parquet(_seed_bars_parquet(Path(tmpdir)))
+            leaf_res = run_indicator_preview(
+                INDICATOR_FIELD_TEMPLATE_SOURCE, bars_df, symbol="AAPL.SIM"
+            )
+            self.assertTrue(leaf_res.ok, leaf_res.diagnostics)
+            self.assertEqual(leaf_res.selected_plugin, "custom_indicator")
+
+            comp_res = run_indicator_preview(
+                COMPOSITE_INDICATOR_TEMPLATE_SOURCE,
+                bars_df,
+                symbol="AAPL.SIM",
+                upstream_bindings=(IndicatorBinding(id="base_sma", plugin_name="sma", params={"period": 2}),),
+                input_bindings={"base": "base_sma.value"},
+            )
+            self.assertTrue(comp_res.ok, comp_res.diagnostics)
+            self.assertEqual(comp_res.selected_plugin, "custom_composite")
+            self.assertGreater(comp_res.non_null_counts.get("value", 0), 0)
+
+        # Upstream output refs & binding builder
+        active = (
+            IndicatorBinding(id="so", plugin_name="session_open"),
+            IndicatorBinding(id="sma20", plugin_name="sma", params={"period": 20}),
+        )
+        refs = available_upstream_output_refs(active)
+        self.assertIn("so.value", refs)
+        self.assertIn("sma20.value", refs)
+
+        binding = build_binding_from_workbench(
+            "custom_composite",
+            '{"scale": 2.0}',
+            {"base": "sma20.value", "empty": ""},
+            alias="spread_2x",
+        )
+        self.assertEqual(binding.id, "spread_2x")
+        self.assertEqual(binding.plugin_name, "custom_composite")
+        self.assertEqual(binding.params, {"scale": 2.0})
+        self.assertEqual(binding.input_bindings, {"base": "sma20.value"})
+
+        with self.assertRaises(ValueError):
+            build_binding_from_workbench("sma", "[]")
+
+        # Workbench construction with callbacks and context
+        captured: list[IndicatorBinding] = []
+        wb = IndicatorWorkbench(
+            callbacks=IndicatorWorkbenchCallbacks(on_add_to_preset=captured.append),
+            context=IndicatorWorkbenchContext(active_bindings=active),
+        )
+        self.assertIsNotNone(wb)
+        self.assertEqual(captured, [])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,12 @@
 """NiceGUI Strategy Studio pages and Postgres-free preview sandbox."""
 
+from gui.studio.indicator_drawer import (
+    COMPOSITE_INDICATOR_TEMPLATE_SOURCE,
+    INDICATOR_FIELD_TEMPLATE_SOURCE,
+    IndicatorWorkbench,
+    IndicatorWorkbenchCallbacks,
+    IndicatorWorkbenchContext,
+)
 from gui.studio.indicators_page import (
     INDICATOR_TEMPLATE_SOURCE,
     register_indicator_studio_page,
@@ -25,9 +32,14 @@ from gui.studio.signals_page import (
 )
 
 __all__ = [
+    "COMPOSITE_INDICATOR_TEMPLATE_SOURCE",
     "CatalogPreviewRequest",
+    "INDICATOR_FIELD_TEMPLATE_SOURCE",
     "INDICATOR_TEMPLATE_SOURCE",
     "IndicatorPreviewResult",
+    "IndicatorWorkbench",
+    "IndicatorWorkbenchCallbacks",
+    "IndicatorWorkbenchContext",
     "PresetStudioState",
     "SHARED_SCREENER_DRAFT",
     "SIGNAL_TEMPLATE_SOURCE",
