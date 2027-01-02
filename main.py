@@ -1,15 +1,18 @@
-"""CLI entrypoint for running backtesting missions backed by market_data Postgres & Nautilus catalog.
+"""CLI entrypoint for unified ``backtest`` subcommands and legacy walk-forward runs.
 
-Data ingestion, auditing, and catalog transformation live in:
-  - python startup.py
-  - python audit_data.py
-  - python transform_data.py
+Unified subcommands (delegated to ``cli.main``):
+  - python main.py gui [options]
+  - python main.py run --preset <name> (--validate-only | --new-run | --resume <id>) [options]
+  - python main.py data <startup|audit|transform|summary|repair> [options]
+
+Legacy flat flags (e.g. ``python main.py --preset <name> --new-run``) remain supported.
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime
+import sys
 from pathlib import Path
 from typing import Literal
 from uuid import UUID
@@ -28,7 +31,14 @@ DEFAULT_PRESETS_DIR = PROJECT_ROOT / "preset" / "presets"
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build and run NautilusTrader backtesting missions using market_data providers."
+        description="Build and run NautilusTrader backtesting missions using market_data providers.",
+        epilog=(
+            "Unified subcommands (also available via `backtest` or `python -m cli`):\n"
+            "  python main.py gui [options]\n"
+            "  python main.py run --preset <name> (--validate-only | --new-run | --resume <id>) [options]\n"
+            "  python main.py data <startup|audit|transform|summary|repair> [options]"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--preset",
@@ -555,9 +565,18 @@ def run_backtest(args: argparse.Namespace) -> None:
         pool.close()
 
 
+_UNIFIED_SUBCOMMANDS = frozenset({"gui", "run", "data"})
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] in _UNIFIED_SUBCOMMANDS:
+        from cli.main import main as unified_main
+
+        return unified_main(raw_argv)
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     run_backtest(args)
     return 0
 

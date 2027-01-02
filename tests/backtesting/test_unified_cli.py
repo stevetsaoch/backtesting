@@ -120,6 +120,23 @@ class TestUnifiedCLI(unittest.TestCase):
             self.assertEqual(main([]), 0)
             mock_gui.assert_called_once()
 
+    def test_root_main_delegates_unified_subcommands(self) -> None:
+        import main as root_main
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = root_main.main(
+                ["run", "--preset", "consolidation_and_breakout_example", "--validate-only"]
+            )
+        self.assertEqual(code, 0)
+        self.assertIn("OK:", out.getvalue())
+
+        data_out = io.StringIO()
+        with redirect_stdout(data_out):
+            data_code = root_main.main(["data", "startup", "--help"])
+        self.assertEqual(data_code, 0)
+        self.assertIn("usage:", data_out.getvalue().lower())
+
 
 if __name__ == "__main__":
     unittest.main()
