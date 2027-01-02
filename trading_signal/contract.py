@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import datetime
 import importlib.util
+import inspect
 import os
 import tempfile
+import threading
 import types
 from dataclasses import dataclass
 from decimal import Decimal
@@ -141,7 +143,22 @@ class SignalPlugin(Protocol[P]):
     def create_state(self, params: P) -> SignalState: ...
 
 
+class SignalPluginSummary(BaseModel):
+    """Read-only metadata descriptor for a registered ``SignalPlugin``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str
+    description: str
+    role: SignalRole
+    source_path: str | None = None
+    required_indicators: tuple[str, ...] = ()
+    factor_names: tuple[str, ...] = ()
+    params_schema: dict[str, Any] = Field(default_factory=dict)
+
+
 _SIGNAL_PLUGINS: dict[str, SignalPlugin[Any]] = {}
+_SIGNAL_REGISTRY_LOCK = threading.RLock()
 TSignal = TypeVar("TSignal", bound=SignalPlugin[Any])
 
 
@@ -152,9 +169,12 @@ def register_signal_plugin(plugin: SignalPlugin[Any]) -> SignalPlugin[Any]:
         raise ValueError(
             f"Signal plugin name {plugin.name!r} must be non-empty without outer whitespace."
         )
-    if name in _SIGNAL_PLUGINS:
-        raise ValueError(f"Duplicate signal plugin name {name!r} is already registered.")
-    _SIGNAL_PLUGINS[name] = plugin
+    with _SIGNAL_REGISTRY_LOCK:
+        if name in _SIGNAL_PLUGINS:
+            raise ValueError(
+                f"Duplicate signal plugin name {name!r} is already registered."
+            )
+        _SIGNAL_PLUGINS[name] = plugin
     return plugin
 
 
@@ -179,7 +199,33 @@ def register_signal(
 
 def unregister_signal_plugin(name: str) -> None:
     """Remove a registered signal plugin by name if present."""
-    _SIGNAL_PLUGINS.pop(name, None)
+    with _SIGNAL_REGISTRY_LOCK:
+        _SIGNAL_PLUGINS.pop(name, None)
+
+
+def list_signal_plugin_metadata() -> tuple[SignalPluginSummary, ...]:
+    """Return read-only metadata descriptors for all currently registered signals."""
+    with _SIGNAL_REGISTRY_LOCK:
+        plugins = tuple(_SIGNAL_PLUGINS[name] for name in sorted(_SIGNAL_PLUGINS))
+    summaries: list[SignalPluginSummary] = []
+    for plugin in plugins:
+        source_path: str | None = None
+        try:
+            source_path = inspect.getsourcefile(type(plugin))
+        except (OSError, TypeError):
+            source_path = None
+        summaries.append(
+            SignalPluginSummary(
+                name=plugin.name,
+                description=plugin.description,
+                role=plugin.role,
+                source_path=source_path,
+                required_indicators=tuple(plugin.required_indicators),
+                factor_names=tuple(plugin.factor_names),
+                params_schema=plugin.params_model.model_json_schema(),
+            )
+        )
+    return tuple(summaries)
 
 
 def _synthetic_signal_context(plugin: SignalPlugin[Any]) -> SignalContext:
@@ -294,33 +340,34 @@ def validate_signal_source(
     if diagnostics:
         return PluginValidationReport(ok=False, diagnostics=tuple(diagnostics))
 
-    snapshot = dict(_SIGNAL_PLUGINS)
     registered_new: dict[str, SignalPlugin[Any]] = {}
-    try:
-        _SIGNAL_PLUGINS.clear()
-        compiled = compile(tree, filename=filename, mode="exec")
-        module = types.ModuleType("_signal_validation_sandbox")
-        module.__file__ = filename
-        exec(compiled, module.__dict__)  # noqa: S102 - guarded by AST safety check
-        registered_new = dict(_SIGNAL_PLUGINS)
-    except Exception as exc:  # noqa: BLE001 - surface author execution errors
-        tb = exc.__traceback__
-        line: int | None = None
-        while tb is not None:
-            if tb.tb_frame.f_code.co_filename == filename:
-                line = tb.tb_lineno
-            tb = tb.tb_next
-        diagnostics.append(
-            PluginDiagnostic(
-                level="error",
-                line=line,
-                message=f"{type(exc).__name__}: {exc}",
+    with _SIGNAL_REGISTRY_LOCK:
+        snapshot = dict(_SIGNAL_PLUGINS)
+        try:
+            _SIGNAL_PLUGINS.clear()
+            compiled = compile(tree, filename=filename, mode="exec")
+            module = types.ModuleType("_signal_validation_sandbox")
+            module.__file__ = filename
+            exec(compiled, module.__dict__)  # noqa: S102 - guarded by AST safety check
+            registered_new = dict(_SIGNAL_PLUGINS)
+        except Exception as exc:  # noqa: BLE001 - surface author execution errors
+            tb = exc.__traceback__
+            line: int | None = None
+            while tb is not None:
+                if tb.tb_frame.f_code.co_filename == filename:
+                    line = tb.tb_lineno
+                tb = tb.tb_next
+            diagnostics.append(
+                PluginDiagnostic(
+                    level="error",
+                    line=line,
+                    message=f"{type(exc).__name__}: {exc}",
+                )
             )
-        )
-        return PluginValidationReport(ok=False, diagnostics=tuple(diagnostics))
-    finally:
-        _SIGNAL_PLUGINS.clear()
-        _SIGNAL_PLUGINS.update(snapshot)
+            return PluginValidationReport(ok=False, diagnostics=tuple(diagnostics))
+        finally:
+            _SIGNAL_PLUGINS.clear()
+            _SIGNAL_PLUGINS.update(snapshot)
 
     if not registered_new:
         return PluginValidationReport(
@@ -359,8 +406,6 @@ def save_and_reload_signal_module(
     previous_bytes: bytes | None = (
         target_path.read_bytes() if target_path.exists() else None
     )
-    previous_registry = dict(_SIGNAL_PLUGINS)
-
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -389,30 +434,32 @@ def save_and_reload_signal_module(
         )
 
     resolved_module_name = module_name or f"_signal_plugin_{target_path.stem}"
-    try:
-        for plugin_name in report.plugin_names:
-            _SIGNAL_PLUGINS.pop(plugin_name, None)
-        spec = importlib.util.spec_from_file_location(resolved_module_name, target_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Could not create import spec for {target_path}.")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    except Exception as exc:  # noqa: BLE001 - roll back file and registry on failure
-        _SIGNAL_PLUGINS.clear()
-        _SIGNAL_PLUGINS.update(previous_registry)
-        if previous_bytes is None:
-            target_path.unlink(missing_ok=True)
-        else:
-            target_path.write_bytes(previous_bytes)
-        return PluginValidationReport(
-            ok=False,
-            diagnostics=(
-                PluginDiagnostic(
-                    level="error",
-                    message=f"Failed to reload {target_path}: {type(exc).__name__}: {exc}",
+    with _SIGNAL_REGISTRY_LOCK:
+        previous_registry = dict(_SIGNAL_PLUGINS)
+        try:
+            for plugin_name in report.plugin_names:
+                _SIGNAL_PLUGINS.pop(plugin_name, None)
+            spec = importlib.util.spec_from_file_location(resolved_module_name, target_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not create import spec for {target_path}.")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception as exc:  # noqa: BLE001 - roll back file and registry on failure
+            _SIGNAL_PLUGINS.clear()
+            _SIGNAL_PLUGINS.update(previous_registry)
+            if previous_bytes is None:
+                target_path.unlink(missing_ok=True)
+            else:
+                target_path.write_bytes(previous_bytes)
+            return PluginValidationReport(
+                ok=False,
+                diagnostics=(
+                    PluginDiagnostic(
+                        level="error",
+                        message=f"Failed to reload {target_path}: {type(exc).__name__}: {exc}",
+                    ),
                 ),
-            ),
-        )
+            )
 
     return report
 
@@ -424,9 +471,11 @@ __all__ = [
     "SignalContext",
     "SignalEvaluationResult",
     "SignalPlugin",
+    "SignalPluginSummary",
     "SignalRole",
     "SignalState",
     "StopTargetSpec",
+    "list_signal_plugin_metadata",
     "register_signal",
     "register_signal_plugin",
     "save_and_reload_signal_module",

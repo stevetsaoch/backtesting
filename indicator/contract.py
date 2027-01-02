@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import threading
 from collections.abc import Mapping
 from typing import (
     Annotated,
@@ -148,6 +149,7 @@ class IndicatorPlugin(Protocol[P]):
 
 
 _INDICATOR_PLUGINS: dict[str, IndicatorPlugin[Any]] = {}
+_INDICATOR_REGISTRY_LOCK = threading.RLock()
 TPlugin = TypeVar("TPlugin", bound=IndicatorPlugin[Any])
 
 
@@ -162,9 +164,12 @@ def register_indicator_plugin(
         raise ValueError(
             f"Indicator plugin name {plugin.name!r} must not have leading/trailing whitespace."
         )
-    if name in _INDICATOR_PLUGINS:
-        raise ValueError(f"Duplicate indicator plugin name {name!r} is already registered.")
-    _INDICATOR_PLUGINS[name] = plugin
+    with _INDICATOR_REGISTRY_LOCK:
+        if name in _INDICATOR_PLUGINS:
+            raise ValueError(
+                f"Duplicate indicator plugin name {name!r} is already registered."
+            )
+        _INDICATOR_PLUGINS[name] = plugin
     return plugin
 
 
@@ -190,7 +195,8 @@ def register_indicator(
 
 def unregister_indicator_plugin(name: str) -> None:
     """Remove a registered indicator plugin by name if present."""
-    _INDICATOR_PLUGINS.pop(name, None)
+    with _INDICATOR_REGISTRY_LOCK:
+        _INDICATOR_PLUGINS.pop(name, None)
 
 
 __all__ = [

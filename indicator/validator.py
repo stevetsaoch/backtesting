@@ -23,6 +23,7 @@ from indicator.contract import (
     IndicatorPlugin,
     IndicatorState,
     _INDICATOR_PLUGINS,  # pyright: ignore[reportPrivateUsage]
+    _INDICATOR_REGISTRY_LOCK,  # pyright: ignore[reportPrivateUsage]
 )
 
 _FORBIDDEN_IMPORTS: frozenset[str] = frozenset(
@@ -252,35 +253,36 @@ def validate_indicator_source(
     if diagnostics:
         return PluginValidationReport(ok=False, diagnostics=tuple(diagnostics))
 
-    snapshot = dict(_INDICATOR_PLUGINS)
     registered_new: dict[str, IndicatorPlugin[Any]] = {}
-    try:
-        # Clear colliding names only during isolated validation so re-validating
-        # an existing plugin name does not falsely fail as duplicate.
-        _INDICATOR_PLUGINS.clear()
-        compiled = compile(tree, filename=filename, mode="exec")
-        module = types.ModuleType("_indicator_validation_sandbox")
-        module.__file__ = filename
-        exec(compiled, module.__dict__)  # noqa: S102 - guarded by AST allowlist above
-        registered_new = dict(_INDICATOR_PLUGINS)
-    except Exception as exc:  # noqa: BLE001 - surface author execution errors
-        tb = exc.__traceback__
-        line: int | None = None
-        while tb is not None:
-            if tb.tb_frame.f_code.co_filename == filename:
-                line = tb.tb_lineno
-            tb = tb.tb_next
-        diagnostics.append(
-            PluginDiagnostic(
-                level="error",
-                line=line,
-                message=f"{type(exc).__name__}: {exc}",
+    with _INDICATOR_REGISTRY_LOCK:
+        snapshot = dict(_INDICATOR_PLUGINS)
+        try:
+            # Clear colliding names only during isolated validation so re-validating
+            # an existing plugin name does not falsely fail as duplicate.
+            _INDICATOR_PLUGINS.clear()
+            compiled = compile(tree, filename=filename, mode="exec")
+            module = types.ModuleType("_indicator_validation_sandbox")
+            module.__file__ = filename
+            exec(compiled, module.__dict__)  # noqa: S102 - guarded by AST allowlist above
+            registered_new = dict(_INDICATOR_PLUGINS)
+        except Exception as exc:  # noqa: BLE001 - surface author execution errors
+            tb = exc.__traceback__
+            line: int | None = None
+            while tb is not None:
+                if tb.tb_frame.f_code.co_filename == filename:
+                    line = tb.tb_lineno
+                tb = tb.tb_next
+            diagnostics.append(
+                PluginDiagnostic(
+                    level="error",
+                    line=line,
+                    message=f"{type(exc).__name__}: {exc}",
+                )
             )
-        )
-        return PluginValidationReport(ok=False, diagnostics=tuple(diagnostics))
-    finally:
-        _INDICATOR_PLUGINS.clear()
-        _INDICATOR_PLUGINS.update(snapshot)
+            return PluginValidationReport(ok=False, diagnostics=tuple(diagnostics))
+        finally:
+            _INDICATOR_PLUGINS.clear()
+            _INDICATOR_PLUGINS.update(snapshot)
 
     if not registered_new:
         return PluginValidationReport(
@@ -319,8 +321,6 @@ def save_and_reload_indicator_module(
     previous_bytes: bytes | None = (
         target_path.read_bytes() if target_path.exists() else None
     )
-    previous_registry = dict(_INDICATOR_PLUGINS)
-
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -349,30 +349,32 @@ def save_and_reload_indicator_module(
         )
 
     resolved_module_name = module_name or f"_indicator_plugin_{target_path.stem}"
-    try:
-        for plugin_name in report.plugin_names:
-            _INDICATOR_PLUGINS.pop(plugin_name, None)
-        spec = importlib.util.spec_from_file_location(resolved_module_name, target_path)
-        if spec is None or spec.loader is None:
-            raise ImportError(f"Could not create import spec for {target_path}.")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-    except Exception as exc:  # noqa: BLE001 - roll back file and registry on failure
-        _INDICATOR_PLUGINS.clear()
-        _INDICATOR_PLUGINS.update(previous_registry)
-        if previous_bytes is None:
-            target_path.unlink(missing_ok=True)
-        else:
-            target_path.write_bytes(previous_bytes)
-        return PluginValidationReport(
-            ok=False,
-            diagnostics=(
-                PluginDiagnostic(
-                    level="error",
-                    message=f"Failed to reload {target_path}: {type(exc).__name__}: {exc}",
+    with _INDICATOR_REGISTRY_LOCK:
+        previous_registry = dict(_INDICATOR_PLUGINS)
+        try:
+            for plugin_name in report.plugin_names:
+                _INDICATOR_PLUGINS.pop(plugin_name, None)
+            spec = importlib.util.spec_from_file_location(resolved_module_name, target_path)
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Could not create import spec for {target_path}.")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception as exc:  # noqa: BLE001 - roll back file and registry on failure
+            _INDICATOR_PLUGINS.clear()
+            _INDICATOR_PLUGINS.update(previous_registry)
+            if previous_bytes is None:
+                target_path.unlink(missing_ok=True)
+            else:
+                target_path.write_bytes(previous_bytes)
+            return PluginValidationReport(
+                ok=False,
+                diagnostics=(
+                    PluginDiagnostic(
+                        level="error",
+                        message=f"Failed to reload {target_path}: {type(exc).__name__}: {exc}",
+                    ),
                 ),
-            ),
-        )
+            )
 
     return report
 
