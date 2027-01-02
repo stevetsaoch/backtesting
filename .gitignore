@@ -36,4 +36,8 @@ docker-compose.yml
 
 brain/
 
+graphify-out/
+
+plan/
+
 
