@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 import pandas as pd
@@ -32,6 +32,7 @@ from event.schemas import (
 from event.store import EventStore, ParquetEventStore
 from market_data.provider.calendar import TradingCalendarService
 from mission.manager import MissionManager
+from mission.plan import MissionExecutionPlan
 from mission.schemas import MissionOutbound
 from order.order import OrderTicket
 from schemas import VenueConfig
@@ -442,3 +443,129 @@ class BacktestingRunner:
         report_path = output_dir / self.MISSION_REPORT_PATH / f"{mission}.html"
         report_path.parent.mkdir(parents=True, exist_ok=True)
         create_tearsheet(engine=engine, output_path=str(report_path))
+
+    def run_plan(
+        self,
+        plans: Iterable[MissionExecutionPlan],
+        *,
+        data_loader: Callable[
+            [MissionExecutionPlan], tuple[list[Instrument], list[Any]]
+        ],
+        save_report: bool = True,
+    ) -> list[dict[str, object]]:
+        """Execute ``MissionExecutionPlan`` items lazily, releasing feeds per mission."""
+        from nautilus_trader.model.data import Bar
+        from nautilus_trader.model.enums import AccountType, OmsType
+        from nautilus_trader.model.identifiers import Venue
+        from nautilus_trader.model.objects import Currency
+
+        from engine.pipeline_actor import (
+            BacktestPipelineActor,
+            BacktestPipelineActorConfig,
+        )
+        from engine.pipeline_strategy import (
+            BacktestPipelineStrategy,
+            BacktestPipelineStrategyConfig,
+        )
+
+        results: list[dict[str, object]] = []
+        for plan in plans:
+            # Lazy load per mission — never retain multiple missions' bars in RAM.
+            instruments, events = data_loader(plan)
+            engine = BacktestEngine(
+                config=BacktestEngineConfig(
+                    trader_id=self._trader_id,
+                    logging=LoggingConfig(
+                        log_level=self._log_level,
+                        bypass_logging=True,
+                    ),
+                    data_engine=DataEngineConfig(
+                        time_bars_timestamp_on_close=self._time_bars_timestamp_on_close,
+                        time_bars_build_with_no_updates=self._time_bars_build_with_no_updates,
+                        time_bars_skip_first_non_full_bar=self._time_bars_skip_first_non_full_bar,
+                    ),
+                )
+            )
+            event_manager = EventManager(
+                run_id=str(plan.run_id),
+                mission_id=plan.mission_id,
+                store=self._event_store,
+                record_level=self._event_record_level,
+            )
+            risk = plan.preset_spec.sizing_and_risk
+            currency = Currency.from_str(risk.currency)
+            engine.add_venue(
+                venue=Venue(risk.venue),
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.MARGIN,
+                starting_balances=[Money(risk.starting_balance, currency)],
+                base_currency=currency,
+            )
+            self._add_instrument(engine, instruments)
+            engine.add_data(events)
+
+            bar_types = sorted(
+                {ev.bar_type for ev in events if isinstance(ev, Bar)},
+                key=str,
+            )
+            actor = BacktestPipelineActor(
+                config=BacktestPipelineActorConfig(),
+                preset_spec=plan.preset_spec,
+                event_manager=event_manager,
+                bar_types=bar_types,
+            )
+            strategy = BacktestPipelineStrategy(
+                config=BacktestPipelineStrategyConfig(),
+                preset_spec=plan.preset_spec,
+                pipeline_actor=actor,
+                event_manager=event_manager,
+            )
+            engine.add_actor(actor)
+            engine.add_strategy(strategy)
+
+            event_manager.emit(
+                event_type=EventType.MISSION_STARTED,
+                timestamp_utc=plan.data_start_datetime,
+                payload=MissionStartedPayload(
+                    preset_name=plan.preset_spec.name,
+                    preset_params={},
+                    universe_size=len(instruments),
+                    bar_types=[str(bt) for bt in bar_types[:200]],
+                    start_datetime_utc=plan.data_start_datetime,
+                    end_datetime_utc=plan.data_end_datetime,
+                    starting_balance=risk.starting_balance,
+                    currency=risk.currency,
+                    record_level=self._event_record_level,
+                ),
+            )
+            status: Literal["completed", "failed"] = "completed"
+            error_msg: str | None = None
+            try:
+                engine.run()
+                if save_report:
+                    self._save_report(engine, self._output_dir, plan.mission_id)
+            except Exception as exc:  # noqa: BLE001 - record failure in event stream
+                status = "failed"
+                error_msg = str(exc)
+            finally:
+                event_manager.emit(
+                    event_type=EventType.MISSION_ENDED,
+                    timestamp_utc=plan.data_end_datetime,
+                    payload=MissionEndedPayload(
+                        status=status,
+                        total_trades=strategy.closed_position_count,
+                        error=error_msg,
+                    ),
+                )
+                event_manager.flush()
+                results.append(
+                    {
+                        "mission_id": plan.mission_id,
+                        "status": status,
+                        "total_trades": strategy.closed_position_count,
+                        "error": error_msg,
+                    }
+                )
+                engine.dispose()
+                del instruments, events, engine
+        return results

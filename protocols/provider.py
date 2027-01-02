@@ -39,6 +39,16 @@ class OrderFactoryMethodProvider(Protocol):
         reduce_only: bool = False,
     ) -> Order: ...
 
+    def limit(
+        self,
+        instrument_id: InstrumentId,
+        order_side: OrderSide,
+        quantity: Quantity,
+        price: Price,
+        time_in_force: TimeInForce,
+        reduce_only: bool = False,
+    ) -> Order: ...
+
 
 class CacheInfoProvider(Protocol):
     def bars(self, bar_type: BarType) -> list[Bar]: ...

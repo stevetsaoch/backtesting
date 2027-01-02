@@ -376,3 +376,110 @@ class ORBLongOrderValidator(OrderValidator):
                     reasons=failed_rules,
                 ),
             )
+
+
+class PipelineOrderValidator:
+    """Data-driven entry validator driven by ``SizingAndRiskSpec``."""
+
+    def __init__(
+        self,
+        *,
+        sizing_and_risk: object,
+        event_manager: EventManager,
+    ) -> None:
+        from preset.schemas import SizingAndRiskSpec
+
+        if not isinstance(sizing_and_risk, SizingAndRiskSpec):
+            raise TypeError(
+                f"Expected SizingAndRiskSpec, got {type(sizing_and_risk).__name__}."
+            )
+        self._risk: SizingAndRiskSpec = sizing_and_risk
+        self._event_manager = event_manager
+
+    def estimate_fee(self, quantity: Decimal, entry_price: Decimal) -> Decimal:
+        notional = entry_price * quantity
+        raw_fee = max(
+            self._risk.minimum_fee_per_order,
+            self._risk.fee_per_share * quantity,
+        )
+        max_fee = notional * self._risk.maximum_fee_ratio_per_order
+        return min(raw_fee, max_fee) if max_fee > Decimal("0") else raw_fee
+
+    def validate_entry(
+        self,
+        *,
+        instrument_id: InstrumentId,
+        timestamp_utc: object,
+        entry_price: Decimal,
+        stop_price: Decimal | None,
+        quantity: Decimal,
+        open_positions_count: int,
+        trades_taken_today: int,
+        has_open_order_or_position: bool,
+    ) -> tuple[bool, list[str]]:
+        import datetime
+
+        ts = (
+            timestamp_utc.replace(tzinfo=None)
+            if isinstance(timestamp_utc, datetime.datetime)
+            else datetime.datetime.now()
+        )
+        rules: dict[str, bool] = {
+            "quantity_positive": quantity > Decimal("0"),
+            "position_limit": open_positions_count < self._risk.open_position_maximum,
+            "session_trade_limit": trades_taken_today < self._risk.max_trades_per_session,
+            "no_existing_exposure": not has_open_order_or_position,
+        }
+        estimated_cost = (
+            self.estimate_fee(quantity, entry_price)
+            if quantity > Decimal("0")
+            else Decimal("0")
+        )
+        risk_amount = (
+            (entry_price - stop_price) * quantity
+            if stop_price is not None and stop_price < entry_price and quantity > Decimal("0")
+            else None
+        )
+        if risk_amount is not None and risk_amount > Decimal("0") and stop_price is not None:
+            rules["cost_ratio"] = (
+                estimated_cost / risk_amount
+            ) <= self._risk.cost_ratio_maximum
+            rules["risk_value_ratio"] = (
+                (entry_price - stop_price) / entry_price
+                >= self._risk.risk_value_ratio_minimum
+            )
+
+        failed = [name for name, ok in rules.items() if not ok]
+        passed = not failed
+        symbol_str = str(instrument_id)
+        self._event_manager.emit(
+            event_type=EventType.POST_ORDER_VALIDATED,
+            symbol=symbol_str,
+            timestamp_utc=ts,
+            bar_timestamp_utc=ts,
+            payload=PostOrderValidatedPayload(
+                passed=passed,
+                rules=rules,
+                failed_rules=failed,
+                estimated_cost=estimated_cost,
+                risk_amount=risk_amount,
+                quantity=quantity,
+            ),
+        )
+        if not passed:
+            stage = (
+                OpportunityDropStage.SIZING_ZERO
+                if not rules["quantity_positive"]
+                else OpportunityDropStage.POST_VALIDATION
+            )
+            self._event_manager.emit(
+                event_type=EventType.OPPORTUNITY_DROPPED,
+                symbol=symbol_str,
+                timestamp_utc=ts,
+                bar_timestamp_utc=ts,
+                payload=OpportunityDroppedPayload(
+                    stage=stage,
+                    reasons=failed,
+                ),
+            )
+        return passed, failed
