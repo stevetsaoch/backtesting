@@ -273,16 +273,21 @@ class TestStudioNavAndRoutePlumbing(unittest.TestCase):
             [label for label, _, _ in NAV_ITEMS],
             ["Data", "Summary", "Viewer", "Parquet", "Studio", "Runs", "Events", "Results"],
         )
+        nav_routes = {label: route for label, route, _ in NAV_ITEMS}
+        self.assertEqual(nav_routes["Data"], "/")
+        self.assertEqual(nav_routes["Viewer"], "/viewer")
 
     def test_is_nav_item_active_prefix_matches_studio_routes(self) -> None:
         for studio_route in ("/studio/presets", "/studio/indicators", "/studio/signals"):
             self.assertTrue(is_nav_item_active(studio_route, "/studio/presets"))
             self.assertFalse(is_nav_item_active(studio_route, "/summary"))
             self.assertFalse(is_nav_item_active(studio_route, "/"))
+            self.assertFalse(is_nav_item_active(studio_route, "/viewer"))
 
         self.assertTrue(is_nav_item_active("/summary", "/summary"))
         self.assertFalse(is_nav_item_active("/summary", "/studio/presets"))
         self.assertTrue(is_nav_item_active("/", "/"))
+        self.assertTrue(is_nav_item_active("/viewer", "/viewer"))
         self.assertFalse(is_nav_item_active("/runs", "/studio/presets"))
 
     def test_studio_registrations_accept_optional_settings(self) -> None:

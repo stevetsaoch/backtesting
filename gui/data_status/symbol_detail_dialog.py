@@ -118,7 +118,7 @@ class SymbolDetailDialog:
                     ui.button(
                         "Open in Viewer",
                         icon="candlestick_chart",
-                        on_click=lambda q=qs: ui.navigate.to(f"/?{q}", new_tab=True),
+                        on_click=lambda q=qs: ui.navigate.to(f"/viewer?{q}", new_tab=True),
                     ).props("dense outline no-caps color=primary").classes("btn-icon-left")
                     ui.button(
                         "Open in Summary",

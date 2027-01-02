@@ -15,6 +15,7 @@ from gui.components.ui_helpers import (
     render_status_badge,
 )
 from gui.data_status.assets_tab import build_assets_tab
+from gui.data_status.audit_trigger import ACTIVE_AUDIT_JOB, DEFAULT_AUDIT_LOG_PATH
 from gui.data_status.catalog_files_tab import build_catalog_files_tab
 from gui.data_status.loader import (
     load_data_status_snapshot,
@@ -32,13 +33,14 @@ from gui.settings import GuiSettings
 
 
 def register_data_status_page(settings: GuiSettings) -> None:
-    """Register the read-only /data (Assets & Data File Status) route."""
+    """Register the read-only Data (Assets & Data File Status) route at ``/`` and ``/data``."""
 
+    @ui.page("/")
     @ui.page("/data")
     def data_status_page() -> None:
         state = DataStatusState(settings)
         apply_viewer_theme()
-        render_top_nav("/data", "Assets & Data File Status")
+        render_top_nav("/", "Assets & Data File Status")
 
         def _refresh_all_tabs() -> None:
             assets_ctrl.refresh()
@@ -78,6 +80,53 @@ def register_data_status_page(settings: GuiSettings) -> None:
                 refresh_btn.enable()
                 loading_spinner.set_visibility(False)
             _sync_repair_button()
+            _sync_audit_button()
+
+        def _sync_audit_button() -> None:
+            snap = state.snapshot
+            db_live = snap is not None and snap.source == "postgres_live"
+            if ACTIVE_AUDIT_JOB.can_launch(db_live=db_live):
+                audit_btn.enable()
+            else:
+                audit_btn.disable()
+
+            if ACTIVE_AUDIT_JOB.is_running():
+                audit_btn.props('label="Auditing…"')
+            else:
+                audit_btn.props('label="Audit Data"')
+
+        def _poll_audit_status() -> None:
+            if ACTIVE_AUDIT_JOB.is_running():
+                _sync_audit_button()
+                return
+            audit_poll_timer.deactivate()
+            _sync_audit_button()
+            msg = ACTIVE_AUDIT_JOB.status_message()
+            if msg:
+                status_label.set_text(msg)
+                ui.notify(msg, type="info")
+
+        def trigger_data_audit() -> None:
+            snap = state.snapshot
+            db_live = snap is not None and snap.source == "postgres_live"
+            try:
+                launched, msg = ACTIVE_AUDIT_JOB.launch(
+                    db_live=db_live,
+                    timeframe=state.timeframe,
+                    log_path=DEFAULT_AUDIT_LOG_PATH,
+                )
+            except Exception as exc:
+                logger.exception("Failed launching background data audit")
+                status_label.set_text(f"Audit launch failed: {exc}")
+                ui.notify(f"Failed to launch audit: {exc}", type="negative")
+                _sync_audit_button()
+                return
+
+            status_label.set_text(msg)
+            ui.notify(msg, type="positive" if launched else "warning")
+            _sync_audit_button()
+            if launched:
+                audit_poll_timer.activate()
 
         def _sync_repair_button() -> None:
             snap = state.snapshot
@@ -433,10 +482,19 @@ def register_data_status_page(settings: GuiSettings) -> None:
                     await load_raw_page(0)
 
                 ms = (time.perf_counter() - t0) * 1000.0
+                active_msgs: list[str] = []
                 active_repair_msg = ACTIVE_REPAIR_JOB.status_message()
                 if ACTIVE_REPAIR_JOB.is_running() and active_repair_msg:
-                    status_label.set_text(f"{snap.status_message} ({ms:.0f} ms) · {active_repair_msg}")
+                    active_msgs.append(active_repair_msg)
                     repair_poll_timer.activate()
+                active_audit_msg = ACTIVE_AUDIT_JOB.status_message()
+                if ACTIVE_AUDIT_JOB.is_running() and active_audit_msg:
+                    active_msgs.append(active_audit_msg)
+                    audit_poll_timer.activate()
+                if active_msgs:
+                    status_label.set_text(
+                        f"{snap.status_message} ({ms:.0f} ms) · {' · '.join(active_msgs)}"
+                    )
                 else:
                     status_label.set_text(f"{snap.status_message} ({ms:.0f} ms)")
             except Exception as exc:
@@ -591,6 +649,17 @@ def register_data_status_page(settings: GuiSettings) -> None:
                     )
                     repair_btn.disable()
 
+                    audit_btn = (
+                        ui.button(
+                            "Audit Data",
+                            icon="cloud_download",
+                            on_click=trigger_data_audit,
+                        )
+                        .props("dense outline no-caps color=primary")
+                        .classes("btn-icon-left")
+                    )
+                    audit_btn.disable()
+
                     refresh_btn = (
                         ui.button(
                             "Refresh",
@@ -647,4 +716,5 @@ def register_data_status_page(settings: GuiSettings) -> None:
             ).style("color: var(--text-muted);")
 
         repair_poll_timer = ui.timer(3.0, _poll_repair_status, active=False)
+        audit_poll_timer = ui.timer(3.0, _poll_audit_status, active=False)
         ui.timer(0.1, refresh_snapshot, once=True)

@@ -27,11 +27,15 @@ from market_data.db import DatabasePool, init_schema
 from market_data.schemas import DataAuditSummary
 
 
-def launch_audit_background(
+def launch_audit_process(
     extra_args: Sequence[str] = (),
     log_path: Path = Path("logs/audit_data.log"),
-) -> int:
-    """Spawn `python -m market_data.data.auditor` detached in the background."""
+) -> subprocess.Popen[bytes]:
+    """Spawn `python -m market_data.data.auditor` detached and return its Popen handle.
+
+    Long-lived callers (such as the / GUI) should retain the handle and call
+    ``poll()`` so exited child processes are reaped instead of becoming zombies.
+    """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-m", "market_data.data.auditor", *extra_args]
     with open(log_path, "a", encoding="utf-8") as log_file:
@@ -47,7 +51,15 @@ def launch_audit_background(
         log_path,
         list(extra_args),
     )
-    return proc.pid
+    return proc
+
+
+def launch_audit_background(
+    extra_args: Sequence[str] = (),
+    log_path: Path = Path("logs/audit_data.log"),
+) -> int:
+    """Spawn `python -m market_data.data.auditor` detached in the background."""
+    return launch_audit_process(extra_args=extra_args, log_path=log_path).pid
 
 
 def run_data_audit(

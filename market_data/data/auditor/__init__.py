@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from market_data.data.auditor.cli import launch_audit_background, main, run_data_audit
+from market_data.data.auditor.cli import (
+    launch_audit_background,
+    launch_audit_process,
+    main,
+    run_data_audit,
+)
 from market_data.data.auditor.core import BarDataAuditor
 from market_data.data.auditor.helpers import (
     _UNSET,
@@ -31,6 +36,7 @@ __all__ = [
     "canonical_filename",
     "filter_bars_to_window",
     "launch_audit_background",
+    "launch_audit_process",
     "main",
     "month_bounds_utc",
     "normalize_bars_df",

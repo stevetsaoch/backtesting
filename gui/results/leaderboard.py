@@ -72,7 +72,7 @@ def build_trade_viewer_url(
     mission_id: str = "",
     trade_id: str = "",
 ) -> str:
-    """Build 1-click deep link from ``/results`` back to ``/`` with trade overlay params."""
+    """Build 1-click deep link from ``/results`` back to ``/viewer`` with trade overlay params."""
     params = {
         k: v
         for k, v in {
@@ -85,7 +85,7 @@ def build_trade_viewer_url(
         }.items()
         if v
     }
-    return "/?" + urlencode(params) if params else "/"
+    return "/viewer?" + urlencode(params) if params else "/viewer"
 
 
 def build_trials_scatter_dict(trials: list[dict[str, Any]]) -> dict[str, Any]:

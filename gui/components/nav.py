@@ -10,6 +10,7 @@ from gui.components.plotly_chart import BG_COLOR
 
 RoutePath = Literal[
     "/",
+    "/viewer",
     "/events",
     "/summary",
     "/studio/indicators",
@@ -358,9 +359,9 @@ def is_nav_item_active(active_route: RoutePath, item_route: RoutePath) -> bool:
 
 
 NAV_ITEMS: tuple[tuple[str, RoutePath, str], ...] = (
-    ("Data", "/data", "Assets and Data File Status page"),
+    ("Data", "/", "Assets and Data File Status page"),
     ("Summary", "/summary", "Market Data Summary page"),
-    ("Viewer", "/", "Candle Viewer page"),
+    ("Viewer", "/viewer", "Candle Viewer page"),
     ("Parquet", "/parquet", "Parquet File Viewer page"),
     ("Studio", "/studio/presets", "Preset Studio page"),
     ("Runs", "/runs", "Run Launcher and Queue page"),

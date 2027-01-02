@@ -271,7 +271,7 @@ def build_inspector_tab(
         start_d = str(dates.iloc[0])
         end_d = str(dates.iloc[-1])
         qs = urlencode({"symbol": res.symbol, "start": start_d, "end": end_d})
-        ui.navigate.to(f"/?{qs}", new_tab=True)
+        ui.navigate.to(f"/viewer?{qs}", new_tab=True)
 
     with ui.card().classes("viewer-card w-full p-2"):
         with ui.row().classes("top-toolbar w-full items-center gap-2 wrap"):

@@ -124,7 +124,7 @@ class TestResultsAndViewerHelpers(unittest.TestCase):
                 mission_id="m0",
                 trade_id="t1",
             )
-            self.assertTrue(url.startswith("/?"))
+            self.assertTrue(url.startswith("/viewer?"))
             self.assertIn("symbol=AAPL.SIM", url)
             self.assertIn("trade_id=t1", url)
 

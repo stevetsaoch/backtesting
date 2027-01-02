@@ -789,5 +789,75 @@ class TestOfflineFallbackAndDiskVerification(unittest.TestCase):
             self.assertEqual(cat_m[(2026, 1)], "missing")
 
 
+class TestAuditTrigger(unittest.TestCase):
+    def test_build_audit_args(self) -> None:
+        from gui.data_status.audit_trigger import build_audit_args
+
+        self.assertEqual(build_audit_args(), [])
+        self.assertEqual(build_audit_args(timeframe="  "), [])
+        self.assertEqual(build_audit_args(timeframe="1Min"), ["--timeframe", "1Min"])
+
+    def test_audit_job_state_launch_guards_and_reap(self) -> None:
+        from collections.abc import Sequence
+
+        from gui.data_status.audit_trigger import AuditJobState
+
+        state = AuditJobState()
+        self.assertFalse(state.can_launch(db_live=False))
+        self.assertTrue(state.can_launch(db_live=True))
+
+        ok, msg = state.launch(db_live=False)
+        self.assertFalse(ok)
+        self.assertIn("Postgres", msg)
+
+        calls: list[tuple[list[str], Path]] = []
+
+        def fake_launch(args: Sequence[str], log_path: Path) -> int:
+            calls.append((list(args), log_path))
+            return 4242
+
+        ok, msg = state.launch(
+            db_live=True,
+            timeframe="1Min",
+            log_path=Path("logs/test_audit.log"),
+            launch_fn=fake_launch,
+            pid_alive_fn=lambda _pid: True,
+        )
+        self.assertTrue(ok)
+        self.assertIn("4242", msg)
+        self.assertEqual(calls, [(["--timeframe", "1Min"], Path("logs/test_audit.log"))])
+        self.assertFalse(state.can_launch(db_live=True, pid_alive_fn=lambda _pid: True))
+
+        dup_ok, dup_msg = state.launch(
+            db_live=True,
+            launch_fn=fake_launch,
+            pid_alive_fn=lambda _pid: True,
+        )
+        self.assertFalse(dup_ok)
+        self.assertIn("already running", dup_msg)
+
+        # Once process exits, job clears and can be launched again.
+        self.assertFalse(state.is_running(pid_alive_fn=lambda _pid: False))
+        self.assertTrue(state.can_launch(db_live=True, pid_alive_fn=lambda _pid: False))
+        status = state.status_message(pid_alive_fn=lambda _pid: False)
+        self.assertIsNotNone(status)
+        self.assertIn("finished", status or "")
+
+    def test_data_is_registered_at_root_and_viewer_at_viewer(self) -> None:
+        from nicegui import app
+
+        from gui.app import build_ui
+
+        settings = GuiSettings(catalog_path=Path("/tmp/unused-catalog"))
+        build_ui(settings)
+        by_path = {getattr(r, "path", None): r for r in app.routes}
+        self.assertIn("/", by_path)
+        self.assertIn("/data", by_path)
+        self.assertIn("/viewer", by_path)
+        self.assertEqual(by_path["/"].endpoint.__module__, "gui.data_status.page")  # type: ignore[union-attr]
+        self.assertEqual(by_path["/data"].endpoint.__module__, "gui.data_status.page")  # type: ignore[union-attr]
+        self.assertEqual(by_path["/viewer"].endpoint.__module__, "gui.app")  # type: ignore[union-attr]
+
+
 if __name__ == "__main__":
     unittest.main()

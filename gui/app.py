@@ -29,7 +29,7 @@ from gui.summary_page import register_summary_page
 
 
 class TradeDeepLinkContext(BaseModel):
-    """Sanitized read-only trade deep-link context passed from ``/results`` to ``/``."""
+    """Sanitized read-only trade deep-link context passed from ``/results`` to ``/viewer``."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -152,10 +152,10 @@ class ViewerState:
 
 
 def build_ui(settings: GuiSettings) -> None:
-    """Register the NiceGUI root page for the fast Plotly viewer."""
+    """Register the NiceGUI routes with Data at ``/`` and the Plotly viewer at ``/viewer``."""
 
-    @ui.page("/")
-    def index_page(
+    @ui.page("/viewer")
+    def viewer_page(
         symbol: str | None = None,
         start: str | None = None,
         end: str | None = None,
@@ -175,7 +175,7 @@ def build_ui(settings: GuiSettings) -> None:
             state.end_date = end.strip()
         initial_symbol_param = symbol.strip() if symbol and symbol.strip() else None
         apply_viewer_theme()
-        render_top_nav("/", "Candle & Volume Viewer")
+        render_top_nav("/viewer", "Candle & Volume Viewer")
 
         # Forward-declared UI handles
         symbol_select: ui.select
