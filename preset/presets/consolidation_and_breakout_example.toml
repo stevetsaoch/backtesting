@@ -1,0 +1,119 @@
+schema_version = 2
+name = "consolidation_and_breakout_example"
+description = "Self-contained v2 ORB breakout example using plugin indicators, decoupled watchlist, and dynamic StopTargetSpec."
+market_timezone = "America/New_York"
+
+[universe]
+symbols = []
+exchanges = ["XNAS", "XNYS"]
+
+[[catalog_feeds]]
+kind = "bar"
+timeframe = "1-MINUTE"
+price_type = "LAST"
+external = true
+warmup_days = 5
+
+[[indicators]]
+id = "session_open"
+plugin_name = "session_open"
+
+[[indicators]]
+id = "session_high"
+plugin_name = "session_high"
+
+[[indicators]]
+id = "session_low"
+plugin_name = "session_low"
+
+[[indicators]]
+id = "session_dv"
+plugin_name = "session_dollar_volume"
+
+[[indicators]]
+id = "session_amp"
+plugin_name = "session_amplitude"
+input_bindings = { session_high = "session_high.value", session_low = "session_low.value", session_open = "session_open.value" }
+
+[watchlist.cadence]
+mode = "fixed_time"
+snapshot_time_local = 10:30:00
+
+[[watchlist.rules]]
+column = "session_amp.value"
+operator = "le"
+threshold = 0.015
+
+[[watchlist.rules]]
+column = "session_dv.value"
+operator = "ge"
+threshold = 20000000.0
+
+[[signals]]
+id = "orb_entry"
+plugin_name = "orb_breakout_entry"
+params = { session_high_key = "session_high.value", session_low_key = "session_low.value", min_clv = 0.2, risk_reward = 2.0 }
+
+[[signals]]
+id = "stalled_exit"
+plugin_name = "stalled_high_exit"
+params = { stall_minutes = 60 }
+
+[scoring]
+normalization = "percentile"
+tie_breaking = "min"
+aggregation = "weighted_sum"
+weights = { "orb_entry.clv" = 1.0 }
+max_candidates_per_bar = 5
+
+[sizing_and_risk]
+starting_balance = 100000.0
+currency = "USD"
+venue = "SIM"
+fee_per_share = 0.005
+minimum_fee_per_order = 1.0
+maximum_fee_ratio_per_order = 0.01
+open_position_maximum = 2
+max_trades_per_session = 2
+stop_price_buffer = 0.02
+tradable_balance_ratio = 0.8
+intraday_risk_ratio = 0.02
+order_size_multiplier_ratio = 0.5
+order_size_multiplier_trigger_loss_ratio = 0.5
+target_profit_minimum = 10.0
+risk_value_ratio_minimum = 0.0005
+cost_ratio_maximum = 0.5
+market_open_at = 09:30:00
+market_close_at = 16:00:00
+trading_start_at = 10:30:00
+forced_close_at = 15:30:00
+
+[walk_forward]
+train_days = 60
+test_days = 20
+step_days = 20
+
+[walk_forward.quick_test]
+max_symbols = 5
+max_days = 10
+
+[oos_selection]
+selector = "plateau_risk"
+top_k = 1
+min_trades = 10
+max_drawdown = 0.25
+min_profit_factor = 1.0
+min_win_rate = 0.0
+require_positive_return = true
+plateau_weight = 0.35
+embargo_days = 0
+allow_fallback = false
+
+[optimization]
+enabled = false
+sampler = "optuna_tpe"
+n_trials = 50
+seed = 42
+use_vectorized_prescreen = false
+prescreen_top_m = 20
+objective_metric = "plateau_risk"

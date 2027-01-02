@@ -84,3 +84,16 @@ CREATE TABLE IF NOT EXISTS backtesting.oos_selections (
     updated_at               TIMESTAMP WITHOUT TIME ZONE NOT NULL,
     PRIMARY KEY (run_id, cycle)
 );
+
+CREATE TABLE IF NOT EXISTS backtesting.run_windows (
+    run_id               UUID NOT NULL REFERENCES backtesting.runs(run_id) ON DELETE CASCADE,
+    window_id            TEXT NOT NULL,
+    cycle                TEXT NOT NULL,
+    kind                 TEXT NOT NULL CHECK (kind IN ('is', 'oos')),
+    data_start_datetime  TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    data_end_datetime    TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    symbols_json         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at           TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    PRIMARY KEY (run_id, window_id),
+    UNIQUE (run_id, cycle, kind, data_start_datetime, data_end_datetime)
+);

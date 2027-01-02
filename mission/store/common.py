@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import UUID
 
+from mission.plan import RunWindowRecord
 from mission.schemas import (
     MissionKind,
     MissionRecord,
@@ -109,3 +110,15 @@ class MissionStore(Protocol):
     def save_oos_selection(self, report: OOSCycleReport) -> None: ...
 
     def list_oos_selections(self, run_id: UUID) -> list[OOSCycleReport]: ...
+
+    def save_run_windows(
+        self, run_id: UUID, windows: list[RunWindowRecord]
+    ) -> None: ...
+
+    def get_run_window(
+        self, run_id: UUID, window_id: str
+    ) -> RunWindowRecord | None: ...
+
+    def list_run_windows(
+        self, run_id: UUID, *, kind: MissionKind | None = None
+    ) -> list[RunWindowRecord]: ...

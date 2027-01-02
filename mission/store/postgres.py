@@ -9,6 +9,7 @@ from uuid import UUID
 from psycopg.types.json import Jsonb
 
 from market_data.db.pool import DatabasePool
+from mission.plan import RunWindowRecord
 from mission.schemas import MissionKind, MissionRecord, RunRecord, RunStatus
 from mission.store.common import INIT_SQL_PATH, _local_now_naive, _mission_sort_key
 from mission.store.postgres_mappers import (
@@ -411,6 +412,91 @@ class PostgresMissionStore:
                 (run_id,),
             ).fetchall()
         return [row_to_oos_selection(row) for row in rows]
+
+    def save_run_windows(
+        self, run_id: UUID, windows: list[RunWindowRecord]
+    ) -> None:
+        if not windows:
+            return
+        rows = [
+            (
+                run_id,
+                w.window_id,
+                w.cycle,
+                w.kind,
+                w.data_start_datetime,
+                w.data_end_datetime,
+                Jsonb(list(w.symbols)),
+                w.created_at,
+            )
+            for w in windows
+        ]
+        sql = """
+            INSERT INTO backtesting.run_windows (
+                run_id, window_id, cycle, kind,
+                data_start_datetime, data_end_datetime,
+                symbols_json, created_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (run_id, window_id) DO UPDATE SET
+                cycle = EXCLUDED.cycle,
+                kind = EXCLUDED.kind,
+                data_start_datetime = EXCLUDED.data_start_datetime,
+                data_end_datetime = EXCLUDED.data_end_datetime,
+                symbols_json = EXCLUDED.symbols_json
+        """
+        with self._pool.transaction() as conn:
+            with conn.cursor() as cur:
+                cur.executemany(sql, rows)
+
+    def get_run_window(
+        self, run_id: UUID, window_id: str
+    ) -> RunWindowRecord | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT run_id, window_id, cycle, kind,
+                       data_start_datetime, data_end_datetime,
+                       symbols_json, created_at
+                FROM backtesting.run_windows
+                WHERE run_id = %s AND window_id = %s
+                """,
+                (run_id, window_id),
+            ).fetchone()
+        return self._row_to_run_window(row) if row is not None else None
+
+    def list_run_windows(
+        self, run_id: UUID, *, kind: MissionKind | None = None
+    ) -> list[RunWindowRecord]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT run_id, window_id, cycle, kind,
+                       data_start_datetime, data_end_datetime,
+                       symbols_json, created_at
+                FROM backtesting.run_windows
+                WHERE run_id = %s
+                  AND (%s::text IS NULL OR kind = %s)
+                ORDER BY cycle ASC, kind ASC, data_start_datetime ASC, window_id ASC
+                """,
+                (run_id, kind, kind),
+            ).fetchall()
+        return [self._row_to_run_window(row) for row in rows]
+
+    @staticmethod
+    def _row_to_run_window(row: Mapping[str, Any]) -> RunWindowRecord:
+        raw_symbols = row["symbols_json"]
+        symbols = tuple(str(s) for s in raw_symbols) if isinstance(raw_symbols, list) else ()
+        return RunWindowRecord(
+            run_id=row["run_id"],
+            window_id=str(row["window_id"]),
+            cycle=str(row["cycle"]),
+            kind=row["kind"],
+            data_start_datetime=row["data_start_datetime"],
+            data_end_datetime=row["data_end_datetime"],
+            symbols=symbols,
+            created_at=row["created_at"],
+        )
 
     @staticmethod
     def _row_to_run(row: Mapping[str, Any]) -> RunRecord:
