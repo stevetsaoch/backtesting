@@ -187,10 +187,12 @@ class TestIndicatorRegistryAndDiscovery(unittest.TestCase):
                 any(m.endswith(".registry") for m in discovered)
             )
 
-        # Re-register intraday plugins after reset for subsequent checks.
+        # Re-register intraday and built-in plugins after reset so later tests see a clean registry.
         import importlib
+        import indicator.builtins as builtins_mod
 
         importlib.reload(intraday_mod)
+        importlib.reload(builtins_mod)
         for name in (
             "session_open",
             "session_high",

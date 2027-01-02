@@ -17,7 +17,9 @@ from typing import Any, Literal, Protocol
 import numpy as np
 import pandas as pd
 
+import indicator.builtins  # noqa: F401 - ensures built-in plugins are registered
 from gui.models import IndicatorSeries
+from indicator.runtime import IndicatorBinding, IndicatorRuntimeHub
 
 SMA_COLORS: tuple[str, ...] = (
     "#5dade2",
@@ -175,10 +177,18 @@ class VwapIndicatorPlugin:
         params: dict[str, Any],
     ) -> list[IndicatorSeries]:
         _ = params
-        if df.empty or "vwap" not in df.columns:
+        if df.empty:
             return []
         timestamps = _series_timestamps(df)
-        vwap_series = _numeric_series(df, "vwap")
+        if "vwap" in df.columns:
+            vwap_series = _numeric_series(df, "vwap")
+        elif {"high", "low", "close", "volume"}.issubset(df.columns):
+            hub = IndicatorRuntimeHub(
+                [IndicatorBinding(id="vwap", plugin_name="vwap")]
+            )
+            vwap_series = _numeric_series(hub.evaluate_dataframe_batch(df), "vwap.value")
+        else:
+            return []
         series = _build_series_from_values(
             name="vwap",
             label="VWAP",
@@ -215,14 +225,22 @@ class SmaIndicatorPlugin:
         if not periods:
             return []
         close = _numeric_series(df, "close")
+        eval_df = pd.DataFrame({"close": close}, index=df.index)
+        hub = IndicatorRuntimeHub(
+            [
+                IndicatorBinding(
+                    id=f"sma_{period}",
+                    plugin_name="sma",
+                    params={"period": period},
+                )
+                for period in periods
+            ]
+        )
+        batch = hub.evaluate_dataframe_batch(eval_df)
         timestamps = _series_timestamps(df)
         out: list[IndicatorSeries] = []
         for idx, period in enumerate(periods):
-            sma = pd.Series(
-                close.rolling(window=period, min_periods=period).mean(),
-                index=df.index,
-                dtype="float64",
-            )
+            sma = _numeric_series(batch, f"sma_{period}.value")
             color = SMA_COLORS[idx % len(SMA_COLORS)]
             series = _build_series_from_values(
                 name=f"sma_{period}",
@@ -265,14 +283,22 @@ class EmaIndicatorPlugin:
         if not periods:
             return []
         close = _numeric_series(df, "close")
+        eval_df = pd.DataFrame({"close": close}, index=df.index)
+        hub = IndicatorRuntimeHub(
+            [
+                IndicatorBinding(
+                    id=f"ema_{period}",
+                    plugin_name="ema",
+                    params={"period": period},
+                )
+                for period in periods
+            ]
+        )
+        batch = hub.evaluate_dataframe_batch(eval_df)
         timestamps = _series_timestamps(df)
         out: list[IndicatorSeries] = []
         for idx, period in enumerate(periods):
-            ema = pd.Series(
-                close.ewm(span=period, adjust=False, min_periods=period).mean(),
-                index=df.index,
-                dtype="float64",
-            )
+            ema = _numeric_series(batch, f"ema_{period}.value")
             color = EMA_COLORS[idx % len(EMA_COLORS)]
             series = _build_series_from_values(
                 name=f"ema_{period}",
