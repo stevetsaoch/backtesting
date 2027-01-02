@@ -17,7 +17,12 @@ from gui.discovery import filter_symbols, list_bar_types
 from gui.events_page import register_events_page
 from gui.models import AxisMode, BarTypeRef
 from gui.parquet_page import register_parquet_page
+from gui.results.page import register_results_page
+from gui.runs.page import register_runs_page
 from gui.settings import GuiSettings
+from gui.studio.indicators_page import register_indicator_studio_page
+from gui.studio.presets_page import register_preset_studio_page
+from gui.studio.signals_page import register_signal_studio_page
 from gui.summary_page import register_summary_page
 
 
@@ -49,6 +54,33 @@ def _default_date_range() -> tuple[str, str]:
     end = date.today()
     start = end - timedelta(days=7)
     return start.isoformat(), end.isoformat()
+
+
+def resolve_catalog_default_dates(
+    catalog_path: Path,
+    bar_type_str: str | None = None,
+) -> tuple[str, str]:
+    """Derive default ``(start_date, end_date)`` from latest catalog Parquet files."""
+    if not bar_type_str:
+        return _default_date_range()
+    bar_dir = catalog_path / "data" / "bar" / bar_type_str
+    if not bar_dir.is_dir():
+        return _default_date_range()
+    parquet_files = sorted(bar_dir.glob("*.parquet"))
+    if not parquet_files:
+        return _default_date_range()
+    # Nautilus filenames typically encode YYYY-MM-DDTHH-MM-SS..._YYYY-MM-DDTHH-MM-SS...
+    latest = parquet_files[-1].stem
+    parts = latest.split("_")
+    if len(parts) >= 2 and len(parts[0]) >= 10 and len(parts[1]) >= 10:
+        s_str, e_str = parts[0][:10], parts[1][:10]
+        try:
+            date.fromisoformat(s_str)
+            date.fromisoformat(e_str)
+            return s_str, e_str
+        except ValueError:
+            pass
+    return _default_date_range()
 
 
 class ViewerState:
@@ -86,7 +118,11 @@ def build_ui(settings: GuiSettings) -> None:
         symbol: str | None = None,
         start: str | None = None,
         end: str | None = None,
+        run_dir: str | None = None,
+        mission_id: str | None = None,
+        trade_id: str | None = None,
     ) -> None:
+        del run_dir, mission_id, trade_id
         state = ViewerState(settings)
         if start and start.strip():
             state.start_date = start.strip()
@@ -385,5 +421,10 @@ def build_ui(settings: GuiSettings) -> None:
 
     register_events_page(settings)
     register_summary_page(settings)
+    register_indicator_studio_page()
+    register_signal_studio_page()
+    register_preset_studio_page()
+    register_runs_page()
+    register_results_page()
     register_data_status_page(settings)
     register_parquet_page(settings)
