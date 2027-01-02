@@ -421,9 +421,9 @@ def build_ui(settings: GuiSettings) -> None:
 
     register_events_page(settings)
     register_summary_page(settings)
-    register_indicator_studio_page()
-    register_signal_studio_page()
-    register_preset_studio_page()
+    register_indicator_studio_page(settings=settings)
+    register_signal_studio_page(settings=settings)
+    register_preset_studio_page(settings=settings)
     register_runs_page()
     register_results_page()
     register_data_status_page(settings)

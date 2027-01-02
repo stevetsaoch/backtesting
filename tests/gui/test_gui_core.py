@@ -17,6 +17,7 @@ from gui.bar_loader import (
     filter_session_df,
     load_bars_df,
 )
+from gui.components.nav import is_nav_item_active
 from gui.components.plotly_chart import (
     BG_COLOR,
     build_plotly_figure,
@@ -28,7 +29,10 @@ from gui.discovery import (
     list_bar_types,
     parse_instrument_symbol,
 )
-from gui.settings import DEFAULT_CATALOG_PATH, load_settings
+from gui.settings import DEFAULT_CATALOG_PATH, GuiSettings, load_settings
+from gui.studio.indicators_page import register_indicator_studio_page
+from gui.studio.presets_page import register_preset_studio_page
+from gui.studio.signals_page import register_signal_studio_page
 
 
 def _encode_fixed128(values: list[float], *, signed: bool) -> pa.Array:
@@ -260,6 +264,35 @@ class TestPlotlyChart(unittest.TestCase):
             deduplicate_axis_labels(labels),
             ["2024-11-03 01:00", "2024-11-03 01:00 (2)", "2024-11-03 02:00"],
         )
+
+
+class TestStudioNavAndRoutePlumbing(unittest.TestCase):
+    def test_is_nav_item_active_prefix_matches_studio_routes(self) -> None:
+        for studio_route in ("/studio/presets", "/studio/indicators", "/studio/signals"):
+            self.assertTrue(is_nav_item_active(studio_route, "/studio/presets"))
+            self.assertFalse(is_nav_item_active(studio_route, "/summary"))
+            self.assertFalse(is_nav_item_active(studio_route, "/"))
+
+        self.assertTrue(is_nav_item_active("/summary", "/summary"))
+        self.assertFalse(is_nav_item_active("/summary", "/studio/presets"))
+        self.assertTrue(is_nav_item_active("/", "/"))
+        self.assertFalse(is_nav_item_active("/runs", "/studio/presets"))
+
+    def test_studio_registrations_accept_optional_settings(self) -> None:
+        settings = GuiSettings(catalog_path=DEFAULT_CATALOG_PATH)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            register_preset_studio_page(presets_dir=tmp)
+            register_preset_studio_page(presets_dir=tmp, settings=None)
+            register_preset_studio_page(presets_dir=tmp, settings=settings)
+
+            register_indicator_studio_page(plugins_dir=tmp)
+            register_indicator_studio_page(plugins_dir=tmp, settings=None)
+            register_indicator_studio_page(plugins_dir=tmp, settings=settings)
+
+            register_signal_studio_page(plugins_dir=tmp)
+            register_signal_studio_page(plugins_dir=tmp, settings=None)
+            register_signal_studio_page(plugins_dir=tmp, settings=settings)
 
 
 if __name__ == "__main__":

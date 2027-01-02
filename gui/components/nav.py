@@ -21,6 +21,12 @@ RoutePath = Literal[
     "/parquet",
 ]
 
+StudioSubRoute = Literal[
+    "/studio/presets",
+    "/studio/indicators",
+    "/studio/signals",
+]
+
 VIEWER_SHARED_CSS = f"""
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -344,8 +350,15 @@ def apply_viewer_theme() -> None:
     ui.add_head_html(VIEWER_SHARED_CSS)
 
 
+def is_nav_item_active(active_route: RoutePath, item_route: RoutePath) -> bool:
+    """Return True when a top-nav item matches the active route (prefix-aware for /studio/*)."""
+    if active_route == item_route:
+        return True
+    return item_route == "/studio/presets" and active_route.startswith("/studio/")
+
+
 def render_top_nav(active_route: RoutePath, title: str) -> None:
-    """Render the shared slim top navigation bar for /, /events, /summary, and /data."""
+    """Render the shared slim top navigation bar across all viewer routes."""
     with ui.row().classes("nav-bar w-full items-center justify-between px-4 py-2"):
         with ui.row().classes("items-center gap-2"):
             nav_items: tuple[tuple[str, RoutePath, str], ...] = (
@@ -359,8 +372,27 @@ def render_top_nav(active_route: RoutePath, title: str) -> None:
                 ("Parquet", "/parquet", "Parquet File Viewer page"),
             )
             for label, route, aria in nav_items:
-                cls = "nav-link nav-link-active" if active_route == route else "nav-link"
+                cls = (
+                    "nav-link nav-link-active"
+                    if is_nav_item_active(active_route, route)
+                    else "nav-link"
+                )
                 ui.link(label, route).classes(cls).props(f'aria-label="{aria}"')
         ui.label(title).classes("text-caption font-medium").style(
             "color: var(--text-secondary);"
         )
+
+
+def render_studio_subnav(active_route: StudioSubRoute) -> None:
+    """Render the compact Studio sub-navigation bar for /studio/* routes."""
+    subnav_items: tuple[tuple[str, StudioSubRoute, str], ...] = (
+        ("Preset Studio", "/studio/presets", "Preset Studio page"),
+        ("Indicators & Fields", "/studio/indicators", "Indicators and Fields Studio page"),
+        ("Signals", "/studio/signals", "Signals Studio page"),
+    )
+    with ui.row().classes("nav-bar w-full items-center gap-2 px-4 py-1.5"):
+        for label, route, aria in subnav_items:
+            cls = "nav-link nav-link-active" if active_route == route else "nav-link"
+            ui.link(label, route).classes(f"{cls} text-xs").props(
+                f'aria-label="{aria}"'
+            )
