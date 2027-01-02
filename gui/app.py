@@ -4,10 +4,12 @@ import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlencode
 
 import pandas as pd
 from loguru import logger
 from nicegui import run, ui
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from gui.bar_loader import filter_session_df, load_bars_df
 from gui.components.nav import apply_viewer_theme, render_top_nav
@@ -24,6 +26,45 @@ from gui.studio.indicators_page import register_indicator_studio_page
 from gui.studio.presets_page import register_preset_studio_page
 from gui.studio.signals_page import register_signal_studio_page
 from gui.summary_page import register_summary_page
+
+
+class TradeDeepLinkContext(BaseModel):
+    """Sanitized read-only trade deep-link context passed from ``/results`` to ``/``."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_dir: str | None = None
+    mission_id: str | None = None
+    trade_id: str | None = None
+
+    @field_validator("run_dir", "mission_id", "trade_id", mode="before")
+    @classmethod
+    def _normalize_optional_text(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        cleaned = str(value).strip()
+        return cleaned or None
+
+    @property
+    def is_active(self) -> bool:
+        return bool(self.run_dir or self.mission_id or self.trade_id)
+
+    @property
+    def summary_text(self) -> str:
+        parts: list[str] = []
+        if self.run_dir:
+            parts.append(f"Run: {self.run_dir}")
+        if self.mission_id:
+            parts.append(f"Mission: {self.mission_id}")
+        if self.trade_id:
+            parts.append(f"Trade: {self.trade_id}")
+        return " | ".join(parts)
+
+    @property
+    def results_url(self) -> str:
+        if not self.run_dir:
+            return "/results"
+        return "/results?" + urlencode({"run_dir": self.run_dir})
 
 
 def resolve_symbol_query_param(
@@ -122,7 +163,11 @@ def build_ui(settings: GuiSettings) -> None:
         mission_id: str | None = None,
         trade_id: str | None = None,
     ) -> None:
-        del run_dir, mission_id, trade_id
+        trade_ctx = TradeDeepLinkContext(
+            run_dir=run_dir,
+            mission_id=mission_id,
+            trade_id=trade_id,
+        )
         state = ViewerState(settings)
         if start and start.strip():
             state.start_date = start.strip()
@@ -379,6 +424,22 @@ def build_ui(settings: GuiSettings) -> None:
 
                     loading_spinner = ui.spinner(size="sm", color="primary")
                     loading_spinner.set_visibility(False)
+
+            # Optional Trade Deep-Link Context Banner (from /results)
+            if trade_ctx.is_active:
+                with ui.row().classes(
+                    "inset-well stagger-2 w-full px-3 py-1.5 items-center justify-between gap-3 wrap"
+                ):
+                    ui.label(f"Linked Trade — {trade_ctx.summary_text}").classes(
+                        "text-caption font-mono text-teal-3"
+                    )
+                    with ui.row().classes("items-center gap-3"):
+                        ui.link("Back to Results", trade_ctx.results_url).classes(
+                            "text-caption text-teal-4"
+                        )
+                        ui.link("Events & Funnel", "/events").classes(
+                            "text-caption text-light-blue-3"
+                        )
 
             # Summary Strip
             summary_strip = ui.row().classes(

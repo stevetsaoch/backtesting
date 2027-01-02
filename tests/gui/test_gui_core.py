@@ -17,6 +17,7 @@ from gui.bar_loader import (
     filter_session_df,
     load_bars_df,
 )
+from gui.app import TradeDeepLinkContext
 from gui.components.nav import is_nav_item_active
 from gui.components.plotly_chart import (
     BG_COLOR,
@@ -293,6 +294,24 @@ class TestStudioNavAndRoutePlumbing(unittest.TestCase):
             register_signal_studio_page(plugins_dir=tmp)
             register_signal_studio_page(plugins_dir=tmp, settings=None)
             register_signal_studio_page(plugins_dir=tmp, settings=settings)
+
+    def test_trade_deep_link_context_sanitization(self) -> None:
+        empty = TradeDeepLinkContext(run_dir="   ", mission_id="", trade_id=None)
+        self.assertFalse(empty.is_active)
+        self.assertEqual(empty.summary_text, "")
+        self.assertEqual(empty.results_url, "/results")
+
+        populated = TradeDeepLinkContext(
+            run_dir=" /tmp/r1 ",
+            mission_id=" m1 ",
+            trade_id=" ",
+        )
+        self.assertTrue(populated.is_active)
+        self.assertEqual(populated.run_dir, "/tmp/r1")
+        self.assertEqual(populated.mission_id, "m1")
+        self.assertIsNone(populated.trade_id)
+        self.assertEqual(populated.summary_text, "Run: /tmp/r1 | Mission: m1")
+        self.assertEqual(populated.results_url, "/results?run_dir=%2Ftmp%2Fr1")
 
 
 if __name__ == "__main__":

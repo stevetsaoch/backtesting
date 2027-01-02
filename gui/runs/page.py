@@ -7,8 +7,22 @@ from pathlib import Path
 from nicegui import run, ui
 
 from gui.components.nav import apply_viewer_theme, render_top_nav
+from gui.components.ui_helpers import UiTone, render_empty_state, render_status_badge
 from gui.runs.job_manager import RunJobManager, list_disk_runs
 from preset.io import DEFAULT_PRESETS_DIR
+
+
+def _job_status_tone(status: str) -> UiTone:
+    normalized = status.strip().lower()
+    if normalized == "running":
+        return "cyan"
+    if normalized in {"completed", "succeeded", "ok"}:
+        return "teal"
+    if normalized in {"failed", "error"}:
+        return "rose"
+    if normalized == "cancelled":
+        return "amber"
+    return "slate"
 
 
 def register_runs_page(
@@ -34,20 +48,22 @@ def register_runs_page(
             else []
         )
         with ui.column().classes("w-full max-w-6xl mx-auto p-4 gap-4"):
-            with ui.card().classes("viewer-card w-full p-4"):
-                ui.label("Launch Run").classes("text-subtitle1 font-bold mb-2")
-                with ui.row().classes("w-full items-center gap-3"):
+            with ui.card().classes("viewer-card w-full p-3 gap-2"):
+                ui.label("Launch Run").classes("text-subtitle1 font-bold")
+                with ui.row().classes("top-toolbar w-full items-center gap-2 flex-wrap"):
                     preset_sel = ui.select(
                         presets,
                         value=presets[0] if presets else None,
                         label="Preset",
-                    ).classes("w-72")
+                    ).classes("w-72").props("dense outlined")
                     mode_sel = ui.select(
                         ["quick", "full", "optimize"],
                         value="quick",
                         label="Mode",
-                    ).classes("w-40")
-                    resume_in = ui.input("Resume Run ID (optional)").classes("w-72")
+                    ).classes("w-40").props("dense outlined")
+                    resume_in = ui.input("Resume Run ID (optional)").classes("w-72").props(
+                        "dense outlined"
+                    )
                     launch_status = ui.label("").classes("text-caption")
 
                     async def _on_launch() -> None:
@@ -75,9 +91,14 @@ def register_runs_page(
                         "dense no-caps color=primary"
                     )
 
-            jobs_box = ui.column().classes("w-full gap-2")
-            disk_box = ui.column().classes("w-full gap-2")
-            log_view = ui.code("").classes("w-full max-h-64 overflow-auto")
+            with ui.card().classes("viewer-card w-full p-3 gap-2"):
+                jobs_box = ui.column().classes("w-full gap-2")
+            with ui.card().classes("viewer-card w-full p-3 gap-2"):
+                disk_box = ui.column().classes("w-full gap-2")
+            with ui.card().classes("viewer-card w-full p-3 gap-2"):
+                ui.label("Log Tail").classes("text-subtitle2 font-bold")
+                with ui.element("div").classes("inset-well w-full p-2"):
+                    log_view = ui.code("").classes("w-full max-h-64 overflow-auto")
 
             async def _refresh() -> None:
                 jobs = await run.io_bound(manager.poll_all)
@@ -85,11 +106,24 @@ def register_runs_page(
                 jobs_box.clear()
                 with jobs_box:
                     ui.label("Active & Recent Jobs").classes("text-subtitle2 font-bold")
+                    if not jobs:
+                        render_empty_state(
+                            "playlist_play",
+                            "No jobs queued",
+                            "Launch a quick, full, or optimize run above to monitor live progress.",
+                        )
                     for job in jobs:
-                        with ui.row().classes("items-center gap-3 w-full"):
+                        with ui.row().classes(
+                            "inset-well items-center gap-3 w-full px-3 py-1.5"
+                        ):
+                            render_status_badge(
+                                job.status,
+                                tone=_job_status_tone(job.status),
+                                dot=True,
+                            )
                             ui.label(
-                                f"{job.job_id} | {job.preset_name} | {job.mode} | {job.status}"
-                            ).classes("text-caption font-mono")
+                                f"{job.job_id} | {job.preset_name} | {job.mode}"
+                            ).classes("text-caption font-mono flex-1")
                             if job.status == "running":
                                 ui.button(
                                     "Cancel",
@@ -111,11 +145,24 @@ def register_runs_page(
                 disk_box.clear()
                 with disk_box:
                     ui.label("Disk Runs").classes("text-subtitle2 font-bold")
+                    if not disk_runs:
+                        render_empty_state(
+                            "folder_off",
+                            "No disk runs found",
+                            f"Run artifacts saved under {eff_runs_root} will appear here automatically.",
+                        )
                     for item in disk_runs:
-                        with ui.row().classes("items-center gap-3"):
-                            ui.label(
-                                f"{item['run_id']} (summary={item['has_summary']})"
-                            ).classes("text-caption font-mono")
+                        with ui.row().classes(
+                            "inset-well items-center justify-between gap-3 w-full px-3 py-1.5"
+                        ):
+                            with ui.row().classes("items-center gap-2"):
+                                render_status_badge(
+                                    "summary" if item["has_summary"] else "partial",
+                                    tone="teal" if item["has_summary"] else "slate",
+                                )
+                                ui.label(str(item["run_id"])).classes(
+                                    "text-caption font-mono"
+                                )
                             ui.button(
                                 "Open in Results",
                                 on_click=lambda _e, rdir=item["run_dir"]: ui.navigate.to(

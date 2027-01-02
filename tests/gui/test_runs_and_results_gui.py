@@ -11,7 +11,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from gui.app import resolve_catalog_default_dates
+from urllib.parse import parse_qs, urlparse
+
+from gui.app import TradeDeepLinkContext, resolve_catalog_default_dates
 from gui.models import ChartTradeOverlay
 from gui.results.leaderboard import (
     build_trade_viewer_url,
@@ -143,6 +145,28 @@ class TestResultsAndViewerHelpers(unittest.TestCase):
             take_profit_price=102.0,
         )
         self.assertEqual(overlay.symbol, "AAPL.SIM")
+
+    def test_trade_deep_link_roundtrip_from_build_trade_viewer_url(self) -> None:
+        url = build_trade_viewer_url(
+            symbol="AAPL.SIM",
+            run_dir="/tmp/runs/r1",
+            mission_id="m42",
+            trade_id="t99",
+        )
+        qs = parse_qs(urlparse(url).query)
+        ctx = TradeDeepLinkContext(
+            run_dir=qs["run_dir"][0],
+            mission_id=qs["mission_id"][0],
+            trade_id=qs["trade_id"][0],
+        )
+        self.assertTrue(ctx.is_active)
+        self.assertEqual(ctx.run_dir, "/tmp/runs/r1")
+        self.assertEqual(ctx.mission_id, "m42")
+        self.assertEqual(ctx.trade_id, "t99")
+        self.assertEqual(
+            ctx.results_url,
+            "/results?run_dir=%2Ftmp%2Fruns%2Fr1",
+        )
 
 
 if __name__ == "__main__":
