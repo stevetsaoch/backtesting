@@ -537,7 +537,16 @@ def _git_rev() -> str:
 
 
 def _check_http_routes(base_url: str, timeout_s: float = 2.0) -> tuple[bool, str]:
-    for route in ("/", "/events", "/summary"):
+    for route in (
+        "/",
+        "/summary",
+        "/studio/indicators",
+        "/studio/signals",
+        "/studio/presets",
+        "/runs",
+        "/results",
+        "/parquet",
+    ):
         url = f"{base_url}{route}"
         try:
             with urllib.request.urlopen(url, timeout=timeout_s) as resp:
@@ -561,7 +570,7 @@ def _pid_is_launch_gui(pid: int) -> bool:
             text=True,
             stderr=subprocess.DEVNULL,
         )
-        return "launch_gui.py" in out
+        return "launch_gui.py" in out or "cli.main" in out
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -595,7 +604,9 @@ def cmd_launch(
     python_bin = venv_python if venv_python.is_file() else Path(sys.executable)
     cmd = [
         str(python_bin),
-        str(REPO_ROOT / "launch_gui.py"),
+        "-m",
+        "cli.main",
+        "gui",
         "--catalog",
         str(catalog_dir),
         "--events-dir",

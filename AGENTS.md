@@ -5,6 +5,8 @@ Follow these rules across the entire repository. Directory-specific `AGENTS.md` 
 ## 1. Environment & Tooling
 - Use Python **3.13+** with the project virtual environment (`.venv`) managed by `uv`.
 - Activate `.venv` or invoke tools through `.venv/bin/...` / `uv run ...` rather than system Python.
+- Unified CLI entry point: `backtest` (`cli/main.py`) with subcommands `gui`, `run --preset <name> --mode quick|full|optimize (--new-run | --resume <id>) [--validate-only]`, and `data <startup|audit|transform|summary|repair>`.
+- Self-contained v2 presets live under `preset/presets/*.toml` (`schema_version = 2`).
 - Respect `pyrightconfig.json` (`venvPath: "."`, `venv: ".venv"`, `extraPaths: ["./sources/IBJts/source/pythonclient"]`).
 - Use the configured `loguru` logger (`log_config.py`) instead of ad-hoc `print()` statements in application code.
 
