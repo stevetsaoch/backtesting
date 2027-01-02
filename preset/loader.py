@@ -225,3 +225,26 @@ def load_preset(
         summary_dir_default=summary_dir_default,
     )
     return Preset.model_validate(merged)
+
+
+# V2 PresetSpec compatibility shims (canonical API lives in preset/io.py)
+from preset.io import (  # noqa: E402
+    DEFAULT_PRESETS_DIR,
+    dump_preset_toml,
+    load_preset_spec,
+    save_preset_spec,
+    validate_preset_integrity,
+)
+
+__all__ = [
+    "DEFAULT_PRESETS_DIR",
+    "dump_preset_toml",
+    "list_preset_names",
+    "load_prefilter_spec_json",
+    "load_preset",
+    "load_preset_spec",
+    "resolve_preset_path",
+    "save_preset_spec",
+    "validate_prefilter_screener_name",
+    "validate_preset_integrity",
+]

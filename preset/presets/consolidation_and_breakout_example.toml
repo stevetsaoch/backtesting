@@ -1,175 +1,101 @@
-# Example declarative TOML preset.
-# Copy to preset/presets/<name>.toml and run:
-#   python main.py --preset <name> --new-run
-#
-# Omitted venue_preset, catalog_preset.catalog_path, and trading_rule_preset
-# (venue, currency, balance) automatically inherit defaults from env/config.toml.
+schema_version = 2
+name = "consolidation_and_breakout_example"
+description = "Self-contained v2 ORB breakout example using plugin indicators, decoupled watchlist, and dynamic StopTargetSpec."
+market_timezone = "America/New_York"
 
-actor_name = "consolidation_and_breakout"
-strategy_name = "consolidation_and_breakout"
+[universe]
+symbols = []
+exchanges = ["XNAS", "XNYS"]
 
-[[indicator_field_presets]]
-name = "intraday_high"
-field_name = "intraday_high"
-field_type = "float"
-bar_spec_requirement = "1-MINUTE"
+[[catalog_feeds]]
+kind = "bar"
+timeframe = "1-MINUTE"
+price_type = "LAST"
+external = true
+warmup_days = 5
 
-[[indicator_field_presets]]
-name = "intraday_low"
-field_name = "intraday_low"
-field_type = "float"
-bar_spec_requirement = "1-MINUTE"
+[[indicators]]
+id = "session_open"
+plugin_name = "session_open"
 
-[[indicator_field_presets]]
-name = "intraday_low_updated_at"
-field_name = "intraday_low_updated_at"
-field_type = "datetime.time"
-bar_spec_requirement = "1-MINUTE"
-depends_on = ["intraday_low"]
+[[indicators]]
+id = "session_high"
+plugin_name = "session_high"
 
-[[indicator_field_presets]]
-name = "intraday_high_updated_at"
-field_name = "intraday_high_updated_at"
-field_type = "datetime.time"
-bar_spec_requirement = "1-MINUTE"
-depends_on = ["intraday_high"]
+[[indicators]]
+id = "session_low"
+plugin_name = "session_low"
 
-[[indicator_field_presets]]
-name = "intraday_open"
-field_name = "intraday_open"
-field_type = "float"
-bar_spec_requirement = "1-MINUTE"
+[[indicators]]
+id = "session_dv"
+plugin_name = "session_dollar_volume"
 
-[[indicator_field_presets]]
-name = "intraday_amplitude"
-field_name = "intraday_amplitude"
-field_type = "float"
-bar_spec_requirement = "1-MINUTE"
-depends_on = ["intraday_high", "intraday_low", "intraday_open"]
-operator = "lte"
-threshold = 0.01
-sweep = { field_name = "threshold", values = [0.01, 0.015] }
+[[indicators]]
+id = "session_amp"
+plugin_name = "session_amplitude"
+input_bindings = { session_high = "session_high.value", session_low = "session_low.value", session_open = "session_open.value" }
 
-[[indicator_field_presets]]
-name = "intraday_trading_value"
-field_name = "intraday_trading_value"
-field_type = "float"
-bar_spec_requirement = "1-MINUTE"
-operator = "gte"
-threshold = 20_000_000.0
-sweep = { field_name = "threshold", values = [10_000_000.0, 20_000_000.0] }
+[watchlist.cadence]
+mode = "fixed_time"
+snapshot_time_local = 10:30:00
 
-[[indicator_meta_presets]]
-name = "intraday_short_period"
-indicator_name = "intraday_short_period"
-field_configs = [
-    "intraday_high",
-    "intraday_low",
-    "intraday_low_updated_at",
-    "intraday_high_updated_at",
-    "intraday_open",
-    "intraday_amplitude",
-    "intraday_trading_value",
-]
+[[watchlist.rules]]
+column = "session_amp.value"
+operator = "le"
+threshold = 0.015
 
-[[trading_signal_factor_presets]]
-name = "clv"
-operator = "gt"
-threshold = 0.7
-bar_spec_requirement = "1-MINUTE"
-ascending = true
-bar_buffer_size = 2
+[[watchlist.rules]]
+column = "session_dv.value"
+operator = "ge"
+threshold = 20000000.0
 
-[trading_signal_factor_presets.ranking_config.percentile]
-tie_breaking_method = "min"
-ascending = true
+[[signals]]
+id = "orb_entry"
+plugin_name = "orb_breakout_entry"
+params = { session_high_key = "session_high.value", session_low_key = "session_low.value", min_clv = 0.2, risk_reward = 2.0 }
 
-[trading_signal_factor_presets.ranking_config.zscore]
-ascending = true
+[[signals]]
+id = "stalled_exit"
+plugin_name = "stalled_high_exit"
+params = { stall_minutes = 60 }
 
-[[trading_signal_factor_presets]]
-name = "one_hour_no_new_high"
-operator = "gt"
-threshold = 0.7
-bar_spec_requirement = "1-MINUTE"
-ascending = true
-bar_buffer_size = 1
+[scoring]
+normalization = "percentile"
+tie_breaking = "min"
+aggregation = "weighted_sum"
+weights = { "orb_entry.clv" = 1.0 }
+max_candidates_per_bar = 5
 
-[trading_signal_factor_presets.ranking_config.percentile]
-tie_breaking_method = "min"
-ascending = true
-
-[trading_signal_factor_presets.ranking_config.zscore]
-ascending = true
-
-[[trading_signal_meta_presets]]
-name = "orb_entry_signal"
-factor_configs = ["clv"]
-internal_aggregation_method = "min"
-is_entry_signal = true
-is_exit_signal = false
-
-[[trading_signal_meta_presets]]
-name = "orb_exit_signal"
-factor_configs = ["one_hour_no_new_high"]
-internal_aggregation_method = "min"
-is_entry_signal = false
-is_exit_signal = true
-
-[candidate_ranking_preset]
-ranking_method = "percentile"
-signal_aggregation_method = "min"
-
-[trading_rule_preset]
-fee_per_share = "0.005"
-minimum_fee_per_order = "1.0"
-maximum_fee_ratio_per_order = "0.01"
-open_position_maximum = "2.0"
-trading_bar_type = "1-MINUTE-LAST-EXTERNAL"
-stop_price_buffer = "0.02"
-order_size_multiplier_ratio = "0.5"
-order_size_multiplier_trigger_loss_ratio = "0.5"
-tradable_balance_ratio = "0.8"
-intraday_risk_ratio = "0.02"
-target_profit_minimum = "10.0"
-risk_value_ratio_minimum = "0.0005"
-cost_ratio_maximum = "0.5"
-remaining_trade = "2.0"
+[sizing_and_risk]
+starting_balance = 100000.0
+currency = "USD"
+venue = "SIM"
+fee_per_share = 0.005
+minimum_fee_per_order = 1.0
+maximum_fee_ratio_per_order = 0.01
+open_position_maximum = 2
+max_trades_per_session = 2
+stop_price_buffer = 0.02
+tradable_balance_ratio = 0.8
+intraday_risk_ratio = 0.02
+order_size_multiplier_ratio = 0.5
+order_size_multiplier_trigger_loss_ratio = 0.5
+target_profit_minimum = 10.0
+risk_value_ratio_minimum = 0.0005
+cost_ratio_maximum = 0.5
 market_open_at = 09:30:00
 market_close_at = 16:00:00
 trading_start_at = 10:30:00
 forced_close_at = 15:30:00
-daily_reset_at = 23:59:59
 
-[catalog_preset.warmup_data_delta_preset]
-unit = "day"
-value = -5
+[walk_forward]
+train_days = 60
+test_days = 20
+step_days = 20
 
-[[catalog_preset.bar_presets]]
-external_bar_unit = "minute"
-external_bar_size = 1
-l1_type = "trade"
-external = true
-is_warmup_data = false
-
-[[catalog_preset.bar_presets]]
-external_bar_unit = "day"
-external_bar_size = 1
-l1_type = "trade"
-external = true
-is_warmup_data = true
-
-[manager_preset]
-trading_rule_manager = "orb_trading_rule_manager"
-candidate_manager = "orb_candidate_manager"
-order_validator = "orb_long_order_validator"
-order_composer = "orb_order_composer"
-position_evaluator = "orb_position_evaluator"
-watchlist_manager = "orb_watchlist_manager"
-signal_manager = "orb_signal_manager"
-
-[backtesting_preset]
-snapshot_time = 10:30:00
+[walk_forward.quick_test]
+max_symbols = 5
+max_days = 10
 
 [oos_selection]
 selector = "plateau_risk"
@@ -183,50 +109,11 @@ plateau_weight = 0.35
 embargo_days = 0
 allow_fallback = false
 
-# Optional point-in-time coarse universe pre-filter backed by trailing summary Parquets.
-# Flip enabled = true to activate before IS/OOS window execution.
-#
-# Field names match preset/schemas.py (UniversePreFilterConfig),
-# market_data/provider/lookback.py (TrailingLookbackConfig), and
-# market_data/summary/screener_models.py (ScreenerFilterSpec).
-# All three schemas use extra="forbid".
-[universe.prefilter]
+[optimization]
 enabled = false
-on_missing_summary = "raise" # "raise" | "empty" | "bypass"
-
-# Alternative mode 1: override summary directory (defaults to env/config.toml when omitted).
-# summary_dir = "data/summary"
-
-# Alternative mode 2: load a base ScreenerFilterSpec JSON exported from /summary.
-# Inline [universe.prefilter.spec] keys override loaded JSON fields.
-# spec_json_path = "preset/specs/my_screener_spec.json"
-
-# Alternative mode 3: run a custom screener plugin registered under market_data/summary/screeners/.
-# screener = "my_custom_screener" # also accepted as spec.screener_name
-# screener_params = { min_score = 0.8 }
-
-[universe.prefilter.lookback]
-value = 20
-unit = "trading_days" # "trading_days" | "months"
-# Alternative lookback window using calendar months:
-# value = 3
-# unit = "months"
-
-[universe.prefilter.spec]
-timeframe = "1Day" # "1Day" | "1Hour"
-sessions = ["rth"] # subset of ["overnight", "pre", "rth", "post"]
-min_close = 5.0
-min_avg_dollar_volume = 10_000_000.0
-min_active_days = 15
-# Optional additional thresholds:
-# max_close = 500.0
-# max_avg_dollar_volume = 500_000_000.0
-# min_avg_volume = 500_000.0
-# min_active_bars = 100
-# min_avg_trade_count = 1_000.0
-# min_avg_bar_count = 100.0
-# min_return_pct = -0.20
-# max_return_pct = 0.50
-# min_avg_range_pct = 0.01
-# max_avg_range_pct = 0.15
-# extra_rules = [{ field = "my_metric", operator = ">=", threshold = 1.0, enabled = true }]
+sampler = "optuna_tpe"
+n_trials = 50
+seed = 42
+use_vectorized_prescreen = false
+prescreen_top_m = 20
+objective_metric = "plateau_risk"

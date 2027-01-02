@@ -5,6 +5,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
+from mission.plan import RunWindowRecord
 from mission.schemas import (
     MissionKind,
     MissionRecord,
@@ -28,6 +29,7 @@ class InMemoryMissionStore:
             UUID, dict[tuple[str, MissionKind, int], PresetEvaluation]
         ] = {}
         self._oos_selections: dict[UUID, dict[str, OOSCycleReport]] = {}
+        self._run_windows: dict[UUID, dict[str, RunWindowRecord]] = {}
 
     def init_schema(self) -> None:
         return
@@ -252,3 +254,24 @@ class InMemoryMissionStore:
         if finished_at is not None:
             updates["finished_at"] = finished_at
         bucket[mission_id] = current.model_copy(update=updates)
+
+    def save_run_windows(
+        self, run_id: UUID, windows: list[RunWindowRecord]
+    ) -> None:
+        bucket = self._run_windows.setdefault(run_id, {})
+        for window in windows:
+            bucket[window.window_id] = window.model_copy(deep=True)
+
+    def get_run_window(
+        self, run_id: UUID, window_id: str
+    ) -> RunWindowRecord | None:
+        record = self._run_windows.get(run_id, {}).get(window_id)
+        return record.model_copy(deep=True) if record is not None else None
+
+    def list_run_windows(
+        self, run_id: UUID, *, kind: MissionKind | None = None
+    ) -> list[RunWindowRecord]:
+        bucket = self._run_windows.get(run_id, {})
+        items = [w for w in bucket.values() if kind is None or w.kind == kind]
+        items.sort(key=lambda w: (w.cycle, w.kind, w.data_start_datetime, w.window_id))
+        return [w.model_copy(deep=True) for w in items]
