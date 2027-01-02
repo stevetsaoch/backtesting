@@ -11,10 +11,15 @@ from candidate.scoring import MultiFactorScoringSpec
 from gui.studio.preset_state import (
     PresetStudioState,
     PresetValidationSummary,
+    SCREENER_DRAFT_STORE,
+    SHARED_SCREENER_DRAFT,
     ScreenerDraftStore,
     SharedScreenerDraft,
 )
-from gui.studio.presets_page import register_preset_studio_page
+from gui.studio.presets_page import (
+    register_preset_studio_page,
+    resolve_screener_draft,
+)
 from indicator.contract import IntRange
 from indicator.runtime import IndicatorBinding
 from market_data.summary.screener_models import ScreenerFilterSpec
@@ -249,6 +254,39 @@ class TestPresetStudioState(unittest.TestCase):
         self.assertIsNone(store.get(ta))
         self.assertIsNotNone(store.get(tb))
         self.assertIsNotNone(store.get(tc))
+
+    def test_resolve_screener_draft_and_example_preset_load(self) -> None:
+        SHARED_SCREENER_DRAFT.clear()
+        SCREENER_DRAFT_STORE.clear()
+        self.assertIsNone(resolve_screener_draft(None))
+
+        token_spec = ScreenerFilterSpec(min_close=42.0)
+        legacy_spec = ScreenerFilterSpec(min_close=7.0)
+        tok = SCREENER_DRAFT_STORE.put(token_spec)
+        SHARED_SCREENER_DRAFT.set(legacy_spec)
+
+        # Token takes precedence and pops cleanly
+        resolved = resolve_screener_draft(tok)
+        self.assertIsNotNone(resolved)
+        assert resolved is not None
+        self.assertEqual(resolved.min_close, 42.0)
+
+        # Fallback pops legacy singleton when draft_id missing or expired
+        fallback = resolve_screener_draft("nonexistent-token")
+        self.assertIsNotNone(fallback)
+        assert fallback is not None
+        self.assertEqual(fallback.min_close, 7.0)
+        self.assertIsNone(resolve_screener_draft(None))
+
+        # Example preset reloads validly with all 6 sections populated
+        state = PresetStudioState()
+        state.load_preset("consolidation_and_breakout_example")
+        self.assertTrue(state.is_valid, state.errors)
+        self.assertGreaterEqual(len(state.spec.indicators), 1)
+        self.assertGreaterEqual(len(state.spec.watchlist.rules), 1)
+        self.assertGreaterEqual(len(state.spec.signals), 1)
+        self.assertTrue(len(state.available_output_keys()) >= 1)
+        self.assertTrue(len(state.available_factor_keys()) >= 1)
 
 
 if __name__ == "__main__":
