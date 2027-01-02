@@ -14,6 +14,7 @@ from nicegui import run, ui
 from pydantic import ValidationError
 
 from gui.components.plotly_chart import PlotlyChart
+from gui.studio.preset_state import SHARED_SCREENER_DRAFT
 from gui.components.summary_charts import (
     build_screener_funnel_figure,
     build_screener_scatter_figure,
@@ -330,6 +331,16 @@ def build_screener_tab(
                 ui.button("Close", on_click=dlg.close).props("dense no-caps flat")
         dlg.open()
 
+    def attach_to_preset_studio() -> None:
+        try:
+            spec = state.build_screener_spec()
+        except (ValueError, ValidationError) as exc:
+            ui.notify(f"Cannot attach invalid spec: {exc}", type="negative")
+            return
+        SHARED_SCREENER_DRAFT.set(spec)
+        ui.notify("Attached screener spec to Preset Studio", type="positive")
+        ui.navigate.to("/studio/presets")
+
     def open_load_json_dialog() -> None:
         with ui.dialog() as dlg, ui.card().classes("viewer-card w-[560px] max-w-full p-4"):
             ui.label("Load Universe Pre-Filter JSON Spec").classes(
@@ -452,6 +463,11 @@ def build_screener_tab(
                     icon="data_object",
                     on_click=open_export_json_dialog,
                 ).props("dense outline no-caps color=secondary").classes("btn-icon-left")
+                ui.button(
+                    "Attach to Preset Studio",
+                    icon="tune",
+                    on_click=attach_to_preset_studio,
+                ).props("dense outline no-caps color=primary").classes("btn-icon-left")
                 ui.button(
                     "Export CSV",
                     icon="download",
